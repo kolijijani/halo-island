@@ -1095,6 +1095,9 @@ impl App {
         self.dock_preview = None;
         self.dock_preview_pending = None;
         self.screenshot_popup = None;
+        if self.selftest.is_none() {
+            crate::screenshot_popup::set_system_snip_toast_suppressed(false);
+        }
         self.sync_dock_click_hook();
         // Stops the frame count's trace session (it would outlive Halo).
         self.frames = None;
@@ -2082,11 +2085,13 @@ impl App {
                         self.request_frame();
                     }
                 }
-                if !cfg.show_downloads {
-                    self.close_dock_stack();
+                if !cfg.show_downloads
+                    && self.dock_stack.as_ref().is_some_and(|s| s.mode() == crate::dock::StackMode::Downloads)
+                {
+                    self.close_dock_stack_quiet();
                 }
                 if !cfg.show_tray {
-                    self.close_dock_flyout();
+                    self.close_dock_flyout_quiet();
                 }
                 self.sync_dock_autohide(true);
                 self.sync_dock_tray();
@@ -2391,8 +2396,88 @@ impl App {
         }
     }
 
+    fn can_animate_dock_flyout(&self) -> bool {
+        self.selftest.is_none()
+            && !self.reduce_motion
+            && !self.st.power.saver
+            && !self.locked
+            && !self.display_off
+            && !self.fullscreen_hidden
+    }
+
+    fn reveal_deferred_dock_flyouts(&mut self) {
+        if let Some(s) = self.dock_stack.as_mut() {
+            s.reveal();
+        }
+        if let Some(f) = self.dock_flyout.as_mut() {
+            f.reveal();
+        }
+        if let Some(lp) = self.dock_launchpad.as_mut() {
+            lp.reveal();
+        }
+    }
+
+    fn start_flyout_open_genie(&mut self, snap: Option<(crate::gfx::Image, RECT)>, icon_rect: Rect) {
+        let Some((img, win_rc)) = snap else {
+            self.reveal_deferred_dock_flyouts();
+            return;
+        };
+        let shared = self.gfx.d3d_handles();
+        match crate::dock_genie::DockGenie::start_flyout(
+            &self.monitor,
+            img,
+            win_rc,
+            icon_rect,
+            crate::dock_genie::GenieDir::Restore,
+            shared,
+        ) {
+            Ok(g) => self.dock_genie = Some(g),
+            Err(_) => self.reveal_deferred_dock_flyouts(),
+        }
+    }
+
+    fn start_flyout_close_genie(&mut self, snap: Option<(crate::gfx::Image, RECT)>, icon_rect: Option<Rect>) {
+        let (Some((img, win_rc)), Some(ir)) = (snap, icon_rect) else {
+            return;
+        };
+        let shared = self.gfx.d3d_handles();
+        if let Ok(g) = crate::dock_genie::DockGenie::start_flyout(
+            &self.monitor,
+            img,
+            win_rc,
+            ir,
+            crate::dock_genie::GenieDir::Minimize,
+            shared,
+        ) {
+            self.dock_genie = Some(g);
+        }
+    }
+
     fn close_dock_stack(&mut self) {
-        if self.dock_stack.take().is_some() {
+        self.close_dock_stack_with(true);
+    }
+
+    fn close_dock_stack_quiet(&mut self) {
+        self.close_dock_stack_with(false);
+    }
+
+    fn close_dock_stack_with(&mut self, animate: bool) {
+        if let Some(mut s) = self.dock_stack.take() {
+            let mode = s.mode();
+            let was_shown = s.is_shown();
+            let icon_rect = self.dock.as_ref().map(|d| d.stack_icon_screen_rect(mode));
+            let snap = (animate && was_shown && self.can_animate_dock_flyout())
+                .then(|| {
+                    let shared = self.gfx.d3d_handles();
+                    s.capture_snapshot(clock::mono(), shared)
+                })
+                .flatten();
+            drop(s);
+            if snap.is_some() {
+                self.start_flyout_close_genie(snap, icon_rect);
+            } else if !was_shown {
+                self.dock_genie = None;
+            }
             if let Some(d) = self.dock.as_mut() {
                 d.set_stack_open(false);
             }
@@ -2402,7 +2487,30 @@ impl App {
     }
 
     fn close_dock_flyout(&mut self) {
-        if self.dock_flyout.take().is_some() {
+        self.close_dock_flyout_with(true);
+    }
+
+    fn close_dock_flyout_quiet(&mut self) {
+        self.close_dock_flyout_with(false);
+    }
+
+    fn close_dock_flyout_with(&mut self, animate: bool) {
+        if let Some(mut f) = self.dock_flyout.take() {
+            let view = f.view;
+            let was_shown = f.is_shown();
+            let icon_rect = self.dock.as_ref().map(|d| d.tray_flyout_icon_screen_rect(view));
+            let snap = (animate && was_shown && self.can_animate_dock_flyout())
+                .then(|| {
+                    let shared = self.gfx.d3d_handles();
+                    f.capture_snapshot(clock::mono(), shared)
+                })
+                .flatten();
+            drop(f);
+            if snap.is_some() {
+                self.start_flyout_close_genie(snap, icon_rect);
+            } else if !was_shown {
+                self.dock_genie = None;
+            }
             if let Some(d) = self.dock.as_mut() {
                 d.set_ctrl_open(false);
             }
@@ -2412,7 +2520,32 @@ impl App {
     }
 
     fn close_dock_launchpad(&mut self) {
-        if self.dock_launchpad.take().is_some() {
+        self.close_dock_launchpad_with(true);
+    }
+
+    fn close_dock_launchpad_quiet(&mut self) {
+        self.close_dock_launchpad_with(false);
+    }
+
+    fn close_dock_launchpad_with(&mut self, animate: bool) {
+        if let Some(mut lp) = self.dock_launchpad.take() {
+            let was_shown = lp.is_shown();
+            let icon_rect = self.dock.as_ref().map(|d| d.launchpad_icon_screen_rect());
+            let snap = (animate && was_shown && self.can_animate_dock_flyout())
+                .then(|| {
+                    let shared = self.gfx.d3d_handles();
+                    lp.capture_snapshot(clock::mono(), shared)
+                })
+                .flatten();
+            drop(lp);
+            if snap.is_some() {
+                self.start_flyout_close_genie(snap, icon_rect);
+            } else if !was_shown {
+                self.dock_genie = None;
+            }
+            if let Some(d) = self.dock.as_mut() {
+                d.set_launchpad_open(false);
+            }
             self.sync_dock_click_hook();
             self.request_frame();
         }
@@ -2424,6 +2557,64 @@ impl App {
         self.close_dock_launchpad();
         self.close_dock_preview();
         self.sync_dock_click_hook();
+    }
+
+    fn close_dock_popovers_quiet(&mut self) {
+        self.close_dock_stack_quiet();
+        self.close_dock_flyout_quiet();
+        self.close_dock_launchpad_quiet();
+        self.close_dock_preview();
+        self.sync_dock_click_hook();
+    }
+
+    fn open_dock_control_center(&mut self, anchor_rect: Rect, view: crate::dock::CcView) {
+        if view != crate::dock::CcView::Calendar {
+            let d = services::network::query_details();
+            self.wifi_connected = Some(d.connected);
+            if let Some(s) = d.ssid {
+                self.wifi_ssid = s;
+            } else if !d.connected {
+                self.wifi_ssid.clear();
+            }
+            self.wifi_internet = Some(d.internet);
+            self.wifi_signal = d.signal_pct;
+            self.wifi_security = d.security;
+        }
+        let look = self.dock_look();
+        let tray = self.dock_tray_state();
+        let live = self.dock_live_state();
+        let shared = self.gfx.d3d_handles();
+        match crate::dock::DockControlCenter::open(&self.monitor, anchor_rect, tray, live, look, shared.clone()) {
+            Ok(mut f) => {
+                let _ = f.set_extra(self.dock_cc_extra());
+                if view != crate::dock::CcView::Main {
+                    f.set_view(view);
+                }
+                let icon_rect = self
+                    .dock
+                    .as_ref()
+                    .map(|d| d.tray_flyout_icon_screen_rect(view))
+                    .unwrap_or(anchor_rect);
+                let animate = self.can_animate_dock_flyout();
+                let snap = if animate {
+                    f.set_defer_show(true);
+                    f.sync_glass(!self.fullscreen_on, &self.sink, self.monitor.handle, shared.clone());
+                    f.capture_snapshot(clock::mono(), shared)
+                } else {
+                    None
+                };
+                self.dock_flyout = Some(f);
+                if let Some(d) = self.dock.as_mut() {
+                    d.set_ctrl_open(true);
+                }
+                if animate {
+                    self.start_flyout_open_genie(snap, icon_rect);
+                }
+                self.sync_dock_click_hook();
+                self.request_frame();
+            }
+            Err(e) => pwarn!("dock control center: couldn't open ({e})"),
+        }
     }
 
     pub(crate) fn has_dock_popover_open(&self) -> bool {
@@ -2555,6 +2746,7 @@ impl App {
         }
         if finished {
             self.dock_genie = None;
+            self.reveal_deferred_dock_flyouts();
             if std::mem::take(&mut self.dock_apps_deferred) {
                 self.refresh_dock_apps();
             }
@@ -2653,17 +2845,36 @@ impl App {
             crate::dock::DockAction::None => {}
             crate::dock::DockAction::RequestFrame => self.request_frame(),
             crate::dock::DockAction::OpenLaunchpad => {
-                self.close_dock_stack();
-                self.close_dock_flyout();
+                self.close_dock_stack_quiet();
+                self.close_dock_flyout_quiet();
                 if self.dock_launchpad.is_some() {
                     self.close_dock_launchpad();
                 } else {
                     let look = self.dock_look();
                     let shared = self.gfx.d3d_handles();
                     let pinned = self.st.settings.dock_pinned.clone();
-                    match crate::dock::DockLaunchpad::open(&self.monitor, pinned, look, shared) {
-                        Ok(lp) => {
+                    match crate::dock::DockLaunchpad::open(&self.monitor, pinned, look, shared.clone()) {
+                        Ok(mut lp) => {
+                            let icon_rect = self
+                                .dock
+                                .as_ref()
+                                .map(|d| d.launchpad_icon_screen_rect())
+                                .unwrap_or(Rect::new(self.monitor.rect.left as f32 + 64.0, self.monitor.rect.bottom as f32 - 58.0, 44.0, 44.0));
+                            let animate = self.can_animate_dock_flyout();
+                            let snap = if animate {
+                                lp.set_defer_show(true);
+                                lp.sync_glass(!self.fullscreen_on, &self.sink, self.monitor.handle, shared.clone());
+                                lp.capture_snapshot(clock::mono(), shared)
+                            } else {
+                                None
+                            };
                             self.dock_launchpad = Some(lp);
+                            if let Some(d) = self.dock.as_mut() {
+                                d.set_launchpad_open(true);
+                            }
+                            if animate {
+                                self.start_flyout_open_genie(snap, icon_rect);
+                            }
                             self.sync_dock_click_hook();
                             self.request_frame();
                         }
@@ -2692,9 +2903,12 @@ impl App {
                 self.open_settings_window(Some(Section::Dock), deferred);
             }
             crate::dock::DockAction::ToggleAppWindow { hwnd: target, minimized, focused, icon_rect } => {
-                self.close_dock_popovers();
-                // Finish any in-flight Genie transition before starting a new one so two Genies never overlap.
-                self.dock_genie = None;
+                if (focused && !minimized) || minimized {
+                    self.close_dock_popovers_quiet();
+                    self.dock_genie = None;
+                } else {
+                    self.close_dock_popovers();
+                }
                 if focused && !minimized {
                     // Clicking the already-focused app minimizes it with Genie and caches its window thumbnail + rect.
                     services::dock_apps::suppress_minimize_genie(target);
@@ -2765,19 +2979,30 @@ impl App {
                 crate::shell::open_dock_spec(&spec);
             }
             crate::dock::DockAction::ToggleDownloadsStack(icon_rect) => {
-                self.close_dock_flyout();
-                self.close_dock_launchpad();
+                self.close_dock_flyout_quiet();
+                self.close_dock_launchpad_quiet();
                 if self.dock_stack.as_ref().is_some_and(|s| s.mode() == crate::dock::StackMode::Downloads) {
                     self.close_dock_stack();
                 } else {
-                    self.close_dock_stack();
+                    self.close_dock_stack_quiet();
                     let look = self.dock_look();
                     let shared = self.gfx.d3d_handles();
-                    match crate::dock::DockStack::open(&self.monitor, icon_rect, look, shared) {
-                        Ok(s) => {
+                    match crate::dock::DockStack::open(&self.monitor, icon_rect, look, shared.clone()) {
+                        Ok(mut s) => {
+                            let animate = self.can_animate_dock_flyout();
+                            let snap = if animate {
+                                s.set_defer_show(true);
+                                s.sync_glass(!self.fullscreen_on, &self.sink, self.monitor.handle, shared.clone());
+                                s.capture_snapshot(clock::mono(), shared)
+                            } else {
+                                None
+                            };
                             self.dock_stack = Some(s);
                             if let Some(d) = self.dock.as_mut() {
                                 d.set_stack_open(true);
+                            }
+                            if animate {
+                                self.start_flyout_open_genie(snap, icon_rect);
                             }
                             self.sync_dock_click_hook();
                             self.request_frame();
@@ -2787,19 +3012,30 @@ impl App {
                 }
             }
             crate::dock::DockAction::ToggleRecycleBinStack(icon_rect) => {
-                self.close_dock_flyout();
-                self.close_dock_launchpad();
+                self.close_dock_flyout_quiet();
+                self.close_dock_launchpad_quiet();
                 if self.dock_stack.as_ref().is_some_and(|s| s.mode() == crate::dock::StackMode::RecycleBin) {
                     self.close_dock_stack();
                 } else {
-                    self.close_dock_stack();
+                    self.close_dock_stack_quiet();
                     let look = self.dock_look();
                     let shared = self.gfx.d3d_handles();
-                    match crate::dock::DockStack::open_recycle_bin(&self.monitor, icon_rect, look, shared) {
-                        Ok(s) => {
+                    match crate::dock::DockStack::open_recycle_bin(&self.monitor, icon_rect, look, shared.clone()) {
+                        Ok(mut s) => {
+                            let animate = self.can_animate_dock_flyout();
+                            let snap = if animate {
+                                s.set_defer_show(true);
+                                s.sync_glass(!self.fullscreen_on, &self.sink, self.monitor.handle, shared.clone());
+                                s.capture_snapshot(clock::mono(), shared)
+                            } else {
+                                None
+                            };
                             self.dock_stack = Some(s);
                             if let Some(d) = self.dock.as_mut() {
                                 d.set_stack_open(true);
+                            }
+                            if animate {
+                                self.start_flyout_open_genie(snap, icon_rect);
                             }
                             self.sync_dock_click_hook();
                             self.request_frame();
@@ -2825,8 +3061,8 @@ impl App {
                 }
             }
             crate::dock::DockAction::ToggleControlCenter(anchor_rect) => {
-                self.close_dock_stack();
-                self.close_dock_launchpad();
+                self.close_dock_stack_quiet();
+                self.close_dock_launchpad_quiet();
                 if let Some(f) = self.dock_flyout.as_mut() {
                     if f.view == crate::dock::CcView::Main {
                         self.close_dock_flyout();
@@ -2835,37 +3071,12 @@ impl App {
                         self.request_frame();
                     }
                 } else {
-                    let d = services::network::query_details();
-                    self.wifi_connected = Some(d.connected);
-                    if let Some(s) = d.ssid {
-                        self.wifi_ssid = s;
-                    } else if !d.connected {
-                        self.wifi_ssid.clear();
-                    }
-                    self.wifi_internet = Some(d.internet);
-                    self.wifi_signal = d.signal_pct;
-                    self.wifi_security = d.security;
-                    let look = self.dock_look();
-                    let tray = self.dock_tray_state();
-                    let live = self.dock_live_state();
-                    let shared = self.gfx.d3d_handles();
-                    match crate::dock::DockControlCenter::open(&self.monitor, anchor_rect, tray, live, look, shared) {
-                        Ok(mut f) => {
-                            let _ = f.set_extra(self.dock_cc_extra());
-                            self.dock_flyout = Some(f);
-                            if let Some(d) = self.dock.as_mut() {
-                                d.set_ctrl_open(true);
-                            }
-                            self.sync_dock_click_hook();
-                            self.request_frame();
-                        }
-                        Err(e) => pwarn!("dock control center: couldn't open ({e})"),
-                    }
+                    self.open_dock_control_center(anchor_rect, crate::dock::CcView::Main);
                 }
             }
             crate::dock::DockAction::ToggleTray(anchor_rect) => {
-                self.close_dock_stack();
-                self.close_dock_launchpad();
+                self.close_dock_stack_quiet();
+                self.close_dock_launchpad_quiet();
                 if let Some(f) = self.dock_flyout.as_mut() {
                     if f.view == crate::dock::CcView::Tray {
                         self.close_dock_flyout();
@@ -2874,38 +3085,12 @@ impl App {
                         self.request_frame();
                     }
                 } else {
-                    let d = services::network::query_details();
-                    self.wifi_connected = Some(d.connected);
-                    if let Some(s) = d.ssid {
-                        self.wifi_ssid = s;
-                    } else if !d.connected {
-                        self.wifi_ssid.clear();
-                    }
-                    self.wifi_internet = Some(d.internet);
-                    self.wifi_signal = d.signal_pct;
-                    self.wifi_security = d.security;
-                    let look = self.dock_look();
-                    let tray = self.dock_tray_state();
-                    let live = self.dock_live_state();
-                    let shared = self.gfx.d3d_handles();
-                    match crate::dock::DockControlCenter::open(&self.monitor, anchor_rect, tray, live, look, shared) {
-                        Ok(mut f) => {
-                            let _ = f.set_extra(self.dock_cc_extra());
-                            f.set_view(crate::dock::CcView::Tray);
-                            self.dock_flyout = Some(f);
-                            if let Some(d) = self.dock.as_mut() {
-                                d.set_ctrl_open(true);
-                            }
-                            self.sync_dock_click_hook();
-                            self.request_frame();
-                        }
-                        Err(e) => pwarn!("dock tray host flyout: couldn't open ({e})"),
-                    }
+                    self.open_dock_control_center(anchor_rect, crate::dock::CcView::Tray);
                 }
             }
             crate::dock::DockAction::ToggleCalendar(anchor_rect) => {
-                self.close_dock_stack();
-                self.close_dock_launchpad();
+                self.close_dock_stack_quiet();
+                self.close_dock_launchpad_quiet();
                 if let Some(f) = self.dock_flyout.as_mut() {
                     if f.view == crate::dock::CcView::Calendar {
                         self.close_dock_flyout();
@@ -2914,23 +3099,7 @@ impl App {
                         self.request_frame();
                     }
                 } else {
-                    let look = self.dock_look();
-                    let tray = self.dock_tray_state();
-                    let live = self.dock_live_state();
-                    let shared = self.gfx.d3d_handles();
-                    match crate::dock::DockControlCenter::open(&self.monitor, anchor_rect, tray, live, look, shared) {
-                        Ok(mut f) => {
-                            let _ = f.set_extra(self.dock_cc_extra());
-                            f.set_view(crate::dock::CcView::Calendar);
-                            self.dock_flyout = Some(f);
-                            if let Some(d) = self.dock.as_mut() {
-                                d.set_ctrl_open(true);
-                            }
-                            self.sync_dock_click_hook();
-                            self.request_frame();
-                        }
-                        Err(e) => pwarn!("dock calendar flyout: couldn't open ({e})"),
-                    }
+                    self.open_dock_control_center(anchor_rect, crate::dock::CcView::Calendar);
                 }
             }
             crate::dock::DockAction::ShowMenu(pt, tucked, target) => {

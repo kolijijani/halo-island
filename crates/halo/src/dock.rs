@@ -1039,6 +1039,7 @@ pub struct Dock {
     pressed_tray: Option<DockTrayZone>,
     stack_open: bool,
     ctrl_open: bool,
+    launchpad_open: bool,
     preview_open: bool,
     bottom_most: bool,
     halo_icon: Option<Image>,
@@ -1144,6 +1145,7 @@ impl Dock {
             pressed_tray: None,
             stack_open: false,
             ctrl_open: false,
+            launchpad_open: false,
             preview_open: false,
             bottom_most: true,
             halo_icon,
@@ -1206,6 +1208,17 @@ impl Dock {
     pub fn set_ctrl_open(&mut self, open: bool) {
         if self.ctrl_open != open {
             self.ctrl_open = open;
+            if !open && self.mouse.is_none() {
+                self.hover_reveal = false;
+            }
+            self.sync_effective_tuck(false);
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_launchpad_open(&mut self, open: bool) {
+        if self.launchpad_open != open {
+            self.launchpad_open = open;
             if !open && self.mouse.is_none() {
                 self.hover_reveal = false;
             }
@@ -1637,6 +1650,50 @@ impl Dock {
         }
     }
 
+    pub fn launchpad_icon_screen_rect(&self) -> Rect {
+        self.slot_screen_rect(0)
+    }
+
+    pub fn stack_icon_screen_rect(&self, mode: StackMode) -> Rect {
+        let idx = match mode {
+            StackMode::Downloads => self.downloads_slot_index().unwrap_or_else(|| self.trash_slot_index()),
+            StackMode::RecycleBin => self.trash_slot_index(),
+        };
+        self.slot_screen_rect(idx)
+    }
+
+    pub fn tray_flyout_icon_screen_rect(&self, view: CcView) -> Rect {
+        let sw = self.surf_w_dip();
+        let scales = self.current_scales();
+        let tray_w = self.effective_tray_w();
+        let (_, _, _, _, _, tray_rect) = layout_slots_configured(
+            sw,
+            ANCHOR_SLOTS.len(),
+            self.visible_apps().len(),
+            self.stack_count(),
+            tray_w,
+            &scales,
+            self.tuck.value,
+            self.cfg.slot_max(),
+            self.cfg.shelf_h(),
+        );
+        let tr = tray_rect.unwrap_or(Rect::new(sw - 220.0, SURF_H - 52.0, 180.0, 38.0));
+        let (_, status_r, clock_r) = tray_zone_rects(tr, &self.tray);
+        let (chev, stat) = tray_chevron_and_status_rects(status_r);
+        let zone = match view {
+            CcView::Calendar => clock_r,
+            CcView::Tray => chev,
+            _ => stat,
+        };
+        let sc = self.scale().max(1.0);
+        Rect::new(
+            self.at.0 as f32 + zone.x * sc,
+            self.at.1 as f32 + zone.y * sc,
+            zone.w * sc,
+            zone.h * sc,
+        )
+    }
+
     fn tray_status_screen_rect(&self) -> Rect {
         let sw = self.surf_w_dip();
         let scales = self.current_scales();
@@ -1727,6 +1784,7 @@ impl Dock {
                 && !self.hover_reveal
                 && !self.stack_open
                 && !self.ctrl_open
+                && !self.launchpad_open
                 && !self.preview_open
                 && !self.dragging_app)
     }
@@ -1989,7 +2047,7 @@ impl Dock {
                 self.mouse = None;
                 self.drag_start = None;
                 let mut auto_hid = false;
-                if self.hover_reveal && !self.stack_open && !self.ctrl_open && !self.preview_open {
+                if self.hover_reveal && !self.stack_open && !self.ctrl_open && !self.launchpad_open && !self.preview_open {
                     self.hover_reveal = false;
                     auto_hid = self.sync_effective_tuck(instant);
                 }
@@ -3823,6 +3881,7 @@ pub struct DockStack {
     total_bytes: u64,
     hovered: Option<usize>, // usize::MAX = header action button ("Open" or "Clear All")
     tracking: bool,
+    defer_show: bool,
     shown: bool,
     dirty: bool,
 }
@@ -3939,6 +3998,7 @@ impl DockStack {
             total_bytes,
             hovered: None,
             tracking: false,
+            defer_show: false,
             shown: false,
             dirty: true,
         })
@@ -3946,6 +4006,38 @@ impl DockStack {
 
     pub fn mode(&self) -> StackMode {
         self.mode
+    }
+
+    pub fn set_defer_show(&mut self, defer: bool) {
+        self.defer_show = defer;
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    pub fn reveal(&mut self) {
+        self.defer_show = false;
+        if !self.shown {
+            self.shown = true;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            if let Some(gfx) = self.gfx.as_mut() {
+                gfx.set_shown(true);
+            }
+        }
+    }
+
+    pub fn capture_snapshot(&mut self, now: f64, shared: Option<SharedD3d>) -> Option<(Image, RECT)> {
+        let (x, y, w, h) = self.at;
+        let full = RECT { left: 0, top: 0, right: w, bottom: h };
+        self.gfx.as_mut()?.request_capture(full);
+        self.dirty = true;
+        self.paint(now, 0.0, shared);
+        let img = self.gfx.as_mut()?.take_capture_image(w as u32, h as u32)?;
+        Some((img, RECT { left: x, top: y, right: x + w, bottom: y + h }))
     }
 
     pub fn set_look(&mut self, look: &'static Look) -> bool {
@@ -4284,7 +4376,7 @@ impl DockStack {
             let mask = HitMask { rect: None, notch: None, pill: Some((card, STACK_R)) };
             let _ = gfx.push_hit_mask(x, y, &mask, None);
         }
-        if !self.shown {
+        if !self.shown && !self.defer_show {
             self.shown = true;
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -4411,15 +4503,20 @@ pub struct DockLaunchpad {
     hovered: Option<LaunchpadZone>,
     pressed: Option<LaunchpadZone>,
     tracking: bool,
+    defer_show: bool,
     shown: bool,
     dirty: bool,
 }
 
 impl Drop for DockLaunchpad {
     fn drop(&mut self) {
+        let visual = self.gfx.as_ref().and_then(|g| g.visual_hwnd());
         self.gfx.take();
-        if !self.hwnd.is_invalid() {
-            unsafe {
+        unsafe {
+            if let Some(v) = visual {
+                let _ = DestroyWindow(v);
+            }
+            if !self.hwnd.is_invalid() {
                 let _ = DestroyWindow(self.hwnd);
             }
         }
@@ -4481,11 +4578,46 @@ impl DockLaunchpad {
             hovered: None,
             pressed: None,
             tracking: false,
+            defer_show: false,
             shown: false,
             dirty: true,
         };
         lp.refilter();
         Ok(lp)
+    }
+
+    pub fn set_defer_show(&mut self, defer: bool) {
+        self.defer_show = defer;
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    pub fn reveal(&mut self) {
+        self.defer_show = false;
+        if !self.shown {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                let _ = SetForegroundWindow(self.hwnd);
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
+            }
+            self.shown = true;
+            if let Some(gfx) = self.gfx.as_mut() {
+                gfx.set_shown(true);
+            }
+        }
+    }
+
+    pub fn capture_snapshot(&mut self, now: f64, shared: Option<SharedD3d>) -> Option<(Image, RECT)> {
+        let (x, y, w, h) = self.at;
+        let full = RECT { left: 0, top: 0, right: w, bottom: h };
+        self.gfx.as_mut()?.request_capture(full);
+        self.dirty = true;
+        self.paint(now, 0.0, shared);
+        let img = self.gfx.as_mut()?.take_capture_image(w as u32, h as u32)?;
+        Some((img, RECT { left: x, top: y, right: x + w, bottom: y + h }))
     }
 
     pub fn sync_glass(&mut self, allow_copy: bool, sink: &crate::events::EventSink, monitor: isize, shared: Option<SharedD3d>) {
@@ -5059,7 +5191,7 @@ impl DockLaunchpad {
             let mask = HitMask { rect: None, notch: None, pill: Some((card, LP_R)) };
             let _ = gfx.push_hit_mask(x, y, &mask, None);
         }
-        if !self.shown {
+        if !self.shown && !self.defer_show {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
@@ -5354,6 +5486,7 @@ pub struct DockControlCenter {
     dragging_vol: bool,
     dragging_bright: bool,
     tracking: bool,
+    defer_show: bool,
     shown: bool,
     dirty: bool,
 }
@@ -5438,9 +5571,42 @@ impl DockControlCenter {
             dragging_vol: false,
             dragging_bright: false,
             tracking: false,
+            defer_show: false,
             shown: false,
             dirty: true,
         })
+    }
+
+    pub fn set_defer_show(&mut self, defer: bool) {
+        self.defer_show = defer;
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    pub fn reveal(&mut self) {
+        self.defer_show = false;
+        if !self.shown {
+            self.shown = true;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            if let Some(gfx) = self.gfx.as_mut() {
+                gfx.set_shown(true);
+            }
+        }
+    }
+
+    pub fn capture_snapshot(&mut self, now: f64, shared: Option<SharedD3d>) -> Option<(Image, RECT)> {
+        let (x, y, w, h) = self.at;
+        let full = RECT { left: 0, top: 0, right: w, bottom: h };
+        self.gfx.as_mut()?.request_capture(full);
+        self.dirty = true;
+        self.paint(now, 0.0, shared);
+        let img = self.gfx.as_mut()?.take_capture_image(w as u32, h as u32)?;
+        Some((img, RECT { left: x, top: y, right: x + w, bottom: y + h }))
     }
 
     fn with_tray_icon(&self, cell: usize, f: impl FnOnce(&crate::services::tray_host::TrayIcon)) {
@@ -7188,7 +7354,7 @@ impl DockControlCenter {
             let mask = HitMask { rect: None, notch: None, pill: Some((card, FLYOUT_R)) };
             let _ = gfx.push_hit_mask(x, y, &mask, None);
         }
-        if !self.shown {
+        if !self.shown && !self.defer_show {
             self.shown = true;
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);

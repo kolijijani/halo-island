@@ -82,6 +82,7 @@ impl App {
             return;
         }
         self.clips_listening = on;
+        crate::screenshot_popup::set_system_snip_toast_suppressed(on);
         unsafe {
             let r = if on { AddClipboardFormatListener(self.helper) } else { RemoveClipboardFormatListener(self.helper) };
             if let Err(e) = r {

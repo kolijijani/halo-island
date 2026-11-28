@@ -1285,6 +1285,20 @@ impl Gfx {
         std::mem::take(&mut self.captured)
     }
 
+    /// Take the last captured rectangle as a premultiplied-BGRA [`Image`] and drop any
+    /// transient GPU staging texture so idle VRAM stays zero.
+    pub fn take_capture_image(&mut self, width: u32, height: u32) -> Option<Image> {
+        let px = std::mem::take(&mut self.captured);
+        if let Some(g) = self.gpu.as_mut() {
+            g.staging = None;
+        }
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if width == 0 || height == 0 || px.len() != expected {
+            return None;
+        }
+        Some(ImageData::new(width, height, px))
+    }
+
     /// Start a frame; `dirty` is the part of the surface (pixels) that changes.
     /// Returns a canvas in DIPs.
     pub fn begin(&mut self, dirty: RECT) -> Result<Canvas<'_>> {

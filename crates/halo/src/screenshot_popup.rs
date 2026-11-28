@@ -16,11 +16,100 @@ use halo_core::look::{self, Look};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const SCREENSHOT_POPUP_CLASS: PCWSTR = w!("Halo.ScreenshotPopup");
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+const SNIP_TOAST_PRIMARY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\Microsoft.ScreenSketch_8wekyb3d8bbwe!App");
+const SNIP_TOAST_CBS: PCWSTR = w!(
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy!ScreenClipping"
+);
+const SNIP_TOAST_SYS: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\Windows.SystemToast.ScreenClip");
+const VAL_ENABLED: PCWSTR = w!("Enabled");
+const VAL_PREV_ENABLED: PCWSTR = w!("HaloPrevEnabled");
+const ABSENT_SENTINEL: u32 = 0xFFFF_FFFF;
+
+/// Suppress Windows Snipping Tool's duplicate bottom-right toast banner while Halo Island's
+/// Screenshot Preview Pop-up is active, restoring the user's exact prior setting on exit.
+pub fn set_system_snip_toast_suppressed(suppress: bool) {
+    if crate::autostart::packaged() {
+        return;
+    }
+    suppress_or_restore_key(SNIP_TOAST_PRIMARY, true, suppress);
+    suppress_or_restore_key(SNIP_TOAST_CBS, false, suppress);
+    suppress_or_restore_key(SNIP_TOAST_SYS, false, suppress);
+}
+
+fn suppress_or_restore_key(subkey: PCWSTR, create_if_missing: bool, suppress: bool) {
+    unsafe {
+        let mut key = HKEY::default();
+        let opened = if suppress && create_if_missing {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey,
+                0,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_READ | KEY_WRITE,
+                None,
+                &mut key,
+                None,
+            )
+            .is_ok()
+        } else {
+            RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ | KEY_WRITE, &mut key).is_ok()
+        };
+        if !opened || key.is_invalid() {
+            return;
+        }
+        if suppress {
+            if read_reg_dword(key, VAL_PREV_ENABLED).is_none() {
+                let prev = read_reg_dword(key, VAL_ENABLED).unwrap_or(ABSENT_SENTINEL);
+                write_reg_dword(key, VAL_PREV_ENABLED, prev);
+            }
+            write_reg_dword(key, VAL_ENABLED, 0);
+        } else if let Some(prev) = read_reg_dword(key, VAL_PREV_ENABLED) {
+            if prev == ABSENT_SENTINEL {
+                let _ = RegDeleteValueW(key, VAL_ENABLED);
+            } else {
+                write_reg_dword(key, VAL_ENABLED, prev);
+            }
+            let _ = RegDeleteValueW(key, VAL_PREV_ENABLED);
+        }
+        let _ = RegCloseKey(key);
+    }
+}
+
+unsafe fn read_reg_dword(key: HKEY, name: PCWSTR) -> Option<u32> {
+    let mut val = 0u32;
+    let mut ty = REG_DWORD;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegQueryValueExW(
+            key,
+            name,
+            None,
+            Some(&mut ty),
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+    }
+    .is_ok();
+    (ok && ty == REG_DWORD && size == 4).then_some(val)
+}
+
+unsafe fn write_reg_dword(key: HKEY, name: PCWSTR, val: u32) {
+    let bytes = val.to_ne_bytes();
+    let _ = unsafe { RegSetValueExW(key, name, 0, REG_DWORD, Some(&bytes)) };
+}
 
 const POPUP_W: f32 = 288.0;
 const POPUP_H: f32 = 236.0;
@@ -502,5 +591,34 @@ mod tests {
     #[test]
     fn filename_format_is_padded() {
         assert_eq!(format_filename(2026, 4, 9, 7, 5, 3), "Halo-20260409-070503.png");
+    }
+
+    #[test]
+    fn snip_toast_suppression_preserves_and_restores_original_value() {
+        use windows::Win32::System::Registry::RegDeleteKeyW;
+        let test_key = w!("Software\\HaloIsland_TestSnipToast");
+        unsafe {
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, test_key);
+        }
+
+        // Case 1: `Enabled` initially absent -> suppressed -> crash re-entry -> restored to absent.
+        suppress_or_restore_key(test_key, true, true);
+        suppress_or_restore_key(test_key, true, true); // crash recovery idempotency
+        unsafe {
+            let mut k = HKEY::default();
+            assert!(RegOpenKeyExW(HKEY_CURRENT_USER, test_key, 0, KEY_READ, &mut k).is_ok());
+            assert_eq!(read_reg_dword(k, VAL_ENABLED), Some(0));
+            assert_eq!(read_reg_dword(k, VAL_PREV_ENABLED), Some(ABSENT_SENTINEL));
+            let _ = RegCloseKey(k);
+        }
+        suppress_or_restore_key(test_key, false, false);
+        unsafe {
+            let mut k = HKEY::default();
+            assert!(RegOpenKeyExW(HKEY_CURRENT_USER, test_key, 0, KEY_READ, &mut k).is_ok());
+            assert_eq!(read_reg_dword(k, VAL_ENABLED), None);
+            assert_eq!(read_reg_dword(k, VAL_PREV_ENABLED), None);
+            let _ = RegCloseKey(k);
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, test_key);
+        }
     }
 }

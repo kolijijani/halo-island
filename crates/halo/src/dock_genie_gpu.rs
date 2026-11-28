@@ -28,6 +28,7 @@ const CLASS: PCWSTR = w!("Halo.DockGenieGpu");
 /// Snappy macOS-paced durations (driven at full display refresh rate, e.g. 120/144/240 Hz).
 pub const MINIMIZE_SECS: f64 = 0.36;
 pub const RESTORE_SECS: f64 = 0.36;
+pub const FLYOUT_SECS: f64 = 0.30;
 /// After a restore lands: ~2 frames for DWM to composite the live window behind the overlay,
 /// then a crisp cross-dissolve so handoff feels instantaneous with zero pause or pop.
 const RESTORE_PAINT: f64 = 0.024;
@@ -60,13 +61,13 @@ float4 ps(P p) : SV_TARGET {
     float d = box(px - half_, half_, radius);
     float aa = clamp(fwidth(d), 1e-4, max(radius * 0.5, 2.0));
     float inside = saturate(0.5 - d / aa);
-    float3 c = tex.Sample(smp, saturate(p.uv)).rgb;
+    float4 s = tex.Sample(smp, saturate(p.uv));
     float sh = 0.0;
     if (shadow > 0.0) {
         float ds = box(px - half_ - float2(0.0, drop), half_, radius);
         sh = shadow * (0.5 - 0.5 * tanh(0.8 * ds / sigma));
     }
-    return float4(c * inside, inside + (1.0 - inside) * sh) * alpha;
+    return float4(s.rgb * inside, s.a * inside + (1.0 - inside) * sh) * alpha;
 }
 "#;
 
@@ -158,6 +159,21 @@ fn look_of(win: R, mon: &MonitorInfo) -> Look {
         sigma,
         shadow: SHADOW_ALPHA,
         drop,
+    }
+}
+
+/// Premultiplied-alpha glass flyout card: its own rounded corners and rim are baked into
+/// the captured texture, so no synthetic rectangular window shadow or clipping is added.
+fn look_of_flyout(win: R, mon: &MonitorInfo) -> Look {
+    let s = mon.scale().max(1.0);
+    Look {
+        w: win.w as f32,
+        h: win.h as f32,
+        margin: (2.0 * s).ceil(),
+        radius: 0.0,
+        sigma: 1.0,
+        shadow: 0.0,
+        drop: 0.0,
     }
 }
 
@@ -265,6 +281,7 @@ pub struct GenieGpu {
     icon: R,
     look: Look,
     dir: GenieDir,
+    flyout: bool,
     duration: f64,
     elapsed: f64,
     landed_elapsed: Option<f64>,
@@ -283,6 +300,23 @@ impl GenieGpu {
     /// Set up one genie from the window at `win_rc` to the dock icon at `icon` (both screen pixels).
     /// Fails (and the caller falls back to the CPU genie) without a hardware device.
     pub fn new(mon: &MonitorInfo, img: &Image, win_rc: RECT, icon: Rect, dir: GenieDir, shared: SharedD3d) -> Result<Self> {
+        Self::new_inner(mon, img, win_rc, icon, dir, shared, false)
+    }
+
+    /// Set up a premultiplied-alpha glass flyout genie (no rectangular outer window shadow).
+    pub fn new_flyout(mon: &MonitorInfo, img: &Image, win_rc: RECT, icon: Rect, dir: GenieDir, shared: SharedD3d) -> Result<Self> {
+        Self::new_inner(mon, img, win_rc, icon, dir, shared, true)
+    }
+
+    fn new_inner(
+        mon: &MonitorInfo,
+        img: &Image,
+        win_rc: RECT,
+        icon: Rect,
+        dir: GenieDir,
+        shared: SharedD3d,
+        flyout: bool,
+    ) -> Result<Self> {
         let (dev, ctx, warp) = shared;
         if warp || img.width == 0 || img.height == 0 {
             return Err(E_FAIL.into());
@@ -294,7 +328,7 @@ impl GenieGpu {
             h: (win_rc.bottom - win_rc.top).max(1) as f64,
         };
         let icon = R { x: icon.x as f64, y: icon.y as f64, w: (icon.w as f64).max(12.0), h: (icon.h as f64).max(12.0) };
-        let look = look_of(win, mon);
+        let look = if flyout { look_of_flyout(win, mon) } else { look_of(win, mon) };
         let a = win.grow(look.margin as f64 + 1.0).union(&icon.grow(2.0));
         let (x, y) = (a.x.floor(), a.y.floor());
         let area = R { x, y, w: (a.right().ceil() - x).max(1.0), h: (a.bottom().ceil() - y).max(1.0) };
@@ -352,7 +386,14 @@ impl GenieGpu {
                     icon,
                     look,
                     dir,
-                    duration: if dir == GenieDir::Restore { RESTORE_SECS } else { MINIMIZE_SECS },
+                    flyout,
+                    duration: if flyout {
+                        FLYOUT_SECS
+                    } else if dir == GenieDir::Restore {
+                        RESTORE_SECS
+                    } else {
+                        MINIMIZE_SECS
+                    },
                     elapsed: 0.0,
                     landed_elapsed: None,
                     shown: false,
@@ -582,6 +623,11 @@ impl GenieGpu {
         };
         self.elapsed += step;
         let t = (self.elapsed / self.duration).min(1.0);
+        if self.flyout && self.dir == GenieDir::Restore && t >= 1.0 {
+            // In-process flyout swapchain is already presented; hand off on this exact
+            // composition tick so translucent glass never double-stacks alpha over itself.
+            return Step::Done;
+        }
         let alpha = match self.dir {
             GenieDir::Minimize if t > 0.82 => 1.0 - smooth((t - 0.82) / 0.18),
             GenieDir::Restore if t < 0.10 => smooth(t / 0.10),
@@ -739,5 +785,19 @@ mod tests {
         let icon = R { x: 480.0, y: 1000.0, w: 48.0, h: 48.0 };
         let early = shape(win, icon, 0.12);
         assert!(early[0].2 > win.y, "top edge should already glide downward at p=0.12 without initial freeze");
+    }
+
+    #[test]
+    fn flyout_look_has_zero_rectangular_shadow_and_radius() {
+        let mon = MonitorInfo {
+            handle: 1,
+            rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work: RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+            dpi: 144,
+        };
+        let look = look_of_flyout(R { x: 500.0, y: 400.0, w: 348.0, h: 416.0 }, &mon);
+        assert_eq!(look.shadow, 0.0);
+        assert_eq!(look.radius, 0.0);
+        assert!(look.margin >= 3.0 && look.margin <= 4.0);
     }
 }

@@ -384,6 +384,7 @@ pub struct DockGenie {
     src_win: Rect,
     dst_icon: Rect,
     dir: GenieDir,
+    duration: f32,
     elapsed: f32,
     shown: bool,
     restore_target: Option<HWND>,
@@ -424,11 +425,36 @@ impl DockGenie {
         dir: GenieDir,
         shared: Option<SharedD3d>,
     ) -> Result<Self> {
+        Self::start_inner(mon, img, win_screen, icon_screen, dir, shared, false)
+    }
+
+    /// Start a transient premultiplied-alpha Genie animation for a rounded glass Dock flyout.
+    pub fn start_flyout(
+        mon: &MonitorInfo,
+        img: Image,
+        win_screen: RECT,
+        icon_screen: Rect,
+        dir: GenieDir,
+        shared: Option<SharedD3d>,
+    ) -> Result<Self> {
+        Self::start_inner(mon, img, win_screen, icon_screen, dir, shared, true)
+    }
+
+    fn start_inner(
+        mon: &MonitorInfo,
+        img: Image,
+        win_screen: RECT,
+        icon_screen: Rect,
+        dir: GenieDir,
+        shared: Option<SharedD3d>,
+        flyout: bool,
+    ) -> Result<Self> {
         let x = mon.rect.left;
         let y = mon.rect.top;
         let w = (mon.rect.right - mon.rect.left).max(1);
         let h = (mon.rect.bottom - mon.rect.top).max(1);
         let scale = mon.scale().max(1.0);
+        let duration = if flyout { crate::dock_genie_gpu::FLYOUT_SECS as f32 } else { GENIE_DURATION };
 
         let src_win = Rect::new(
             (win_screen.left - x) as f32 / scale,
@@ -444,7 +470,12 @@ impl DockGenie {
         );
 
         if let Some(s) = shared.clone() {
-            if let Ok(mut gpu) = crate::dock_genie_gpu::GenieGpu::new(mon, &img, win_screen, icon_screen, dir, s) {
+            let gpu_res = if flyout {
+                crate::dock_genie_gpu::GenieGpu::new_flyout(mon, &img, win_screen, icon_screen, dir, s)
+            } else {
+                crate::dock_genie_gpu::GenieGpu::new(mon, &img, win_screen, icon_screen, dir, s)
+            };
+            if let Ok(mut gpu) = gpu_res {
                 let _ = gpu.frame(0.0);
                 return Ok(Self {
                     gpu: Some(gpu),
@@ -455,6 +486,7 @@ impl DockGenie {
                     src_win,
                     dst_icon,
                     dir,
+                    duration,
                     elapsed: 0.0,
                     shown: true,
                     restore_target: None,
@@ -499,6 +531,7 @@ impl DockGenie {
             src_win,
             dst_icon,
             dir,
+            duration,
             elapsed: 0.0,
             shown: false,
             restore_target: None,
@@ -564,7 +597,7 @@ impl DockGenie {
             dt.clamp(0.0, 0.05)
         };
         self.elapsed += step;
-        let t = (self.elapsed / GENIE_DURATION).clamp(0.0, 1.0);
+        let t = (self.elapsed / self.duration.max(0.05)).clamp(0.0, 1.0);
         if t >= 1.0 {
             if let Some(target) = self.restore_target.take() {
                 restore_window_no_dwm(target);
