@@ -10,7 +10,7 @@ use crate::events::{AppEvent, EventSink};
 use crate::services::http::MtaGuard;
 use std::sync::mpsc;
 use std::time::Duration;
-use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator, PositionAccuracy};
+use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator, PositionAccuracy, PositionSource};
 use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
 
 /// Windows may take a while to get a Wi-Fi fix, or the person to answer
@@ -62,9 +62,18 @@ fn ask(access: Result<IAsyncOperation<GeolocationAccessStatus>, i32>) -> Located
         return no;
     }
     let Ok(geo) = Geolocator::new() else { return Located::Unknown };
-    let _ = geo.SetDesiredAccuracy(PositionAccuracy::Default);
+    // High accuracy requests Wi-Fi triangulation instead of Windows' coarse
+    // IP-based fallback (which frequently misplaces Malaysian ISPs by 200+ km).
+    let _ = geo.SetDesiredAccuracy(PositionAccuracy::High);
     let point = geo.GetGeopositionAsync().map_err(|e| e.code().0).and_then(|op| wait(&op)).and_then(|pos| {
-        let b = pos.Coordinate().and_then(|c| c.Point()).and_then(|p| p.Position()).map_err(|e| e.code().0)?;
+        let coord = pos.Coordinate().map_err(|e| e.code().0)?;
+        let src = coord.PositionSource().unwrap_or(PositionSource::Unknown);
+        let acc = coord.Accuracy().unwrap_or(f64::INFINITY);
+        let b = coord.Point().and_then(|p| p.Position()).map_err(|e| e.code().0)?;
+        if src == PositionSource::IPAddress || acc > 25_000.0 {
+            crate::pinfo!("location: ignoring coarse Windows fix (src={src:?}, acc={acc:.0}m)");
+            return Err(-1);
+        }
         Ok((b.Latitude, b.Longitude))
     });
     position(point)

@@ -6404,9 +6404,11 @@ impl App {
                 services::weather::fetch(lat, lng, self.sink.clone());
             }
         }
-        // Windows can't say: the Weather widget asks the internet address
-        // instead, while its tab is open.
-        if !matches!(found, Located::At(..)) && self.mode == Mode::Expanded(PageKind::Widgets) && !self.in_selftest && self.st.settings.widgets.contains(&halo_core::halo::Widget::Weather) && self.st.weather_place().is_none() {
+        // Windows can't say (or only had a coarse IP fix): fall back to
+        // ipwho.is when Weather or Desktop Widgets need a place.
+        let need_ip = (self.mode == Mode::Expanded(PageKind::Widgets) && self.st.settings.widgets.contains(&halo_core::halo::Widget::Weather))
+            || self.st.settings.dock_widgets;
+        if !matches!(found, Located::At(..)) && need_ip && !self.in_selftest && self.st.weather_place().is_none() {
             self.weather_by_ip();
         }
         match found {
