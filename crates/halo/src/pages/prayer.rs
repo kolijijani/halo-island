@@ -612,6 +612,13 @@ pub fn set_place(st: &mut AppState, place: Place) {
 /// those and the world's cities in the squares around, once they're here
 /// ([`cities_came`]). The point stays in memory only.
 pub fn located(st: &mut AppState, lat: f64, lng: f64) {
+    // When Windows/macOS reports coordinates inside Malaysia, snap directly to
+    // the nearest built-in Malaysian city (JAKIM, UTC+8) so border areas never
+    // fall back to Singapore or Indonesia.
+    if let Some((my_place, km)) = prayer::nearest_malaysia_city(lat, lng) {
+        settle(st, Some((my_place, km)));
+        return;
+    }
     let Some(list) = st.prayer.places.clone() else { return };
     let Some((home, km)) = list.nearest(lat, lng).map(|(p, km)| (p.clone(), km)) else { return };
     if km <= prayer::JAKIM_NEAR_KM {

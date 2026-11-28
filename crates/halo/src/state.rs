@@ -1127,6 +1127,9 @@ impl AppState {
             return Some((c.lat, c.lng, c.name.clone()));
         }
         if let Some((lat, lng)) = self.weather_at {
+            if let Some((p, _)) = halo_core::prayer::nearest_malaysia_city(lat, lng) {
+                return Some((lat, lng, p.label));
+            }
             return Some((lat, lng, "Here".into()));
         }
         if let Some(p) = self.prayer.place.as_ref().filter(|p| p.site().is_some()) {

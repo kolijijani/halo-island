@@ -111,7 +111,22 @@ pub fn parse_ip_place(body: &str) -> Option<WeatherCity> {
     }
     let lat = v.get("latitude")?.as_f64().filter(|x| x.is_finite() && (-90.0..=90.0).contains(x))?;
     let lng = v.get("longitude")?.as_f64().filter(|x| x.is_finite() && (-180.0..=180.0).contains(x))?;
-    let name = [v.get("city"), v.get("country")].into_iter().flatten().filter_map(|x| x.as_str()).map(str::trim).find(|x| !x.is_empty()).unwrap_or("").to_string();
+    let city = v.get("city").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+    let country = v.get("country").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+    let in_my = country.eq_ignore_ascii_case("Malaysia") || crate::prayer::is_in_malaysia(lat, lng);
+    let name = if in_my {
+        if city.is_empty() {
+            "Malaysia".to_string()
+        } else if city.to_ascii_lowercase().contains("malaysia") {
+            city.to_string()
+        } else {
+            format!("{city}, Malaysia")
+        }
+    } else if !city.is_empty() {
+        city.to_string()
+    } else {
+        country.to_string()
+    };
     Some(WeatherCity { name, lat, lng })
 }
 
@@ -402,7 +417,7 @@ mod tests {
     #[test]
     fn where_the_internet_address_says() {
         let c = parse_ip_place(r#"{"success":true,"country":"Malaysia","city":"Hulu Langat","latitude":3.1136967,"longitude":101.8141517}"#).unwrap();
-        assert_eq!(c, WeatherCity { name: "Hulu Langat".into(), lat: 3.1136967, lng: 101.8141517 });
+        assert_eq!(c, WeatherCity { name: "Hulu Langat, Malaysia".into(), lat: 3.1136967, lng: 101.8141517 });
         let c = parse_ip_place(r#"{"success":true,"country":"Malaysia","city":"","latitude":3.1,"longitude":101.8}"#).unwrap();
         assert_eq!(c.name, "Malaysia", "no city: the country");
         for bad in ["<html>", r#"{"success":false,"message":"Reserved range"}"#, r#"{"success":true,"latitude":91,"longitude":0}"#, r#"{"success":true,"latitude":"3","longitude":101}"#] {

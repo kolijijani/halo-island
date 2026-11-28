@@ -432,23 +432,16 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, m: &Mode, body: Rect) {
 }
 
 /// Minimized top peek handle matching the bottom dock's tucked handle:
-/// a sleek 120x4 capsule that brightens on hover.
+/// exact same 120x4 capsule, radius, gap, and unthemed ink opacity.
 fn draw_handle(ui: &mut Ui, st: &AppState, body: Rect) {
     let _ = st;
     // Island::current() clamps height to >= 8 DIPs, so draw the actual 4 DIP
-    // capsule at the top of `body` to match the bottom dock's PEEK_H = 4.0.
+    // capsule at the top of `body` to match the bottom dock's PEEK_W/PEEK_H.
     let w = HANDLE_W.min(body.w);
     let bar = Rect::new(body.center().x - w * 0.5, body.y, w, HANDLE_H);
-    let hover = ui.input.mouse.is_some_and(|p| bar.inset(-8.0, -6.0).contains(p));
     let look = ui.c.look();
-    let alpha = if hover {
-        0.85
-    } else if look.light {
-        0.42
-    } else {
-        0.48
-    };
-    ui.c.fill_rrect(bar, bar.h * 0.5, look.ink.with_alpha(alpha));
+    let fill = look.ink.with_alpha(if look.light { 0.42 } else { 0.48 });
+    ui.c.unthemed(|c| c.fill_rrect(bar, bar.h * 0.5, fill));
 }
 
 /// Snap a DIP coordinate to the device-pixel grid (crisp small outlines at
