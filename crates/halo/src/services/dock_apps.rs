@@ -969,6 +969,10 @@ pub fn restore_maximized_windows(saved: &mut Vec<(HWND, WINDOWPLACEMENT)>) {
     }
 }
 
+/// Remember `(hwnd, rc.bottom)` pairs we already attempted to expand so a window that refuses
+/// to resize (e.g. character-grid terminal or fixed max-height app) never triggers a repeat loop.
+static REFIT_ATTEMPTED: OnceLock<Mutex<HashMap<isize, i32>>> = OnceLock::new();
+
 /// If a zoomed window's bottom stops short of `hmon`'s full bottom (e.g. clamped to the old
 /// taskbar work area), stretch it down cleanly to `rcMonitor.bottom` while preserving its
 /// invisible DWM frame border and zoomed state.
@@ -991,7 +995,19 @@ unsafe fn expand_maximized_window_to_monitor_bottom(
     // Maximized windows extend slightly past monitor edges by the invisible resize border (~8px).
     let border = (rc.right - mi.rcMonitor.right).clamp(0, 24);
     let target_bottom = mi.rcMonitor.bottom + border;
-    if rc.bottom + 4 < target_bottom {
+    // Only refit when short by a genuine taskbar-sized gap (>= 16px), not tiny grid rounding.
+    if rc.bottom + 16 < target_bottom {
+        let key = hwnd.0 as isize;
+        let map = REFIT_ATTEMPTED.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = map.lock() {
+            if guard.get(&key) == Some(&rc.bottom) {
+                return;
+            }
+            if guard.len() > 64 {
+                guard.retain(|&h, _| IsWindow(HWND(h as *mut c_void)).as_bool());
+            }
+            guard.insert(key, rc.bottom);
+        }
         let _ = SetWindowPos(
             hwnd,
             HWND::default(),
@@ -1027,6 +1043,41 @@ pub fn refit_maximized_windows_on_monitor(monitor: isize, self_pid: u32) {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid == 0 || pid == ctx.self_pid {
+                return BOOL(1);
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
+                return BOOL(1);
+            }
+            if (ex & WS_EX_NOACTIVATE.0) != 0 {
+                return BOOL(1);
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+            let mut cls_buf = [0u16; 64];
+            let cls_n = GetClassNameW(hwnd, &mut cls_buf) as usize;
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_n]);
+            if matches!(
+                cls.as_str(),
+                "#32769"
+                    | "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "XamlExplorerHostIslandWindow"
+                    | "MultitaskingViewFrame"
+            ) {
                 return BOOL(1);
             }
             if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != ctx.hmon {

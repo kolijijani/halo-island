@@ -595,7 +595,7 @@ pub fn set_system_taskbar_hidden(hide: bool) {
                         SPI_SETWORKAREA,
                         0,
                         Some(&mut prev as *mut RECT as *mut _),
-                        SPIF_SENDCHANGE,
+                        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
                     );
                 }
             }
@@ -633,11 +633,13 @@ pub fn ensure_primary_work_area_full() -> bool {
                 }
                 let mut full = work;
                 full.bottom = mi.rcMonitor.bottom;
+                // Update work area silently (flags = 0) so we never broadcast WM_SETTINGCHANGE
+                // to Explorer / live-wallpaper WorkerW hosts or stall other apps.
                 return SystemParametersInfoW(
                     SPI_SETWORKAREA,
                     0,
                     Some(&mut full as *mut RECT as *mut _),
-                    SPIF_SENDCHANGE,
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
                 )
                 .is_ok();
             }

@@ -2030,7 +2030,7 @@ impl App {
                         pinfo!("dock: enabled");
                         self.dock = Some(d);
                         self.dock_apps = Some(watcher);
-                        self.sync_dock_autohide();
+                        self.sync_dock_autohide(true);
                         self.request_frame();
                     }
                     Err(e) => pwarn!("dock: couldn't create window ({e})"),
@@ -2057,7 +2057,7 @@ impl App {
                 if !cfg.show_tray {
                     self.close_dock_flyout();
                 }
-                self.sync_dock_autohide();
+                self.sync_dock_autohide(true);
                 self.sync_dock_tray();
             }
         } else {
@@ -2077,7 +2077,7 @@ impl App {
         self.sync_dock_widgets();
     }
 
-    fn sync_dock_autohide(&mut self) {
+    fn sync_dock_autohide(&mut self, allow_refit: bool) {
         if self.in_selftest || self.selftest.is_some() || self.locked || self.display_off {
             return;
         }
@@ -2087,11 +2087,12 @@ impl App {
         let self_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
         let has_max =
             services::dock_apps::has_maximized_window_on_monitor(self.monitor.handle, self_pid);
-        if has_max && hide_tb {
+        let transitioned = d.set_auto_tuck(has_max, instant);
+        if has_max && hide_tb && (allow_refit || transitioned) {
             crate::dock::ensure_primary_work_area_full();
             services::dock_apps::refit_maximized_windows_on_monitor(self.monitor.handle, self_pid);
         }
-        if d.set_auto_tuck(has_max, instant) {
+        if transitioned {
             self.request_frame();
         }
     }
@@ -2499,7 +2500,7 @@ impl App {
         if self.st.settings.dock_recent != prev_rec {
             self.save_settings();
         }
-        self.sync_dock_autohide();
+        self.sync_dock_autohide(true);
         if changed {
             self.request_frame();
         }
@@ -4372,7 +4373,7 @@ impl App {
                 self.fullscreen_on = on;
                 // The readout and its peeks first, then whether the island shows.
                 self.sync_game();
-                self.sync_dock_autohide();
+                self.sync_dock_autohide(true);
             }
             AppEvent::Foreground => {
                 // Switching to another app closes transient dock popovers unless a tray icon's context menu is active.
@@ -4385,7 +4386,7 @@ impl App {
                 if self.st.settings.monitor == MonitorChoice::All {
                     self.refresh_monitor();
                 }
-                self.sync_dock_autohide();
+                self.sync_dock_autohide(true);
                 self.start_raises();
             }
             AppEvent::DockAppsChanged => {
@@ -4449,7 +4450,7 @@ impl App {
                 // The self-test puts its own window under the island.
                 if self.selftest.is_none() {
                     self.top_windows = places;
-                    self.sync_dock_autohide();
+                    self.sync_dock_autohide(false);
                     self.request_frame();
                 }
             }
