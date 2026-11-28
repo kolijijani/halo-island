@@ -189,8 +189,9 @@ pub fn open_dock_spec(spec: &str) {
     }
 }
 
-/// Move `files` to the Windows Recycle Bin asynchronously (undoable, respects Explorer confirmation settings).
-pub fn recycle_files(files: &[String]) {
+/// Move `files` to the Windows Recycle Bin asynchronously (undoable, respects Explorer confirmation settings),
+/// then notify `sink` (`DockAppsChanged`) so the dock's Recycle Bin stats refresh.
+pub fn recycle_files_and_notify(files: &[String], sink: Option<crate::events::EventSink>) {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FO_DELETE, SHFILEOPSTRUCTW};
     let mut from: Vec<u16> = Vec::new();
@@ -215,15 +216,65 @@ pub fn recycle_files(files: &[String]) {
         unsafe {
             let _ = SHFileOperationW(&mut op);
         }
+        if let Some(s) = sink {
+            s.send(crate::events::AppEvent::DockAppsChanged);
+        }
     });
 }
 
-/// Empty the Windows Recycle Bin (`SHEmptyRecycleBinW`).
-pub fn empty_recycle_bin(owner: windows::Win32::Foundation::HWND) {
+/// Move `files` to the Windows Recycle Bin asynchronously (undoable, respects Explorer confirmation settings).
+pub fn recycle_files(files: &[String]) {
+    recycle_files_and_notify(files, None);
+}
+
+/// Empty the Windows Recycle Bin (`SHEmptyRecycleBinW`) on a worker thread and refresh dock stats.
+pub fn empty_recycle_bin(owner: windows::Win32::Foundation::HWND, sink: Option<crate::events::EventSink>) {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
-    unsafe {
-        let _ = SHEmptyRecycleBinW(owner, PCWSTR::null(), 0);
+    let owner_raw = owner.0 as isize;
+    run("empty_recycle_bin", move || {
+        unsafe {
+            let hwnd = windows::Win32::Foundation::HWND(owner_raw as *mut _);
+            let _ = SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0);
+        }
+        if let Some(s) = sink {
+            s.send(crate::events::AppEvent::DockAppsChanged);
+        }
+    });
+}
+
+/// Query total item count and total byte size across all Recycle Bins (`SHQueryRecycleBinW`).
+pub fn query_recycle_bin_stats() -> (u64, u64) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.is_ok() {
+        (info.i64NumItems.max(0) as u64, info.i64Size.max(0) as u64)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Format byte size cleanly (`0 B`, `420 KB`, `12.4 MB`, `1.85 GB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.0} KB", (b / KB).max(1.0))
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else if b < TB {
+        format!("{:.2} GB", b / GB)
+    } else {
+        format!("{:.2} TB", b / TB)
     }
 }
 
@@ -387,6 +438,8 @@ fn is_safe_windows_uri(s: &str) -> bool {
         "ms-settings:",
         "ms-availablenetworks:",
         "ms-actioncenter:",
+        "ms-clock:",
+        "outlookcal:",
         "shell:recyclebinfolder",
     ];
     let lower = s.to_ascii_lowercase();

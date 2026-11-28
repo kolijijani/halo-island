@@ -147,6 +147,65 @@ impl Drop for DockWidgets {
     }
 }
 
+fn desktop_insert_after(hwnd: HWND) -> HWND {
+    unsafe {
+        let mut shell_host = HWND::default();
+        let progman = FindWindowW(w!("Progman"), PCWSTR::null()).unwrap_or_default();
+        if !progman.is_invalid() {
+            let def = FindWindowExW(progman, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null()).unwrap_or_default();
+            if !def.is_invalid() {
+                shell_host = progman;
+            }
+        }
+        if shell_host.is_invalid() {
+            let mut worker = HWND::default();
+            for _ in 0..32 {
+                let Ok(next) = FindWindowExW(HWND::default(), worker, w!("WorkerW"), PCWSTR::null()) else {
+                    break;
+                };
+                if next.is_invalid() {
+                    break;
+                }
+                worker = next;
+                let def = FindWindowExW(worker, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null()).unwrap_or_default();
+                if !def.is_invalid() {
+                    shell_host = worker;
+                    break;
+                }
+            }
+        }
+        if !shell_host.is_invalid() {
+            if let Ok(above) = GetWindow(shell_host, GW_HWNDPREV) {
+                if !above.is_invalid() && above != hwnd {
+                    return above;
+                } else if above == hwnd {
+                    return HWND::default();
+                }
+            }
+        }
+        HWND_NOTOPMOST
+    }
+}
+
+fn place_on_desktop(hwnd: HWND, pos: Option<(i32, i32)>) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let after = desktop_insert_after(hwnd);
+    unsafe {
+        if let Some((x, y)) = pos {
+            let flags = if after.is_invalid() {
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+            } else {
+                SWP_NOSIZE | SWP_NOACTIVATE
+            };
+            let _ = SetWindowPos(hwnd, after, x, y, 0, 0, flags);
+        } else if !after.is_invalid() {
+            let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
 impl DockWidgets {
     pub fn open(
         mon: &MonitorInfo,
@@ -154,7 +213,7 @@ impl DockWidgets {
         position: String,
         offset: Option<(i32, i32)>,
         look: &'static Look,
-        shared: Option<SharedD3d>,
+        _shared: Option<SharedD3d>,
     ) -> Result<Self> {
         let scale = mon.scale().max(1.0);
         let size_dip = 2.0 * WIDGET_MARGIN + 2.0 * WIDGET_TILE + WIDGET_GAP;
@@ -178,8 +237,10 @@ impl DockWidgets {
             )?
         };
 
+        // Software layered DIB renders directly into `hwnd` via `UpdateLayeredWindowIndirect`
+        // (zero extra GPU swapchain/visual HWND, crisp alpha hit-testing, and sits cleanly on desktop).
         let mut gfx = match Gfx::new(mon.dpi as f32, hwnd) {
-            Ok(g) => g.secondary(),
+            Ok(g) => g.software_only(),
             Err(e) => {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -187,13 +248,7 @@ impl DockWidgets {
                 return Err(e);
             }
         };
-        gfx.set_shared_d3d(shared);
         let _ = gfx.set_surface(size_px, size_px);
-
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
 
         let mut w = Self {
             hwnd,
@@ -217,6 +272,11 @@ impl DockWidgets {
             dirty: true,
         };
         w.sample_telemetry();
+        w.paint(mon, look);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        place_on_desktop(hwnd, Some(pos));
         Ok(w)
     }
 
@@ -246,10 +306,28 @@ impl DockWidgets {
         if self.hwnd.is_invalid() {
             return;
         }
-        let after = if raised { HWND_TOPMOST } else { HWND_BOTTOM };
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if raised {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        } else {
+            place_on_desktop(self.hwnd, None);
         }
+    }
+
+    pub fn on_monitor_changed(&mut self, mon: &MonitorInfo) {
+        let scale = mon.scale().max(1.0);
+        let size_dip = 2.0 * WIDGET_MARGIN + 2.0 * WIDGET_TILE + WIDGET_GAP;
+        let size_px = (size_dip * scale).ceil() as i32;
+        self.dpi = mon.dpi;
+        self.size_px = size_px;
+        self.pos = Self::compute_pos(mon, size_px, scale, &self.position, self.offset);
+        if let Some(gfx) = self.gfx.as_mut() {
+            gfx.set_dpi(mon.dpi as f32);
+            let _ = gfx.set_surface(size_px, size_px);
+        }
+        place_on_desktop(self.hwnd, Some(self.pos));
+        self.dirty = true;
     }
 
     pub fn widget_at(&self, slot: usize) -> &str {
@@ -339,9 +417,7 @@ impl DockWidgets {
             self.offset = offset;
             let scale = mon.scale().max(1.0);
             self.pos = Self::compute_pos(mon, self.size_px, scale, &self.position, self.offset);
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, HWND_BOTTOM, self.pos.0, self.pos.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-            }
+            place_on_desktop(self.hwnd, Some(self.pos));
             self.dirty = true;
             true
         } else {
@@ -419,8 +495,8 @@ impl DockWidgets {
         let _ = gfx.present(pos.0, pos.1);
         self.dirty = false;
 
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if !self.dragging {
+            place_on_desktop(self.hwnd, None);
         }
     }
 
@@ -583,9 +659,7 @@ impl DockWidgets {
                     let dx = p.x - self.drag_start.0;
                     let dy = p.y - self.drag_start.1;
                     self.pos = (self.initial_pos.0 + dx, self.initial_pos.1 + dy);
-                    unsafe {
-                        let _ = SetWindowPos(self.hwnd, HWND_BOTTOM, self.pos.0, self.pos.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-                    }
+                    place_on_desktop(self.hwnd, Some(self.pos));
                     self.dirty = true;
                     return (Some(LRESULT(0)), None);
                 }
@@ -609,15 +683,15 @@ impl DockWidgets {
 
                 let pt = dip_pt(lp);
                 if let Some(slot) = self.tile_at_point(pt) {
-                    let target = match self.widget_at(slot) {
-                        "clock" | "digital_clock" => "ms-clock:",
-                        "date" | "calendar" => "outlookcal:",
-                        "battery" => "ms-settings:batterysaver",
-                        "system" => "taskmgr.exe",
-                        _ => "",
-                    };
-                    if !target.is_empty() {
-                        crate::shell::open_dock_spec(target);
+                    match self.widget_at(slot) {
+                        "clock" | "digital_clock" => crate::shell::open_system_uri("ms-clock:"),
+                        "date" | "calendar" => crate::shell::open_system_uri("outlookcal:"),
+                        "battery" => crate::shell::open_system_uri("ms-settings:batterysaver"),
+                        "system" => {
+                            let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+                            crate::shell::open(&format!(r"{root}\System32\Taskmgr.exe"));
+                        }
+                        _ => {}
                     }
                     return (Some(LRESULT(0)), None);
                 }
@@ -650,12 +724,6 @@ impl DockWidgets {
                 } else {
                     return (Some(LRESULT(HTTRANSPARENT as isize)), None);
                 }
-            }
-            WM_WINDOWPOSCHANGING => {
-                let p = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
-                p.hwndInsertAfter = HWND_BOTTOM;
-                p.flags &= !SWP_NOZORDER;
-                return (Some(LRESULT(0)), None);
             }
             _ => {}
         }
@@ -705,9 +773,7 @@ impl DockWidgets {
             self.offset = Some(self.pos);
         }
 
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, HWND_BOTTOM, self.pos.0, self.pos.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-        }
+        place_on_desktop(self.hwnd, Some(self.pos));
         self.dirty = true;
 
         Some(WidgetsAction::SaveLayout {
@@ -789,7 +855,7 @@ impl DockWidgets {
                     w.offset = None;
                     let scale = mon.scale().max(1.0);
                     w.pos = Self::compute_pos(mon, w.size_px, scale, &w.position, None);
-                    let _ = SetWindowPos(w.hwnd, HWND_BOTTOM, w.pos.0, w.pos.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                    place_on_desktop(w.hwnd, Some(w.pos));
                     w.dirty = true;
                     Some(WidgetsAction::SaveLayout {
                         items: w.items.clone(),
@@ -811,7 +877,7 @@ impl DockWidgets {
                 w.offset = None;
                 let scale = mon.scale().max(1.0);
                 w.pos = Self::compute_pos(mon, w.size_px, scale, &w.position, None);
-                let _ = SetWindowPos(w.hwnd, HWND_BOTTOM, w.pos.0, w.pos.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                place_on_desktop(w.hwnd, Some(w.pos));
                 w.dirty = true;
                 Some(WidgetsAction::SaveLayout {
                     items: w.items.clone(),

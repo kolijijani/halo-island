@@ -232,3 +232,11 @@
 {"id": "make-screen-snip-button-functional", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Add shell::open_system_uri for ms-screenclip:", "ts": 1795881279}
 {"id": "middle-click-dock-icon-to-close-app", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Handle WM_MBUTTONUP to post WM_CLOSE", "ts": 1795881279}
 {"id": "ensure-all-dock-items-and-buttons-are-fu", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Enable ms-settings/ms-availablenetworks/ms-actioncenter/RecycleBin via open_system_uri", "ts": 1795881279}
+{"id": "blend-weather-background-app-system-stat", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Unified single tray pill with subtle dividers, highlight on hover/active only", "ts": 1795881973}
+{"id": "dock-calendar-click-opens-calendar-from-", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Dock clock/date click toggles CcView::Calendar flyout", "ts": 1795881973}
+{"id": "auto-hide-island-after-dock-triggered-ex", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Add expand_from_dock with collapse grace timer", "ts": 1795881973}
+{"id": "blend-power-icons-shutdown-restart-sleep", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Use translucent circular tinted badges for power icons", "ts": 1795881973}
+{"id": "redesign-mini-handle-for-halo-island", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Slim mini handle to 28x4 DIP with 3 DIP gap", "ts": 1795881973}
+{"id": "put-select-sound-output-next-to-sound-sl", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Add Output pill next to volume slider opening ms-settings:sound", "ts": 1795881973}
+{"id": "scroll-wheel-volume-control-on-dock-and-", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Handle WM_MOUSEWHEEL on dock to adjust master volume", "ts": 1795881973}
+{"id": "quick-window-switcher-peek-on-dock-hover", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Reduce dock hover preview delay to 180ms for snappier window peek/switcher", "ts": 1795881973}

@@ -192,8 +192,10 @@ impl DockAppsWatcher {
         let ranges = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTURESTART),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ];
         let mut hooks = Vec::with_capacity(ranges.len());
         for (min, max) in ranges {
@@ -419,56 +421,10 @@ impl DockAppsWatcher {
                 running_unpinned.push(app);
             }
         }
-        // Prune any recent specs that are now pinned.
-        recent_specs.retain(|r| {
-            !pinned_items.iter().any(|p| {
-                p.launch.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(r))
-                    || p.exe.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(r))
-            })
-        });
-        recent_specs.truncate(3);
-
-        // Build up to 3 recent unpinned items (running if matched, otherwise idle recent).
-        let mut recent_items: Vec<RunningApp> = Vec::new();
-        for spec in recent_specs.iter() {
-            let spec_trim = spec.trim();
-            if spec_trim.is_empty() {
-                continue;
-            }
-            if let Some(pos) = running_unpinned.iter().position(|r| {
-                r.launch.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(spec_trim))
-                    || r.exe.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(spec_trim))
-            }) {
-                recent_items.push(running_unpinned.remove(pos));
-                continue;
-            }
-            let key = format!("rec:{}", spec_trim.to_ascii_lowercase());
-            let meta = self.resolve_pinned_meta(&key, spec_trim);
-            if meta.icon.is_none() && meta.exe.is_none() && meta.aumid.is_none() {
-                continue;
-            }
-            recent_items.push(RunningApp {
-                key,
-                name: meta.name,
-                exe: meta.exe,
-                aumid: meta.aumid,
-                launch: Some(spec_trim.to_string()),
-                profile_directory: meta.profile_directory,
-                pinned: false,
-                running: false,
-                hwnd: HWND::default(),
-                windows: Vec::new(),
-                minimized: false,
-                focused: false,
-                icon: meta.icon,
-                thumb: None,
-                badge: 0,
-                progress: None,
-            });
-        }
+        recent_specs.clear();
 
         let mut out = pinned_items;
-        for app in recent_items.into_iter().chain(running_unpinned) {
+        for app in running_unpinned {
             if out.len() >= MAX_APPS {
                 break;
             }
@@ -713,7 +669,12 @@ unsafe extern "system" fn on_win_event(
     }
     let is_obj = matches!(
         event,
-        EVENT_OBJECT_CREATE | EVENT_OBJECT_DESTROY | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE
+        EVENT_OBJECT_CREATE
+            | EVENT_OBJECT_DESTROY
+            | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_CLOAKED
+            | EVENT_OBJECT_UNCLOAKED
     );
     if is_obj && (id_object != OBJID_WINDOW.0 || id_child != 0) {
         return;
@@ -769,6 +730,248 @@ pub fn close_windows(windows: &[(HWND, String)], primary: HWND) {
         for &(h, _) in windows {
             if !h.is_invalid() && IsWindow(h).as_bool() {
                 let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// True if any visible, uncloaked, non-minimized top-level app window on `monitor`
+/// is maximized (`IsZoomed`) or spans the monitor height/width so the dock should auto-hide.
+pub fn has_maximized_window_on_monitor(monitor: isize, self_pid: u32) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+    if monitor == 0 {
+        return false;
+    }
+    let hmon = HMONITOR(monitor as *mut c_void);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mon_rc = unsafe {
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcMonitor
+        } else {
+            return false;
+        }
+    };
+    let mon_w = (mon_rc.right - mon_rc.left).max(1);
+    let mon_h = (mon_rc.bottom - mon_rc.top).max(1);
+
+    struct Check {
+        hmon: HMONITOR,
+        mon_rc: RECT,
+        mon_w: i32,
+        mon_h: i32,
+        self_pid: u32,
+        found: bool,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lp.0 as *mut Check) };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == ctx.self_pid {
+                return BOOL(1);
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
+                return BOOL(1);
+            }
+            if (ex & WS_EX_NOACTIVATE.0) != 0 {
+                return BOOL(1);
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+            let mut cls_buf = [0u16; 64];
+            let cls_n = GetClassNameW(hwnd, &mut cls_buf) as usize;
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_n]);
+            if matches!(
+                cls.as_str(),
+                "#32769"
+                    | "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "XamlExplorerHostIslandWindow"
+                    | "MultitaskingViewFrame"
+            ) {
+                return BOOL(1);
+            }
+            if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != ctx.hmon {
+                return BOOL(1);
+            }
+            if IsZoomed(hwnd).as_bool() {
+                ctx.found = true;
+                return BOOL(0);
+            }
+            if let Some(rc) = window_frame_rect(hwnd) {
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                // Also auto-hide if a window's bottom reaches the dock zone (within 72px of screen bottom)
+                // while spanning almost the full height (e.g. snapped / borderless maximized).
+                if h >= (ctx.mon_h * 92 / 100) && w >= (ctx.mon_w * 48 / 100) && rc.bottom >= ctx.mon_rc.bottom - 72 {
+                    ctx.found = true;
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut chk = Check {
+        hmon,
+        mon_rc,
+        mon_w,
+        mon_h,
+        self_pid,
+        found: false,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut chk as *mut Check as isize));
+    }
+    chk.found
+}
+
+/// Safely maximize normal resizable top-level app windows on `monitor` when the dock starts,
+/// returning `(HWND, WINDOWPLACEMENT)` pairs so original placements can be restored on exit/disable.
+pub fn maximize_existing_windows_on_monitor(monitor: isize, self_pid: u32) -> Vec<(HWND, WINDOWPLACEMENT)> {
+    use windows::Win32::Graphics::Gdi::HMONITOR;
+    if monitor == 0 {
+        return Vec::new();
+    }
+    let hmon = HMONITOR(monitor as *mut c_void);
+
+    struct Collect {
+        hmon: HMONITOR,
+        self_pid: u32,
+        targets: Vec<(HWND, WINDOWPLACEMENT)>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lp.0 as *mut Collect) };
+        unsafe {
+            if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == ctx.self_pid {
+                return BOOL(1);
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (style & WS_MAXIMIZEBOX.0) == 0
+                || (style & WS_THICKFRAME.0) == 0
+                || (style & WS_CAPTION.0) == 0
+                || (style & WS_POPUP.0) != 0
+            {
+                return BOOL(1);
+            }
+            if (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_DLGMODALFRAME.0)) != 0 {
+                return BOOL(1);
+            }
+            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                if !owner.is_invalid() {
+                    return BOOL(1);
+                }
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+            if GetWindowTextLengthW(hwnd) <= 0 {
+                return BOOL(1);
+            }
+            let mut cls_buf = [0u16; 64];
+            let cls_n = GetClassNameW(hwnd, &mut cls_buf) as usize;
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_n]);
+            if matches!(
+                cls.as_str(),
+                "#32770"
+                    | "#32769"
+                    | "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+            ) {
+                return BOOL(1);
+            }
+            if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != ctx.hmon {
+                return BOOL(1);
+            }
+            // If already maximized (under the old smaller work area), re-maximizing after SPI_SETWORKAREA
+            // lets Windows expand it to full screen; if normal-sized, save placement and maximize cleanly.
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                if !IsZoomed(hwnd).as_bool() {
+                    ctx.targets.push((hwnd, wp));
+                } else {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut col = Collect {
+        hmon,
+        self_pid,
+        targets: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut col as *mut Collect as isize));
+        let fg = GetForegroundWindow();
+        for &(hwnd, _) in &col.targets {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+        if !fg.is_invalid() && IsWindow(fg).as_bool() {
+            let _ = SetForegroundWindow(fg);
+        }
+    }
+    col.targets
+}
+
+/// Restore windows previously maximized by `maximize_existing_windows_on_monitor`.
+pub fn restore_maximized_windows(saved: &mut Vec<(HWND, WINDOWPLACEMENT)>) {
+    unsafe {
+        for (hwnd, wp) in saved.drain(..) {
+            if !hwnd.is_invalid() && IsWindow(hwnd).as_bool() && IsZoomed(hwnd).as_bool() {
+                let _ = SetWindowPlacement(hwnd, &wp);
             }
         }
     }
@@ -1004,7 +1207,7 @@ fn running_identity(w: &InspectedWin) -> String {
 
 fn inspect_window(hwnd: HWND, self_pid: u32) -> Option<InspectedWin> {
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
             return None;
         }
         let mut pid = 0u32;

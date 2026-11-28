@@ -29,6 +29,7 @@ pub const FLYOUT_CLASS: PCWSTR = w!("Halo.DockFlyout");
 /// Tracks whether Halo Island currently hid the Windows system taskbar so we
 /// always restore it cleanly when the dock turns off or the process exits.
 static TASKBAR_HIDDEN_BY_HALO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PREV_WORK_AREA: std::sync::Mutex<Option<RECT>> = std::sync::Mutex::new(None);
 
 /// Not exported by windows-rs 0.58's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -486,7 +487,7 @@ pub enum DockCmd {
 pub enum DockMenuTarget {
     Shelf,
     App(RunningApp),
-    Trash,
+    Trash { items: u64, bytes: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -550,19 +551,22 @@ pub fn register_flyout(wndproc: crate::window::WndProc) -> Result<()> {
     register_class(FLYOUT_CLASS, wndproc)
 }
 
-/// Hide or restore the Windows system taskbar (`Shell_TrayWnd` + `Shell_SecondaryTrayWnd`).
-/// When `hide` is `false`, restores the taskbar only if Halo previously hid it.
+/// Hide or restore the Windows system taskbar (`Shell_TrayWnd` + `Shell_SecondaryTrayWnd`),
+/// expanding the primary work area to full screen while hidden and restoring it cleanly on exit/disable.
 pub fn set_system_taskbar_hidden(hide: bool) {
     use std::sync::atomic::Ordering;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
     if cfg!(test) {
         TASKBAR_HIDDEN_BY_HALO.store(hide, Ordering::SeqCst);
         return;
     }
-    if hide {
-        TASKBAR_HIDDEN_BY_HALO.store(true, Ordering::Release);
+    let first_hide = if hide {
+        !TASKBAR_HIDDEN_BY_HALO.swap(true, Ordering::AcqRel)
     } else if !TASKBAR_HIDDEN_BY_HALO.swap(false, Ordering::AcqRel) {
         return;
-    }
+    } else {
+        false
+    };
     let cmd = if hide { SW_HIDE } else { SW_SHOWNA };
     for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
         let mut after = HWND::default();
@@ -579,6 +583,51 @@ pub fn set_system_taskbar_hidden(hide: bool) {
             }
             unsafe {
                 let _ = ShowWindow(bar, cmd);
+            }
+        }
+    }
+    unsafe {
+        if hide && first_hide {
+            let mut work = RECT::default();
+            if SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work as *mut RECT as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+            {
+                let hmon = MonitorFromPoint(POINT { x: work.left, y: work.top }, MONITOR_DEFAULTTOPRIMARY);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() && work.bottom < mi.rcMonitor.bottom {
+                    if let Ok(mut slot) = PREV_WORK_AREA.lock() {
+                        if slot.is_none() {
+                            *slot = Some(work);
+                        }
+                    }
+                    let mut full = work;
+                    full.bottom = mi.rcMonitor.bottom;
+                    let _ = SystemParametersInfoW(
+                        SPI_SETWORKAREA,
+                        0,
+                        Some(&mut full as *mut RECT as *mut _),
+                        SPIF_SENDCHANGE,
+                    );
+                }
+            }
+        } else if !hide {
+            if let Ok(mut slot) = PREV_WORK_AREA.lock() {
+                if let Some(mut prev) = slot.take() {
+                    let _ = SystemParametersInfoW(
+                        SPI_SETWORKAREA,
+                        0,
+                        Some(&mut prev as *mut RECT as *mut _),
+                        SPIF_SENDCHANGE,
+                    );
+                }
             }
         }
     }
@@ -856,12 +905,18 @@ pub fn peek_hit_rect(surf_w: f32) -> Rect {
 /// capsule (or the tucked peek handle) so empty desktop areas stay click-through.
 pub fn hit_mask_for(surf_w: f32, count: usize, tucked: bool, tuck_t: f32) -> HitMask {
     let r = shelf_rect(surf_w, count, tuck_t);
-    hit_mask_for_shelf(surf_w, r, 0.0, tucked, tuck_t)
+    hit_mask_for_shelf(surf_w, r, 0.0, tucked, tuck_t, false)
 }
 
-fn hit_mask_for_shelf(surf_w: f32, shelf: Rect, lift: f32, tucked: bool, tuck_t: f32) -> HitMask {
+fn hit_mask_for_shelf(surf_w: f32, shelf: Rect, lift: f32, tucked: bool, tuck_t: f32, auto_reveal: bool) -> HitMask {
     if tucked && tuck_t >= 0.85 {
-        HitMask { rect: Some(peek_hit_rect(surf_w)), notch: None, pill: None }
+        let r = if auto_reveal {
+            let w = shelf.w.max(PEEK_W + 20.0).min(surf_w.max(48.0));
+            Rect::new((surf_w - w) * 0.5, SURF_H - PEEK_HIT_H, w, PEEK_HIT_H)
+        } else {
+            peek_hit_rect(surf_w)
+        };
+        HitMask { rect: Some(r), notch: None, pill: None }
     } else {
         let lift = lift.max(0.0);
         let r = Rect::new(shelf.x, (shelf.y - lift).max(0.0), shelf.w, shelf.h + lift);
@@ -943,9 +998,15 @@ pub struct Dock {
     shown: bool,
     fs_hidden: bool,
     tucked: bool,
+    manual_tuck: bool,
+    auto_tuck: bool,
+    hover_reveal: bool,
     tuck: Spring,
     apps: Vec<RunningApp>,
     thumbs: std::collections::HashMap<isize, (Image, Option<RECT>)>,
+    trash_items: u64,
+    trash_bytes: u64,
+    trash_checked_at: Option<std::time::Instant>,
     scales: Vec<Spring>,
     slot_x_offsets: Vec<Spring>,
     bounces: Vec<f32>,
@@ -1028,6 +1089,7 @@ impl Dock {
         let halo_icon = std::env::current_exe().ok().and_then(|p| {
             crate::services::dock_apps::extract_app_icon(HWND::default(), p.to_str(), None)
         });
+        let (trash_items, trash_bytes) = crate::shell::query_recycle_bin_stats();
         Ok(Self {
             gfx: Some(gfx),
             glass: crate::glass::Glass::new_secondary(look.light),
@@ -1041,9 +1103,15 @@ impl Dock {
             shown: false,
             fs_hidden: false,
             tucked: false,
+            manual_tuck: false,
+            auto_tuck: false,
+            hover_reveal: false,
             tuck: Spring::smooth(0.0),
             apps: Vec::new(),
             thumbs: std::collections::HashMap::new(),
+            trash_items,
+            trash_bytes,
+            trash_checked_at: Some(std::time::Instant::now()),
             scales: (0..ANCHOR_SLOTS.len() + 2).map(|_| mag_spring(1.0)).collect(),
             slot_x_offsets: (0..ANCHOR_SLOTS.len() + 2).map(|_| shift_spring(0.0)).collect(),
             bounces: vec![0.0; ANCHOR_SLOTS.len() + 2],
@@ -1112,6 +1180,10 @@ impl Dock {
     pub fn set_stack_open(&mut self, open: bool) {
         if self.stack_open != open {
             self.stack_open = open;
+            if !open && self.mouse.is_none() {
+                self.hover_reveal = false;
+            }
+            self.sync_effective_tuck(false);
             self.dirty = true;
         }
     }
@@ -1119,6 +1191,10 @@ impl Dock {
     pub fn set_ctrl_open(&mut self, open: bool) {
         if self.ctrl_open != open {
             self.ctrl_open = open;
+            if !open && self.mouse.is_none() {
+                self.hover_reveal = false;
+            }
+            self.sync_effective_tuck(false);
             self.dirty = true;
         }
     }
@@ -1126,7 +1202,34 @@ impl Dock {
     pub fn set_preview_open(&mut self, open: bool) {
         if self.preview_open != open {
             self.preview_open = open;
+            if !open && self.mouse.is_none() {
+                self.hover_reveal = false;
+            }
+            self.sync_effective_tuck(false);
             self.dirty = true;
+        }
+    }
+
+    /// Refresh Recycle Bin item count and byte size (`SHQueryRecycleBinW`), returning `true` if changed.
+    pub fn refresh_trash_stats(&mut self) -> bool {
+        let (items, bytes) = crate::shell::query_recycle_bin_stats();
+        self.trash_checked_at = Some(std::time::Instant::now());
+        if self.trash_items != items || self.trash_bytes != bytes {
+            self.trash_items = items;
+            self.trash_bytes = bytes;
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refresh_trash_stats_throttled(&mut self) {
+        let due = self
+            .trash_checked_at
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3));
+        if due {
+            let _ = self.refresh_trash_stats();
         }
     }
 
@@ -1603,9 +1706,19 @@ impl Dock {
         }
     }
 
-    pub fn set_tucked(&mut self, tucked: bool, instant: bool) {
+    fn effective_tuck(&self) -> bool {
+        self.manual_tuck
+            || (self.auto_tuck
+                && !self.hover_reveal
+                && !self.stack_open
+                && !self.ctrl_open
+                && !self.preview_open
+                && !self.dragging_app)
+    }
+
+    fn apply_tuck_state(&mut self, tucked: bool, instant: bool) -> bool {
         if self.tucked == tucked {
-            return;
+            return false;
         }
         self.tucked = tucked;
         let goal = if tucked { 1.0 } else { 0.0 };
@@ -1623,6 +1736,33 @@ impl Dock {
         }
         self.mask = None;
         self.dirty = true;
+        true
+    }
+
+    fn sync_effective_tuck(&mut self, instant: bool) -> bool {
+        let want = self.effective_tuck();
+        self.apply_tuck_state(want, instant)
+    }
+
+    pub fn set_auto_tuck(&mut self, auto_tuck: bool, instant: bool) -> bool {
+        if self.auto_tuck == auto_tuck {
+            return false;
+        }
+        self.auto_tuck = auto_tuck;
+        if !auto_tuck {
+            self.hover_reveal = false;
+        } else if self.mouse.is_some() {
+            self.hover_reveal = true;
+        }
+        self.sync_effective_tuck(instant)
+    }
+
+    pub fn set_tucked(&mut self, tucked: bool, instant: bool) {
+        self.manual_tuck = tucked;
+        if !tucked && self.auto_tuck {
+            self.hover_reveal = true;
+        }
+        let _ = self.sync_effective_tuck(instant);
     }
 
     pub fn toggle_tuck(&mut self, instant: bool) {
@@ -1724,6 +1864,13 @@ impl Dock {
                 let moved = self.mouse != Some(p);
                 self.mouse = Some(p);
 
+                if self.auto_tuck && !self.manual_tuck && !self.hover_reveal && p.y >= SURF_H - PEEK_HIT_H - 6.0 {
+                    self.hover_reveal = true;
+                    let _ = self.sync_effective_tuck(instant);
+                    self.dirty = true;
+                    return (Some(LRESULT(0)), DockAction::RequestFrame);
+                }
+
                 // Drag-to-reorder & drag-out-to-unpin for pinned app slots.
                 if let (Some(slot_idx), Some(start)) = (self.pressed, self.drag_start) {
                     if self.cfg.show_apps
@@ -1803,6 +1950,9 @@ impl Dock {
                 }
 
                 let next_hover = self.slot_at(p);
+                if next_hover != self.hovered && next_hover == Some(self.trash_slot_index()) {
+                    self.refresh_trash_stats_throttled();
+                }
                 let next_tray = if next_hover.is_none() { self.tray_zone_at(p) } else { None };
                 let hover_changed = next_hover != self.hovered || next_tray != self.hovered_tray;
                 self.hovered = next_hover;
@@ -1823,13 +1973,18 @@ impl Dock {
                 self.tracking = false;
                 self.mouse = None;
                 self.drag_start = None;
+                let mut auto_hid = false;
+                if self.hover_reveal && !self.stack_open && !self.ctrl_open && !self.preview_open {
+                    self.hover_reveal = false;
+                    auto_hid = self.sync_effective_tuck(instant);
+                }
                 let had_ui = self.hovered.take().is_some()
                     || self.pressed.take().is_some()
                     || self.hovered_tray.take().is_some()
                     || self.pressed_tray.take().is_some();
                 let had_mag = self.scales.iter().any(|s| s.target > 1.0 + MAG_EPS || s.value > 1.0 + MAG_EPS);
                 self.reset_mag_targets(instant);
-                if had_ui || had_mag {
+                if auto_hid || had_ui || had_mag {
                     self.dirty = true;
                     return (Some(LRESULT(0)), DockAction::RequestFrame);
                 }
@@ -2068,7 +2223,13 @@ impl Dock {
             WM_RBUTTONUP => {
                 let p = to_dip(lp, self.scale());
                 let target = match self.slot_at(p) {
-                    Some(i) if i == self.trash_slot_index() => DockMenuTarget::Trash,
+                    Some(i) if i == self.trash_slot_index() => {
+                        let _ = self.refresh_trash_stats();
+                        DockMenuTarget::Trash {
+                            items: self.trash_items,
+                            bytes: self.trash_bytes,
+                        }
+                    }
                     Some(i) => {
                         let vis_apps = self.visible_apps();
                         if i >= ANCHOR_SLOTS.len() && i < ANCHOR_SLOTS.len() + vis_apps.len() {
@@ -2240,6 +2401,8 @@ impl Dock {
             (theme_look, None)
         };
         let apps_slice: &[RunningApp] = if show_apps { &self.apps } else { &[] };
+        let trash_items = self.trash_items;
+        let trash_bytes = self.trash_bytes;
         match gfx.begin(full) {
             Ok(mut c) => {
                 draw_dock(
@@ -2270,6 +2433,8 @@ impl Dock {
                     &tray,
                     hovered_tray,
                     pressed_tray,
+                    trash_items,
+                    trash_bytes,
                 );
                 if let Err(e) = gfx.end() {
                     crate::pwarn!("dock: EndDraw failed ({e})");
@@ -2292,7 +2457,14 @@ impl Dock {
         }
 
         if gfx.needs_hit_mask() {
-            let mask = hit_mask_for_shelf(surf_w, shelf, max_lift, self.tucked, tuck_t);
+            let mask = hit_mask_for_shelf(
+                surf_w,
+                shelf,
+                max_lift,
+                self.tucked,
+                tuck_t,
+                self.auto_tuck && !self.manual_tuck,
+            );
             let settled = self.tuck.is_settled_eps(TUCK_EPS)
                 && self.scales.iter().all(|s| s.is_settled_eps(MAG_EPS))
                 && self.bounces.iter().all(|&b| b <= 0.0);
@@ -2773,8 +2945,8 @@ fn draw_downloads_stack_icon(
     c.stroke_rrect(tile, tr, tile_rim, 1.0);
 }
 
-/// Draw the macOS Trash / Recycle Bin squircle tile icon: authentic wire-mesh ribbed desktop wastebasket with papers.
-fn draw_trash_slot_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, light: bool, is_hover: bool) {
+/// Draw the macOS Trash / Recycle Bin squircle tile icon: authentic wire-mesh ribbed desktop wastebasket with papers when non-empty.
+fn draw_trash_slot_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, light: bool, is_hover: bool, has_items: bool) {
     let bg = if light {
         Color::rgba(0.92, 0.94, 0.97, 0.88)
     } else {
@@ -2815,11 +2987,11 @@ fn draw_trash_slot_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, light: bool, is
     let bot_l = Point::new(cx - bw * 0.48, bot_y);
     let bot_r = Point::new(cx + bw * 0.48, bot_y);
 
-    // Crumpled papers peeking over the top rim
-    // Paper 1 (ivory note)
-    c.fill_rrect(Rect::new(cx - rw * 0.42, cy - bh * 0.60, rw * 0.38, bh * 0.32), 2.0, Color::white(0.96));
-    // Paper 2 (cyan blueprint note)
-    c.fill_rrect(Rect::new(cx - rw * 0.05, cy - bh * 0.52, rw * 0.36, bh * 0.28), 1.5, Color::hex(0x38BDF8).with_alpha(0.90));
+    if has_items {
+        // Crumpled papers peeking over the top rim when Recycle Bin has items
+        c.fill_rrect(Rect::new(cx - rw * 0.42, cy - bh * 0.60, rw * 0.38, bh * 0.32), 2.0, Color::white(0.96));
+        c.fill_rrect(Rect::new(cx - rw * 0.05, cy - bh * 0.52, rw * 0.36, bh * 0.28), 1.5, Color::hex(0x38BDF8).with_alpha(0.90));
+    }
 
     // Canister mesh body
     let body_col = if light {
@@ -2949,6 +3121,8 @@ fn draw_dock(
     tray: &DockTrayState,
     hovered_tray: Option<DockTrayZone>,
     pressed_tray: Option<DockTrayZone>,
+    trash_items: u64,
+    trash_bytes: u64,
 ) {
     let light = look.light;
     let theme_ink = look.ink;
@@ -3173,7 +3347,11 @@ fn draw_dock(
                     let is_press = pressed == Some(trash_idx);
                     let tile = if is_press { sr.inset(1.5, 1.5) } else { sr };
                     let tr = (tile.w * 0.25).clamp(8.0, 15.0);
-                    draw_trash_slot_icon(c, tile, tr, light, is_hover);
+                    let has_items = trash_items > 0 || trash_bytes > 0;
+                    draw_trash_slot_icon(c, tile, tr, light, is_hover, has_items);
+                    if trash_items > 0 {
+                        draw_dock_badge(c, tile, trash_items.min(999) as u16, DockBadgeStyle::Blue, badge_mode);
+                    }
                 }
 
                 if let Some(sx) = sep3_x {
@@ -3341,13 +3519,25 @@ fn draw_dock(
                     }
                 }
 
+                let trash_tip: String;
                 let tip: Option<(&str, Rect)> = if let Some(i) = hovered {
                     let label = if i < ANCHOR_SLOTS.len() {
                         Some(ANCHOR_SLOTS[i].label)
                     } else if Some(i) == dl_idx {
                         Some("Downloads")
                     } else if i == trash_idx {
-                        Some("Trash")
+                        trash_tip = if trash_items == 0 && trash_bytes == 0 {
+                            "Recycle Bin — Empty".to_string()
+                        } else {
+                            let unit = if trash_items == 1 { "item" } else { "items" };
+                            format!(
+                                "Recycle Bin — {} {} ({})",
+                                trash_items,
+                                unit,
+                                crate::shell::format_bytes(trash_bytes)
+                            )
+                        };
+                        Some(trash_tip.as_str())
                     } else {
                         apps.get(i - ANCHOR_SLOTS.len()).and_then(|a| {
                             if preview_open && a.running {
@@ -3478,9 +3668,23 @@ pub fn show_menu(owner: HWND, pt: POINT, tucked: bool, target: &DockMenuTarget) 
                     push_item("Quit", DockCmd::QuitApp(app.windows.clone(), app.hwnd));
                 }
             }
-            DockMenuTarget::Trash => {
+            DockMenuTarget::Trash { items, bytes } => {
+                let summary = if *items == 0 && *bytes == 0 {
+                    "Recycle Bin — Empty".to_string()
+                } else {
+                    let unit = if *items == 1 { "item" } else { "items" };
+                    format!("Recycle Bin — {} {} • {}", items, unit, crate::shell::format_bytes(*bytes))
+                };
+                let sw_info: Vec<u16> = summary.encode_utf16().chain(Some(0)).collect();
+                let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, PCWSTR(sw_info.as_ptr()));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 push_item("Open Recycle Bin", DockCmd::OpenRecycleBin);
-                push_item("Empty Recycle Bin", DockCmd::EmptyRecycleBin);
+                if *items == 0 && *bytes == 0 {
+                    let ew: Vec<u16> = "Empty Recycle Bin".encode_utf16().chain(Some(0)).collect();
+                    let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, PCWSTR(ew.as_ptr()));
+                } else {
+                    push_item("Empty Recycle Bin", DockCmd::EmptyRecycleBin);
+                }
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 push_item("Dock Settings…", DockCmd::OpenSettings);
             }
@@ -5043,6 +5247,8 @@ pub struct DockControlCenter {
     tray_opened_at: std::time::Instant,
     tray_shown: Vec<(u32, u32)>,
     tray_hot: Option<usize>,
+    tray_menu_until: Option<std::time::Instant>,
+    tray_menu_pid: Option<u32>,
     hovered: Option<FlyoutZone>,
     dragging_vol: bool,
     dragging_bright: bool,
@@ -5124,6 +5330,8 @@ impl DockControlCenter {
             tray_opened_at: std::time::Instant::now(),
             tray_shown: Vec::new(),
             tray_hot: None,
+            tray_menu_until: None,
+            tray_menu_pid: None,
             hovered: None,
             dragging_vol: false,
             dragging_bright: false,
@@ -5166,6 +5374,8 @@ impl DockControlCenter {
 
     fn stop_tray_host(&mut self) {
         self.update_tray_hover(None);
+        self.tray_menu_until = None;
+        self.tray_menu_pid = None;
         if self.tray_hosted || crate::services::tray_host::running() {
             unsafe {
                 let _ = KillTimer(self.hwnd, 77);
@@ -5192,6 +5402,59 @@ impl DockControlCenter {
             }
         }
         self.dirty = true;
+    }
+
+    pub fn suppress_foreground_close(&self) -> bool {
+        if self.view != CcView::Tray {
+            return false;
+        }
+        let has_win32_menu = unsafe {
+            FindWindowW(w!("#32768"), PCWSTR::null())
+                .ok()
+                .is_some_and(|m| !m.is_invalid() && IsWindowVisible(m).as_bool())
+        };
+        has_win32_menu || self.tray_menu_until.is_some_and(|t| std::time::Instant::now() < t)
+    }
+
+    pub fn owns_tray_popup_point(&mut self, pt: POINT) -> bool {
+        if self.view != CcView::Tray {
+            return false;
+        }
+        unsafe {
+            let hit = WindowFromPoint(pt);
+            if hit.is_invalid() {
+                self.tray_menu_until = None;
+                self.tray_menu_pid = None;
+                return false;
+            }
+            let root = {
+                let r = GetAncestor(hit, GA_ROOT);
+                if r.is_invalid() { hit } else { r }
+            };
+            for w in [hit, root] {
+                let mut cls = [0u16; 64];
+                let n = GetClassNameW(w, &mut cls) as usize;
+                let s = String::from_utf16_lossy(&cls[..n]);
+                if matches!(
+                    s.as_str(),
+                    "#32768" | "Xaml_WindowedPopupClass" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland"
+                ) {
+                    return true;
+                }
+            }
+            if self.tray_menu_until.is_some_and(|t| std::time::Instant::now() < t) {
+                if let Some(menu_pid) = self.tray_menu_pid {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(root, Some(&mut pid));
+                    if pid != 0 && pid == menu_pid {
+                        return true;
+                    }
+                }
+            }
+        }
+        self.tray_menu_until = None;
+        self.tray_menu_pid = None;
+        false
     }
 
     pub fn set_brightness_pct(&mut self, pct: u8) -> bool {
@@ -5650,13 +5913,23 @@ impl DockControlCenter {
                 if self.view == CcView::Tray {
                     let p = to_dip(lp, self.scale());
                     if let Some(FlyoutZone::TrayCell(cell)) = self.hit_test(p) {
+                        let mut target_pid = None;
                         self.with_tray_icon(cell, |ic| {
+                            let mut pid = 0u32;
+                            unsafe {
+                                GetWindowThreadProcessId(HWND(ic.hwnd as *mut _), Some(&mut pid));
+                            }
+                            if pid != 0 {
+                                target_pid = Some(pid);
+                            }
                             crate::services::tray_host::send_mouse(ic, crate::services::tray_host::WM_RBUTTONDOWN_MSG);
                             crate::services::tray_host::send_mouse(ic, crate::services::tray_host::WM_RBUTTONUP_MSG);
                             if ic.version >= 3 {
                                 crate::services::tray_host::send_mouse(ic, crate::services::tray_host::WM_CONTEXTMENU_MSG);
                             }
                         });
+                        self.tray_menu_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
+                        self.tray_menu_pid = target_pid;
                         return (Some(LRESULT(0)), FlyoutAction::None);
                     }
                 }

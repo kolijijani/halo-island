@@ -560,6 +560,8 @@ pub struct App {
     dock_preview_pending: Option<String>,
     /// Global low-level mouse hook, active ONLY while transient dock popovers (Flyout/Stack/Launchpad) are open.
     dock_click_hook: Option<HHOOK>,
+    /// Original `WINDOWPLACEMENT`s of windows safely maximized on dock startup so they restore on disable/exit.
+    dock_saved_placements: Vec<(HWND, WINDOWPLACEMENT)>,
     wifi_connected: Option<bool>,
     wifi_ssid: String,
     wifi_internet: Option<bool>,
@@ -889,6 +891,7 @@ impl App {
             dock_preview: None,
             dock_preview_pending: None,
             dock_click_hook: None,
+            dock_saved_placements: Vec::new(),
             wifi_connected: None,
             wifi_ssid: String::new(),
             wifi_internet: None,
@@ -1047,11 +1050,14 @@ impl App {
         self.save_now();
         self.settings_win = None;
         crate::dock::set_system_taskbar_hidden(false);
+        services::dock_apps::restore_maximized_windows(&mut self.dock_saved_placements);
         crate::dock_genie::set_system_min_animate(true);
         self.dock = None;
         self.dock_apps = None;
         self.dock_stack = None;
         self.dock_flyout = None;
+        self.dock_launchpad = None;
+        self.dock_widgets = None;
         self.dock_genie = None;
         self.dock_preview = None;
         self.dock_preview_pending = None;
@@ -1841,6 +1847,7 @@ impl App {
             WM_QUERYENDSESSION => Some(LRESULT(1)),
             WM_ENDSESSION => {
                 crate::dock::set_system_taskbar_hidden(false);
+                services::dock_apps::restore_maximized_windows(&mut self.dock_saved_placements);
                 self.save_now();
                 // Windows ends Halo without shutdown(): stop the frame count's
                 // trace session now, or it would outlive the sign-in.
@@ -1993,12 +2000,17 @@ impl App {
 
     /// Create or destroy the bottom dock window to match `Settings::dock_enabled` + Halo Pro.
     fn sync_dock(&mut self) {
-        if crate::dock::dock_allowed(self.st.settings.dock_enabled, self.st.settings.pro, self.in_selftest) {
+        if crate::dock::dock_allowed(self.st.settings.dock_enabled, self.st.pro_on(), self.in_selftest) {
             let look = self.dock_look();
             let cfg = self.dock_config();
             let hide_tb = self.st.settings.dock_hide_taskbar;
             crate::dock::set_system_taskbar_hidden(hide_tb);
             if self.dock.is_none() {
+                if hide_tb && !self.in_selftest && self.selftest.is_none() {
+                    let self_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+                    self.dock_saved_placements =
+                        services::dock_apps::maximize_existing_windows_on_monitor(self.monitor.handle, self_pid);
+                }
                 let shared = self.gfx.d3d_handles();
                 match crate::dock::Dock::with_look(&self.monitor, look, shared) {
                     Ok(mut d) => {
@@ -2014,11 +2026,15 @@ impl App {
                         pinfo!("dock: enabled");
                         self.dock = Some(d);
                         self.dock_apps = Some(watcher);
+                        self.sync_dock_autohide();
                         self.request_frame();
                     }
                     Err(e) => pwarn!("dock: couldn't create window ({e})"),
                 }
             } else {
+                if !hide_tb && !self.dock_saved_placements.is_empty() {
+                    services::dock_apps::restore_maximized_windows(&mut self.dock_saved_placements);
+                }
                 if let Some(d) = self.dock.as_mut() {
                     let mut changed = d.set_config(&self.monitor, cfg);
                     if let Some(w) = self.dock_apps.as_mut() {
@@ -2037,10 +2053,12 @@ impl App {
                 if !cfg.show_tray {
                     self.close_dock_flyout();
                 }
+                self.sync_dock_autohide();
                 self.sync_dock_tray();
             }
         } else {
             crate::dock::set_system_taskbar_hidden(false);
+            services::dock_apps::restore_maximized_windows(&mut self.dock_saved_placements);
             crate::dock_genie::set_system_min_animate(true);
             self.dock_apps = None;
             self.dock_stack = None;
@@ -2053,6 +2071,20 @@ impl App {
             }
         }
         self.sync_dock_widgets();
+    }
+
+    fn sync_dock_autohide(&mut self) {
+        if self.in_selftest || self.selftest.is_some() || self.locked || self.display_off {
+            return;
+        }
+        let instant = self.reduce_motion || self.st.power.saver;
+        let Some(d) = self.dock.as_mut() else { return };
+        let self_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+        let has_max =
+            services::dock_apps::has_maximized_window_on_monitor(self.monitor.handle, self_pid);
+        if d.set_auto_tuck(has_max, instant) {
+            self.request_frame();
+        }
     }
 
     fn dock_tray_state(&self) -> crate::dock::DockTrayState {
@@ -2409,9 +2441,13 @@ impl App {
         if !self.has_dock_popover_open() {
             return;
         }
-        if !self.is_screen_point_in_dock_or_popovers(pt) {
-            self.close_dock_popovers();
+        if self.is_screen_point_in_dock_or_popovers(pt) {
+            return;
         }
+        if self.dock_flyout.as_mut().is_some_and(|f| f.owns_tray_popup_point(pt)) {
+            return;
+        }
+        self.close_dock_popovers();
     }
 
     fn sync_dock_click_hook(&mut self) {
@@ -2449,11 +2485,12 @@ impl App {
                 &self.st.settings.dock_pinned,
                 &mut self.st.settings.dock_recent,
             );
-            changed = d.set_apps(apps);
+            changed = d.set_apps(apps) | d.refresh_trash_stats();
         }
         if self.st.settings.dock_recent != prev_rec {
             self.save_settings();
         }
+        self.sync_dock_autohide();
         if changed {
             self.request_frame();
         }
@@ -2843,7 +2880,7 @@ impl App {
             }
             crate::dock::DockAction::DropToRecycleBin(paths) => {
                 self.close_dock_popovers();
-                crate::shell::recycle_files(&paths);
+                crate::shell::recycle_files_and_notify(&paths, Some(self.sink.clone()));
                 self.request_frame();
             }
             crate::dock::DockAction::OpenFilesWithApp { hwnd: target, exe, files } => {
@@ -3080,8 +3117,7 @@ impl App {
     }
 
     fn sync_dock_widgets(&mut self) {
-        let enabled = crate::dock::dock_allowed(self.st.settings.dock_enabled, self.st.settings.pro, self.in_selftest)
-            && self.st.settings.dock_widgets;
+        let enabled = !self.in_selftest && self.st.settings.dock_widgets;
 
         if enabled {
             let look = self.dock_look();
@@ -3212,10 +3248,10 @@ impl App {
                 services::dock_apps::close_windows(&wins, primary);
             }
             crate::dock::DockCmd::OpenRecycleBin => {
-                crate::shell::open("shell:RecycleBinFolder");
+                crate::shell::open_system_uri("shell:RecycleBinFolder");
             }
             crate::dock::DockCmd::EmptyRecycleBin => {
-                crate::shell::empty_recycle_bin(self.helper);
+                crate::shell::empty_recycle_bin(self.helper, Some(self.sink.clone()));
             }
         }
     }
@@ -3453,6 +3489,13 @@ impl App {
             TIMER_MINUTE => {
                 self.schedule_minute_timer();
                 self.close_idle_phone();
+                if !self.locked && !self.display_off && !self.st.power.saver {
+                    if let Some(w) = self.dock_widgets.as_mut() {
+                        w.sample_telemetry();
+                        w.mark_dirty();
+                        self.request_frame();
+                    }
+                }
                 // Settings › Halo Pro counts a trial down: a new minute, a new
                 // line, on the minute the island already keeps.
                 if let Some(w) = self.settings_win.as_mut().filter(|w| w.view.section == Section::HaloPro) {
@@ -3814,6 +3857,11 @@ impl App {
             || before.dock_show_downloads != self.st.settings.dock_show_downloads
             || before.dock_show_tray != self.st.settings.dock_show_tray
             || before.dock_pinned != self.st.settings.dock_pinned
+            || before.dock_widgets != self.st.settings.dock_widgets
+            || before.dock_widget_items != self.st.settings.dock_widget_items
+            || before.dock_widget_position != self.st.settings.dock_widget_position
+            || before.dock_widget_offset != self.st.settings.dock_widget_offset
+            || (before.pro || self.st.studio_pro() == Some(true)) != self.st.pro_on()
             || before.notch_theme != self.st.settings.notch_theme
             || before.notch_type != self.st.settings.notch_type
             || before.custom_look != self.st.settings.custom_look)
@@ -4163,16 +4211,20 @@ impl App {
                 self.fullscreen_on = on;
                 // The readout and its peeks first, then whether the island shows.
                 self.sync_game();
+                self.sync_dock_autohide();
             }
             AppEvent::Foreground => {
-                // Switching to another app closes transient dock popovers; ignore our own windows.
-                if !self.is_our_foreground_window() {
+                // Switching to another app closes transient dock popovers unless a tray icon's context menu is active.
+                if !self.is_our_foreground_window()
+                    && !self.dock_flyout.as_ref().is_some_and(|f| f.suppress_foreground_close())
+                {
                     self.close_dock_popovers();
                 }
                 // All monitors: the island goes where the active window is.
                 if self.st.settings.monitor == MonitorChoice::All {
                     self.refresh_monitor();
                 }
+                self.sync_dock_autohide();
                 self.start_raises();
             }
             AppEvent::DockAppsChanged => {
@@ -4236,6 +4288,7 @@ impl App {
                 // The self-test puts its own window under the island.
                 if self.selftest.is_none() {
                     self.top_windows = places;
+                    self.sync_dock_autohide();
                     self.request_frame();
                 }
             }
@@ -5091,6 +5144,9 @@ impl App {
         }
         if let Some(d) = self.dock.as_mut() {
             d.set_monitor(&self.monitor, services::apps_use_light_theme());
+        }
+        if let Some(w) = self.dock_widgets.as_mut() {
+            w.on_monitor_changed(&self.monitor);
         }
         // The refresh rate may have changed too (60 <-> 144 Hz).
         self.clock.set_monitor(m.handle);
