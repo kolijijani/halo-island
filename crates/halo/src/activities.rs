@@ -320,10 +320,10 @@ pub fn mini_handle() -> Geom {
     Geom::new(HANDLE_W, HANDLE_H, HANDLE_H / 2.0)
 }
 
-pub const HANDLE_W: f32 = 34.0;
-pub const HANDLE_H: f32 = 8.0;
+pub const HANDLE_W: f32 = 28.0;
+pub const HANDLE_H: f32 = 4.0;
 /// Where it hangs below the top edge (`App::geom_for` floats it there).
-pub const HANDLE_GAP: f32 = 2.0;
+pub const HANDLE_GAP: f32 = 3.0;
 
 /// The Hidden idle look's island, which a stepped-aside island takes too: a
 /// strip at the top edge, drawn invisible, that catches the pointer there.

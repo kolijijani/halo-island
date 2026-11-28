@@ -502,8 +502,10 @@ pub enum DockAction {
     ToggleDownloadsStack(Rect),
     OpenRecycleBin,
     CloseAppWindow(HWND),
+    AdjustVolume(f32),
     ToggleControlCenter(Rect),
     ToggleTray(Rect),
+    ToggleCalendar(Rect),
     ShowMenu(POINT, bool, DockMenuTarget),
     DropToShelf(Vec<String>),
     DropToRecycleBin(Vec<String>),
@@ -1690,7 +1692,7 @@ impl Dock {
         }
     }
 
-    pub fn handle_message(&mut self, hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM, instant: bool) -> (Option<LRESULT>, DockAction) {
+    pub fn handle_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, instant: bool) -> (Option<LRESULT>, DockAction) {
         if hwnd != self.hwnd {
             return (None, DockAction::None);
         }
@@ -1951,7 +1953,8 @@ impl Dock {
                 }
                 if let Some(z) = down_tray.filter(|&z| Some(z) == self.tray_zone_at(p)) {
                     let act = match z {
-                        DockTrayZone::Weather | DockTrayZone::Clock => DockAction::OpenPage(PageKind::Today),
+                        DockTrayZone::Weather => DockAction::OpenPage(PageKind::Today),
+                        DockTrayZone::Clock => DockAction::ToggleCalendar(self.tray_status_screen_rect()),
                         DockTrayZone::Chevron => DockAction::ToggleTray(self.tray_status_screen_rect()),
                         DockTrayZone::Status => DockAction::ToggleControlCenter(self.tray_status_screen_rect()),
                     };
@@ -2001,7 +2004,7 @@ impl Dock {
                 (Some(LRESULT(0)), DockAction::RequestFrame)
             }
             WM_DROPFILES => {
-                let hdrop = HDROP(_wp.0 as *mut core::ffi::c_void);
+                let hdrop = HDROP(wp.0 as *mut core::ffi::c_void);
                 let mut pt = POINT::default();
                 let mut files = Vec::new();
                 unsafe {
@@ -2044,6 +2047,10 @@ impl Dock {
                     }
                 }
                 (Some(LRESULT(0)), DockAction::DropToShelf(files))
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as f32 / WHEEL_DELTA as f32;
+                (Some(LRESULT(0)), DockAction::AdjustVolume(delta * 0.04))
             }
             WM_MBUTTONUP => {
                 let p = to_dip(lp, self.scale());
@@ -3199,27 +3206,35 @@ fn draw_dock(
                         Some((DockTrayZone::Status, status_r)),
                         Some((DockTrayZone::Clock, clock_r)),
                     ];
+                    // Unified single-pill tray well: only highlight individual segments on hover/press/active,
+                    // with subtle hairlines separating Weather | Status | Clock inside the outer pill.
+                    let div_col = if light { Color::black(0.09) } else { Color::white(0.11) };
+                    if let Some(wr) = weather_r {
+                        let dx = (wr.right() + chev_r.x) * 0.5;
+                        c.fill_rect(Rect::new(dx - 0.5, well.y + 7.0, 1.0, (well.h - 14.0).max(4.0)), div_col);
+                    }
+                    {
+                        let dx = (status_r.right() + clock_r.x) * 0.5;
+                        c.fill_rect(Rect::new(dx - 0.5, well.y + 7.0, 1.0, (well.h - 14.0).max(4.0)), div_col);
+                    }
                     for (zone, zr) in zones.into_iter().flatten() {
                         let is_h = hovered_tray == Some(zone);
                         let is_p = pressed_tray == Some(zone);
                         let is_act = zone == DockTrayZone::Status && ctrl_open;
+                        if !is_h && !is_p && !is_act {
+                            continue;
+                        }
                         let bg = if is_p || is_act {
-                            if light { Color::black(0.13) } else { Color::white(0.19) }
-                        } else if is_h {
-                            if light { Color::black(0.08) } else { Color::white(0.13) }
-                        } else if light {
-                            Color::white(0.42)
-                        } else {
-                            Color::white(0.06)
-                        };
-                        let rim = if is_act {
-                            theme_accent.with_alpha(0.62)
-                        } else if is_h {
-                            theme_accent.with_alpha(0.42)
+                            if light { Color::black(0.12) } else { Color::white(0.17) }
                         } else if light {
                             Color::black(0.07)
                         } else {
-                            Color::white(0.10)
+                            Color::white(0.11)
+                        };
+                        let rim = if is_act {
+                            theme_accent.with_alpha(0.55)
+                        } else {
+                            theme_accent.with_alpha(0.32)
                         };
                         let pill_r = (zr.h * 0.36).min(12.0);
                         c.fill_rrect(zr, pill_r, bg);
@@ -4819,6 +4834,7 @@ pub enum FlyoutZone {
     BrightnessSlider,
     VolumeIcon,
     VolumeSlider,
+    VolumeOutput,
     SubWifi,
     SubBattery,
     SubCalendar,
@@ -4898,7 +4914,13 @@ pub fn flyout_slider_card_rect(card: Rect) -> Rect {
 /// Interactive pill track inside the Sound slider card (`.cc-sl-track`).
 pub fn flyout_slider_track_rect(card: Rect) -> Rect {
     let sc = flyout_slider_card_rect(card);
-    Rect::new(sc.x + 12.0, sc.y + 30.0, (sc.w - 24.0).max(40.0), 20.0)
+    Rect::new(sc.x + 12.0, sc.y + 30.0, (sc.w - 24.0 - 54.0).max(40.0), 20.0)
+}
+
+/// "Select sound output" pill button next to the sound slider track.
+pub fn flyout_volume_output_rect(card: Rect) -> Rect {
+    let sc = flyout_slider_card_rect(card);
+    Rect::new(sc.right() - 12.0 - 48.0, sc.y + 30.0, 48.0, 20.0)
 }
 
 /// Speaker mute-toggle hit box inside `.cc-sl-top`.
@@ -5316,6 +5338,9 @@ impl DockControlCenter {
         if flyout_brightness_icon_rect(card).contains(p) {
             return Some(FlyoutZone::BrightnessIcon);
         }
+        if flyout_volume_output_rect(card).contains(p) {
+            return Some(FlyoutZone::VolumeOutput);
+        }
         if flyout_slider_track_rect(card).inset(-4.0, -4.0).contains(p) {
             return Some(FlyoutZone::VolumeSlider);
         }
@@ -5608,6 +5633,7 @@ impl DockControlCenter {
                     }
                     Some(FlyoutZone::VolumeIcon) => FlyoutAction::ToggleMute,
                     Some(FlyoutZone::VolumeSlider) => FlyoutAction::SetVolume(self.volume_at_x(p.x)),
+                    Some(FlyoutZone::VolumeOutput) => FlyoutAction::OpenUri("ms-settings:sound"),
                     Some(FlyoutZone::BatteryEnergyTile) => FlyoutAction::OpenUri("ms-settings:batterysaver"),
                     Some(FlyoutZone::BatterySysTile) | Some(FlyoutZone::FooterSystem) => FlyoutAction::OpenSystemPage,
                     Some(FlyoutZone::AiRow(_)) => FlyoutAction::OpenAiPage,
@@ -6432,6 +6458,24 @@ impl DockControlCenter {
                     6.5,
                     if light { Color::white(0.92) } else { Color::hex(0x0F172A).with_alpha(0.28) },
                 );
+
+                // Select Sound Output button next to the sound slider.
+                let out_r = flyout_volume_output_rect(card);
+                let out_h = hovered == Some(FlyoutZone::VolumeOutput);
+                let out_bg = if out_h {
+                    accent.with_alpha(if light { 0.18 } else { 0.28 })
+                } else if light {
+                    Color::black(0.08)
+                } else {
+                    Color::white(0.10)
+                };
+                c.fill_rrect(out_r, out_r.h * 0.5, out_bg);
+                c.stroke_rrect(out_r, out_r.h * 0.5, if out_h { accent.with_alpha(0.55) } else { card_rim }, 1.0);
+                let out_st = TextStyle {
+                    size: 9.5,
+                    ..TextStyle::caption().weight(Weight::Semibold).center().color(if out_h { accent } else { ink })
+                };
+                c.text("Output", Rect::new(out_r.x, out_r.y + 3.0, out_r.w, 14.0), &out_st);
 
                 // 5. Sub-flyout Quick Pills (Wi-Fi, Battery, Calendar, AI, Tray ^)
                 let sub_pills = [

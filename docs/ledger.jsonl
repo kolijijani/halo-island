@@ -227,3 +227,8 @@
 {"id": "redesign-mini-handle-for-halo-island", "ev": "open", "title": "Redesign mini handle for Halo Island", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795879695}
 {"id": "fix-widget-not-appearing-on-desktop", "ev": "open", "title": "Fix widget not appearing on desktop", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795879695}
 {"id": "remove-halo-island-shelf-task-focus-sett", "ev": "open", "title": "Remove halo island shelf task focus settings icons from dock", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795880073}
+{"id": "remove-halo-island-shelf-task-focus-sett", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Keep only Launchpad in ANCHOR_SLOTS", "ts": 1795881279}
+{"id": "remove-auto-assigned-pinned-apps-keep-us", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Read User Pinned TaskBar .lnk instead of hardcoded apps", "ts": 1795881279}
+{"id": "make-screen-snip-button-functional", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Add shell::open_system_uri for ms-screenclip:", "ts": 1795881279}
+{"id": "middle-click-dock-icon-to-close-app", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Handle WM_MBUTTONUP to post WM_CLOSE", "ts": 1795881279}
+{"id": "ensure-all-dock-items-and-buttons-are-fu", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Enable ms-settings/ms-availablenetworks/ms-actioncenter/RecycleBin via open_system_uri", "ts": 1795881279}

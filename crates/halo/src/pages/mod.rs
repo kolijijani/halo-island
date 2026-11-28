@@ -1227,8 +1227,9 @@ pub(crate) fn draw_power_popover(ui: &mut Ui, st: &mut AppState, body: Rect, anc
         };
         let pad = 12.0;
         let badge = Rect::new(snap(pop_r.x + pad, scale), snap(pop_r.y + pad, scale), 26.0, 26.0);
-        ui.c.fill_rrect(badge, 8.0, tint);
-        ui.c.icon(icon, Rect::from_center(badge.center(), 14.0, 14.0), palette::ON_ACCENT);
+        ui.c.fill_rrect(badge, 13.0, tint.with_alpha(0.16));
+        ui.c.stroke_rrect(badge, 13.0, tint.with_alpha(0.32), 1.0);
+        ui.c.icon(icon, Rect::from_center(badge.center(), 14.0, 14.0), tint);
 
         let tx = badge.right() + 10.0;
         let tw = (pop_r.right() - pad - tx).max(40.0);
@@ -1276,8 +1277,11 @@ pub(crate) fn draw_power_popover(ui: &mut Ui, st: &mut AppState, body: Rect, anc
                 ui.c.fill_rrect(tr, 10.0, fill);
             }
             let badge = Rect::from_center(Point::new(tr.center().x, tr.y + 18.0), 26.0, 26.0);
-            ui.c.fill_rrect(badge, 8.0, tint);
-            ui.c.icon(icon, Rect::from_center(badge.center(), 14.0, 14.0), palette::ON_ACCENT);
+            let badge_fill = if resp.hovered { tint.with_alpha(0.24) } else { tint.with_alpha(0.14) };
+            let badge_rim = if resp.hovered { tint.with_alpha(0.45) } else { tint.with_alpha(0.24) };
+            ui.c.fill_rrect(badge, 13.0, badge_fill);
+            ui.c.stroke_rrect(badge, 13.0, badge_rim, 1.0);
+            ui.c.icon(icon, Rect::from_center(badge.center(), 14.0, 14.0), tint);
             let lbl_col = if resp.hovered { palette::TEXT } else { Color::white(0.84) };
             let lbl_r = Rect::new(tr.x + 2.0, tr.y + 35.0, tr.w - 4.0, 15.0);
             ui.c.text(action.label(), lbl_r, &TextStyle::caption().color(lbl_col).center());

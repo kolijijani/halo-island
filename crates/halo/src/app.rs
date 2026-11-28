@@ -73,7 +73,7 @@ pub(crate) const TIMER_WATER: usize = 12;
 const TIMER_DOCK_PREVIEW_OPEN: usize = 13;
 /// One-shot grace timer after mouse leaves dock/preview so cursor can cross gap (240 ms).
 const TIMER_DOCK_PREVIEW_CLOSE: usize = 14;
-const DOCK_PREVIEW_OPEN_MS: u32 = 260;
+const DOCK_PREVIEW_OPEN_MS: u32 = 180;
 const DOCK_PREVIEW_CLOSE_MS: u32 = 240;
 /// Show over games: how long the readout shows over a game, the least time
 /// between two peeks for a frame-rate drop, and Alt+Shift+F's id.
@@ -2586,14 +2586,14 @@ impl App {
                 if self.expanded {
                     self.collapse();
                 } else {
-                    self.expand();
+                    self.expand_from_dock();
                 }
                 self.request_frame();
             }
             crate::dock::DockAction::OpenPage(pk) => {
                 self.close_dock_popovers();
                 self.st.page = pk;
-                self.expand();
+                self.expand_from_dock();
                 self.request_frame();
             }
             crate::dock::DockAction::OpenSettings => {
@@ -2710,6 +2710,11 @@ impl App {
                     );
                 }
             }
+            crate::dock::DockAction::AdjustVolume(delta) => {
+                if let Some(svc) = self.services.as_ref() {
+                    svc.adjust_volume(delta);
+                }
+            }
             crate::dock::DockAction::ToggleControlCenter(anchor_rect) => {
                 self.close_dock_stack();
                 self.close_dock_launchpad();
@@ -2786,6 +2791,36 @@ impl App {
                             self.request_frame();
                         }
                         Err(e) => pwarn!("dock tray host flyout: couldn't open ({e})"),
+                    }
+                }
+            }
+            crate::dock::DockAction::ToggleCalendar(anchor_rect) => {
+                self.close_dock_stack();
+                self.close_dock_launchpad();
+                if let Some(f) = self.dock_flyout.as_mut() {
+                    if f.view == crate::dock::CcView::Calendar {
+                        self.close_dock_flyout();
+                    } else {
+                        f.set_view(crate::dock::CcView::Calendar);
+                        self.request_frame();
+                    }
+                } else {
+                    let look = self.dock_look();
+                    let tray = self.dock_tray_state();
+                    let live = self.dock_live_state();
+                    let shared = self.gfx.d3d_handles();
+                    match crate::dock::DockControlCenter::open(&self.monitor, anchor_rect, tray, live, look, shared) {
+                        Ok(mut f) => {
+                            let _ = f.set_extra(self.dock_cc_extra());
+                            f.set_view(crate::dock::CcView::Calendar);
+                            self.dock_flyout = Some(f);
+                            if let Some(d) = self.dock.as_mut() {
+                                d.set_ctrl_open(true);
+                            }
+                            self.sync_dock_click_hook();
+                            self.request_frame();
+                        }
+                        Err(e) => pwarn!("dock calendar flyout: couldn't open ({e})"),
                     }
                 }
             }
@@ -2981,13 +3016,13 @@ impl App {
             crate::dock::FlyoutAction::OpenSystemPage => {
                 self.close_dock_flyout();
                 self.st.page = PageKind::System;
-                self.expand();
+                self.expand_from_dock();
                 self.request_frame();
             }
             crate::dock::FlyoutAction::OpenAiPage => {
                 self.close_dock_flyout();
                 self.st.page = PageKind::Ai;
-                self.expand();
+                self.expand_from_dock();
                 self.request_frame();
             }
             crate::dock::FlyoutAction::Close => self.close_dock_flyout(),
@@ -4427,6 +4462,18 @@ impl App {
             }
         }
         self.request_frame();
+    }
+
+    /// Expand Halo Island when triggered from the bottom dock, and arm auto-hide
+    /// so it collapses back automatically if the pointer never moves onto the island.
+    fn expand_from_dock(&mut self) {
+        self.expand();
+        if self.expanded && !self.hovering && !self.st.pinned && !self.text_focus && !self.drag_hover && !self.menu_open && !self.phone_holds() {
+            const DOCK_EXPAND_GRACE_MS: u32 = 4500;
+            unsafe {
+                SetTimer(self.hwnd, TIMER_COLLAPSE, DOCK_EXPAND_GRACE_MS.max(self.st.settings.collapse_delay_ms), None);
+            }
+        }
     }
 
     /// (Re)start the hover dwell from `p`.
