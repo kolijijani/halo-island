@@ -58,25 +58,65 @@ pub fn locate(sink: EventSink) {
 const ACCESS_DENIED: i32 = 0x8007_0005_u32 as i32;
 
 fn ask(access: Result<IAsyncOperation<GeolocationAccessStatus>, i32>) -> Located {
-    if let Some(no) = after_access(access.and_then(|op| wait(&op))) {
-        return no;
-    }
-    let Ok(geo) = Geolocator::new() else { return Located::Unknown };
-    // High accuracy requests Wi-Fi triangulation instead of Windows' coarse
-    // IP-based fallback (which frequently misplaces Malaysian ISPs by 200+ km).
-    let _ = geo.SetDesiredAccuracy(PositionAccuracy::High);
-    let point = geo.GetGeopositionAsync().map_err(|e| e.code().0).and_then(|op| wait(&op)).and_then(|pos| {
-        let coord = pos.Coordinate().map_err(|e| e.code().0)?;
-        let src = coord.PositionSource().unwrap_or(PositionSource::Unknown);
-        let acc = coord.Accuracy().unwrap_or(f64::INFINITY);
-        let b = coord.Point().and_then(|p| p.Position()).map_err(|e| e.code().0)?;
-        if src == PositionSource::IPAddress || acc > 25_000.0 {
-            crate::pinfo!("location: ignoring coarse Windows fix (src={src:?}, acc={acc:.0}m)");
-            return Err(-1);
+    let win_denied = after_access(access.and_then(|op| wait(&op)));
+    let win_fix = if win_denied.is_some() {
+        None
+    } else if let Ok(geo) = Geolocator::new() {
+        // High accuracy requests Wi-Fi triangulation instead of Windows' coarse IP fallback.
+        let _ = geo.SetDesiredAccuracy(PositionAccuracy::High);
+        geo.GetGeopositionAsync()
+            .map_err(|e| e.code().0)
+            .and_then(|op| wait(&op))
+            .and_then(|pos| {
+                let coord = pos.Coordinate().map_err(|e| e.code().0)?;
+                let src = coord.PositionSource().unwrap_or(PositionSource::Unknown);
+                let acc = coord.Accuracy().unwrap_or(f64::INFINITY);
+                let b = coord.Point().and_then(|p| p.Position()).map_err(|e| e.code().0)?;
+                Ok((b.Latitude, b.Longitude, src, acc))
+            })
+            .ok()
+            .filter(|(lat, lng, _, _)| lat.is_finite() && lng.is_finite())
+    } else {
+        None
+    };
+
+    // High-confidence GPS or tight Wi-Fi triangulation (<= 500m): trust directly.
+    if let Some((lat, lng, src, acc)) = win_fix {
+        crate::pinfo!("location: windows fix src={src:?} acc={acc:.0}m");
+        let high_conf = src == PositionSource::Satellite || (src == PositionSource::WiFi && acc <= 500.0);
+        if high_conf {
+            return Located::At(lat, lng);
         }
-        Ok((b.Latitude, b.Longitude))
-    });
-    position(point)
+        // Coarse/default/IP Windows fix: cross-check with ipwho.is so a stale
+        // Windows cache or Default location (e.g. 200 km off) doesn't override
+        // the user's actual region.
+        if let Some(ip) = ip_fix() {
+            let drift_km = halo_core::prayer::distance_km(lat, lng, ip.lat, ip.lng);
+            if src == PositionSource::IPAddress || src == PositionSource::Default || drift_km > 80.0 {
+                crate::pinfo!("location: using ip fix ({}, drift={drift_km:.0}km)", ip.name);
+                return Located::At(ip.lat, ip.lng);
+            }
+        }
+        return Located::At(lat, lng);
+    }
+
+    // Windows Location off, denied, or unavailable: fall back to ipwho.is
+    // automatically so users get a working location with zero manual setup.
+    if let Some(ip) = ip_fix() {
+        crate::pinfo!("location: fallback ip fix ({})", ip.name);
+        return Located::At(ip.lat, ip.lng);
+    }
+
+    win_denied.unwrap_or(Located::Unknown)
+}
+
+/// One-shot IP geolocation (`ipwho.is`, 6s timeout) used only when Windows
+/// Location is unavailable or returns a coarse/default fix.
+fn ip_fix() -> Option<halo_core::halo::WeatherCity> {
+    let client = crate::services::http::Client::private(concat!("HaloIsland/", env!("CARGO_PKG_VERSION"))).ok()?;
+    let r = client.get(halo_core::halo::IP_PLACE_URL, Duration::from_secs(6)).ok()?;
+    halo_core::net::answered(r.status).ok()?;
+    halo_core::halo::parse_ip_place(&r.body)
 }
 
 /// Windows' answer to the permission question: None to go on and ask
