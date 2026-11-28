@@ -33,6 +33,7 @@ pub struct BtDevice {
     pub id: String,
     pub name: String,
     pub connected: bool,
+    pub paired: bool,
     pub is_le: bool,
 }
 
@@ -97,10 +98,13 @@ pub fn refresh_wifi_async(current_ssid: String, notify_hwnd: HWND) {
         .name("halo-cc-wifi".into())
         .spawn(move || {
             let cur = (!current_ssid.is_empty()).then_some(current_ssid.as_str());
-            let list = scan_wifi_networks(cur);
+            let (list, hint) = scan_wifi_networks(cur);
             if let Ok(mut g) = cache().lock() {
                 g.wifi = list;
                 g.wifi_loading = false;
+                if !hint.is_empty() {
+                    g.wifi_status = hint;
+                }
             }
             notify(raw);
         });
@@ -128,7 +132,7 @@ pub fn connect_wifi_async(ssid: String, notify_hwnd: HWND) {
             } else {
                 format!("No saved profile for {ssid}")
             };
-            let list = scan_wifi_networks(ok.then_some(ssid.as_str()));
+            let (list, _) = scan_wifi_networks(ok.then_some(ssid.as_str()));
             if let Ok(mut g) = cache().lock() {
                 g.wifi = list;
                 g.wifi_loading = false;
@@ -154,7 +158,7 @@ pub fn disconnect_wifi_async(notify_hwnd: HWND) {
                 .args(["wlan", "disconnect"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
-            let list = scan_wifi_networks(None);
+            let (list, _) = scan_wifi_networks(None);
             if let Ok(mut g) = cache().lock() {
                 g.wifi = list;
                 g.wifi_loading = false;
@@ -185,17 +189,25 @@ fn saved_wifi_profiles() -> HashSet<String> {
     set
 }
 
-fn scan_wifi_networks(current_ssid: Option<&str>) -> Vec<WifiNetwork> {
+fn scan_wifi_networks(current_ssid: Option<&str>) -> (Vec<WifiNetwork>, String) {
     let saved = saved_wifi_profiles();
     let Ok(out) = Command::new("netsh")
         .args(["wlan", "show", "networks", "mode=bssid"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
-        return Vec::new();
+        return (Vec::new(), String::new());
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    parse_netsh_networks(&text, current_ssid, &saved)
+    let low = text.to_ascii_lowercase();
+    let hint = if low.contains("location") && (low.contains("permission") || low.contains("privacy") || low.contains("require")) {
+        "Enable Windows Location permission to scan nearby Wi-Fi".to_string()
+    } else if low.contains("powered down") || low.contains("not running") {
+        "Wi-Fi adapter is turned off".to_string()
+    } else {
+        String::new()
+    };
+    (parse_netsh_networks(&text, current_ssid, &saved), hint)
 }
 
 pub(crate) fn parse_netsh_networks(
@@ -313,23 +325,40 @@ pub fn connect_bluetooth_async(dev: BtDevice, notify_hwnd: HWND) {
         return;
     }
     if let Ok(mut g) = cache().lock() {
-        g.bt_status = format!("Connecting {}…", dev.name);
+        g.bt_status = if dev.paired {
+            format!("Connecting {}…", dev.name)
+        } else {
+            format!("Pairing {}…", dev.name)
+        };
     }
     let raw = notify_hwnd.0 as isize;
     notify(raw);
     let _ = std::thread::Builder::new()
         .name("halo-cc-bt-conn".into())
         .spawn(move || {
-            let ok = wake_bluetooth_device(&dev);
-            let list = scan_bluetooth_devices();
-            if let Ok(mut g) = cache().lock() {
-                g.bt = list;
-                g.bt_loading = false;
-                g.bt_status = if ok {
+            let (ok, msg) = if dev.paired {
+                let ok = wake_bluetooth_device(&dev);
+                let msg = if ok {
                     format!("Requested connection to {}", dev.name)
                 } else {
                     format!("Could not reach {}", dev.name)
                 };
+                (ok, msg)
+            } else {
+                let ok = pair_bluetooth_device(&dev);
+                let msg = if ok {
+                    format!("Paired {}", dev.name)
+                } else {
+                    format!("Pairing {} requires Windows prompt", dev.name)
+                };
+                (ok, msg)
+            };
+            let _ = ok;
+            let list = scan_bluetooth_devices();
+            if let Ok(mut g) = cache().lock() {
+                g.bt = list;
+                g.bt_loading = false;
+                g.bt_status = msg;
             }
             notify(raw);
         });
@@ -346,9 +375,11 @@ fn scan_bluetooth_devices() -> Vec<BtDevice> {
     let mut out: Vec<BtDevice> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    for (is_le, selector) in [
-        (false, BluetoothDevice::GetDeviceSelectorFromPairingState(true).ok()),
-        (true, BluetoothLEDevice::GetDeviceSelectorFromPairingState(true).ok()),
+    for (is_le, paired, selector) in [
+        (false, true, BluetoothDevice::GetDeviceSelectorFromPairingState(true).ok()),
+        (true, true, BluetoothLEDevice::GetDeviceSelectorFromPairingState(true).ok()),
+        (false, false, BluetoothDevice::GetDeviceSelectorFromPairingState(false).ok()),
+        (true, false, BluetoothLEDevice::GetDeviceSelectorFromPairingState(false).ok()),
     ] {
         let Some(sel) = selector else { continue };
         let Ok(op) = DeviceInformation::FindAllAsyncAqsFilter(&sel) else {
@@ -364,15 +395,17 @@ fn scan_bluetooth_devices() -> Vec<BtDevice> {
                 continue;
             }
             let key = name.trim().to_ascii_lowercase();
-            let connected = info
-                .Properties()
-                .ok()
-                .and_then(|props| props.Lookup(&HSTRING::from("System.Devices.Aep.IsConnected")).ok())
-                .and_then(|v| windows::core::Interface::cast::<IPropertyValue>(&v).ok())
-                .and_then(|pv| pv.GetBoolean().ok())
-                .unwrap_or(false);
+            let connected = paired
+                && info
+                    .Properties()
+                    .ok()
+                    .and_then(|props| props.Lookup(&HSTRING::from("System.Devices.Aep.IsConnected")).ok())
+                    .and_then(|v| windows::core::Interface::cast::<IPropertyValue>(&v).ok())
+                    .and_then(|pv| pv.GetBoolean().ok())
+                    .unwrap_or(false);
             if let Some(existing) = out.iter_mut().find(|d| d.name.eq_ignore_ascii_case(&name)) {
                 existing.connected |= connected;
+                existing.paired |= paired;
                 continue;
             }
             if seen.insert(key) {
@@ -380,6 +413,7 @@ fn scan_bluetooth_devices() -> Vec<BtDevice> {
                     id,
                     name: name.trim().to_string(),
                     connected,
+                    paired,
                     is_le,
                 });
             }
@@ -389,8 +423,34 @@ fn scan_bluetooth_devices() -> Vec<BtDevice> {
     if com {
         unsafe { CoUninitialize() };
     }
-    out.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.cmp(&b.name)));
+    out.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| b.paired.cmp(&a.paired))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     out
+}
+
+fn pair_bluetooth_device(dev: &BtDevice) -> bool {
+    use windows::core::HSTRING;
+    use windows::Devices::Enumeration::{DeviceInformation, DevicePairingResultStatus};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let id = HSTRING::from(dev.id.as_str());
+    let ok = DeviceInformation::CreateFromIdAsync(&id)
+        .ok()
+        .and_then(|op| op.get().ok())
+        .and_then(|info| info.Pairing().ok())
+        .and_then(|p| p.PairAsync().ok())
+        .and_then(|op| op.get().ok())
+        .and_then(|res| res.Status().ok())
+        .is_some_and(|st| matches!(st, DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired));
+    if com {
+        unsafe { CoUninitialize() };
+    }
+    ok
 }
 
 fn wake_bluetooth_device(dev: &BtDevice) -> bool {

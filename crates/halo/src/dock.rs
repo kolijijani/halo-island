@@ -5350,6 +5350,7 @@ pub struct DockControlCenter {
     tray_menu_until: Option<std::time::Instant>,
     tray_menu_pid: Option<u32>,
     hovered: Option<FlyoutZone>,
+    picker_scroll: usize,
     dragging_vol: bool,
     dragging_bright: bool,
     tracking: bool,
@@ -5433,6 +5434,7 @@ impl DockControlCenter {
             tray_menu_until: None,
             tray_menu_pid: None,
             hovered: None,
+            picker_scroll: 0,
             dragging_vol: false,
             dragging_bright: false,
             tracking: false,
@@ -5494,6 +5496,7 @@ impl DockControlCenter {
         }
         self.view = view;
         self.hovered = None;
+        self.picker_scroll = 0;
         match view {
             CcView::Tray => {
                 self.tray_opened_at = std::time::Instant::now();
@@ -5692,16 +5695,18 @@ impl DockControlCenter {
             }
             if matches!(self.view, CcView::Wifi | CcView::Bluetooth | CcView::Audio) {
                 let snap = crate::services::system_pickers::snapshot();
-                let count = match self.view {
-                    CcView::Wifi => snap.wifi.len().min(5),
-                    CcView::Bluetooth => snap.bt.len().min(5),
-                    CcView::Audio => snap.audio.len().min(5),
+                let total = match self.view {
+                    CcView::Wifi => snap.wifi.len(),
+                    CcView::Bluetooth => snap.bt.len(),
+                    CcView::Audio => snap.audio.len(),
                     _ => 0,
                 };
+                let start = self.picker_scroll.min(total.saturating_sub(5));
+                let count = total.saturating_sub(start).min(5);
                 for idx in 0..count {
                     let rr = Rect::new(FLYOUT_PAD, 82.0 + idx as f32 * 48.0, card.w - 2.0 * FLYOUT_PAD, 42.0);
                     if rr.contains(p) {
-                        return Some(FlyoutZone::PickerRow(idx));
+                        return Some(FlyoutZone::PickerRow(start + idx));
                     }
                 }
             }
@@ -5825,6 +5830,30 @@ impl DockControlCenter {
                 if delta != 0 {
                     self.step_calendar_month(if delta > 0 { -1 } else { 1 });
                     return (Some(LRESULT(0)), FlyoutAction::RequestFrame);
+                }
+                (Some(LRESULT(0)), FlyoutAction::None)
+            }
+            WM_MOUSEWHEEL if matches!(self.view, CcView::Wifi | CcView::Bluetooth | CcView::Audio) => {
+                let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
+                if delta != 0 {
+                    let snap = crate::services::system_pickers::snapshot();
+                    let total = match self.view {
+                        CcView::Wifi => snap.wifi.len(),
+                        CcView::Bluetooth => snap.bt.len(),
+                        CcView::Audio => snap.audio.len(),
+                        _ => 0,
+                    };
+                    let max_scroll = total.saturating_sub(5);
+                    let next = if delta > 0 {
+                        self.picker_scroll.saturating_sub(1)
+                    } else {
+                        (self.picker_scroll + 1).min(max_scroll)
+                    };
+                    if next != self.picker_scroll {
+                        self.picker_scroll = next;
+                        self.dirty = true;
+                        return (Some(LRESULT(0)), FlyoutAction::RequestFrame);
+                    }
                 }
                 (Some(LRESULT(0)), FlyoutAction::None)
             }
@@ -6313,14 +6342,17 @@ impl DockControlCenter {
                     match view {
                         CcView::Wifi => {
                             let snap = crate::services::system_pickers::snapshot();
+                            let start = self.picker_scroll.min(snap.wifi.len().saturating_sub(5));
                             let status_line = if !snap.wifi_status.is_empty() {
                                 snap.wifi_status.clone()
                             } else if snap.wifi_loading {
                                 "Scanning nearby Wi-Fi networks…".to_string()
+                            } else if snap.wifi.len() > 5 {
+                                format!("{} networks · Scroll for more ({}-{})", snap.wifi.len(), start + 1, (start + 5).min(snap.wifi.len()))
                             } else if wifi_on {
                                 format!("Connected: {wifi_sub} · Click a network to switch")
                             } else {
-                                "Click a saved network to connect".to_string()
+                                "Click a network to connect".to_string()
                             };
                             let st_style = TextStyle { size: 10.5, ..TextStyle::caption().color(sub) };
                             c.text(&status_line, Rect::new(FLYOUT_PAD, 56.0, card.w - 2.0 * FLYOUT_PAD, 16.0), &st_style);
@@ -6333,8 +6365,9 @@ impl DockControlCenter {
                             } else {
                                 let n_st = TextStyle { size: 12.0, ..TextStyle::caption().weight(Weight::Semibold).color(ink) };
                                 let m_st = TextStyle { size: 10.0, ..TextStyle::caption().color(sub) };
-                                for (idx, net) in snap.wifi.iter().take(5).enumerate() {
-                                    let rr = Rect::new(FLYOUT_PAD, 82.0 + idx as f32 * 48.0, card.w - 2.0 * FLYOUT_PAD, 42.0);
+                                for (row_i, net) in snap.wifi.iter().skip(start).take(5).enumerate() {
+                                    let idx = start + row_i;
+                                    let rr = Rect::new(FLYOUT_PAD, 82.0 + row_i as f32 * 48.0, card.w - 2.0 * FLYOUT_PAD, 42.0);
                                     let is_h = hovered == Some(FlyoutZone::PickerRow(idx));
                                     let bg = if net.connected {
                                         accent.with_alpha(if light { 0.16 } else { 0.24 })
@@ -6369,12 +6402,15 @@ impl DockControlCenter {
                         }
                         CcView::Bluetooth => {
                             let snap = crate::services::system_pickers::snapshot();
+                            let start = self.picker_scroll.min(snap.bt.len().saturating_sub(5));
                             let status_line = if !snap.bt_status.is_empty() {
                                 snap.bt_status.clone()
                             } else if snap.bt_loading {
-                                "Scanning paired Bluetooth devices…".to_string()
+                                "Scanning paired & nearby Bluetooth devices…".to_string()
+                            } else if snap.bt.len() > 5 {
+                                format!("{} devices · Scroll for more ({}-{})", snap.bt.len(), start + 1, (start + 5).min(snap.bt.len()))
                             } else {
-                                "Click a paired device to connect".to_string()
+                                "Click a device to connect or pair".to_string()
                             };
                             let st_style = TextStyle { size: 10.5, ..TextStyle::caption().color(sub) };
                             c.text(&status_line, Rect::new(FLYOUT_PAD, 56.0, card.w - 2.0 * FLYOUT_PAD, 16.0), &st_style);
@@ -6382,13 +6418,14 @@ impl DockControlCenter {
                             if snap.bt.is_empty() {
                                 let empty_r = Rect::new(FLYOUT_PAD, 82.0, card.w - 2.0 * FLYOUT_PAD, 96.0);
                                 c.fill_rrect(empty_r, 12.0, if light { Color::black(0.05) } else { Color::white(0.06) });
-                                let msg = if snap.bt_loading { "Scanning Bluetooth…" } else { "No paired Bluetooth devices found" };
+                                let msg = if snap.bt_loading { "Scanning Bluetooth…" } else { "No Bluetooth devices found" };
                                 c.text(msg, Rect::new(empty_r.x + 12.0, empty_r.y + 38.0, empty_r.w - 24.0, 18.0), &TextStyle::caption().center().color(sub));
                             } else {
                                 let n_st = TextStyle { size: 12.0, ..TextStyle::caption().weight(Weight::Semibold).color(ink) };
                                 let m_st = TextStyle { size: 10.0, ..TextStyle::caption().color(sub) };
-                                for (idx, dev) in snap.bt.iter().take(5).enumerate() {
-                                    let rr = Rect::new(FLYOUT_PAD, 82.0 + idx as f32 * 48.0, card.w - 2.0 * FLYOUT_PAD, 42.0);
+                                for (row_i, dev) in snap.bt.iter().skip(start).take(5).enumerate() {
+                                    let idx = start + row_i;
+                                    let rr = Rect::new(FLYOUT_PAD, 82.0 + row_i as f32 * 48.0, card.w - 2.0 * FLYOUT_PAD, 42.0);
                                     let is_h = hovered == Some(FlyoutZone::PickerRow(idx));
                                     let bg = if dev.connected {
                                         Color::hex(0x0A84FF).with_alpha(if light { 0.16 } else { 0.24 })
@@ -6408,13 +6445,15 @@ impl DockControlCenter {
                                     c.text(&dev.name, Rect::new(rr.x + 33.0, rr.y + 5.0, rr.w - 108.0, 16.0), &n_st);
                                     let detail = if dev.connected {
                                         if dev.is_le { "Connected · Bluetooth LE" } else { "Connected" }
+                                    } else if !dev.paired {
+                                        if dev.is_le { "Available · Bluetooth LE" } else { "Available · Nearby" }
                                     } else if dev.is_le {
                                         "Paired · Bluetooth LE"
                                     } else {
                                         "Paired · Standby"
                                     };
                                     c.text(detail, Rect::new(rr.x + 33.0, rr.y + 22.0, rr.w - 108.0, 14.0), &m_st);
-                                    let badge = if dev.connected { "Active" } else { "Connect" };
+                                    let badge = if dev.connected { "Active" } else if !dev.paired { "Pair" } else { "Connect" };
                                     let b_col = if dev.connected { Color::hex(0x34C759) } else if is_h { accent } else { sub };
                                     let b_st = TextStyle { size: 10.0, ..TextStyle::caption().weight(Weight::Semibold).right().color(b_col) };
                                     c.text(badge, Rect::new(rr.right() - 74.0, rr.y + 13.0, 64.0, 16.0), &b_st);
@@ -6423,10 +6462,13 @@ impl DockControlCenter {
                         }
                         CcView::Audio => {
                             let snap = crate::services::system_pickers::snapshot();
+                            let start = self.picker_scroll.min(snap.audio.len().saturating_sub(5));
                             let status_line = if !snap.audio_status.is_empty() {
                                 snap.audio_status.clone()
                             } else if snap.audio_loading {
                                 "Loading audio output devices…".to_string()
+                            } else if snap.audio.len() > 5 {
+                                format!("{} outputs · Scroll for more ({}-{})", snap.audio.len(), start + 1, (start + 5).min(snap.audio.len()))
                             } else {
                                 "Click an output device to switch instantly".to_string()
                             };
@@ -6441,8 +6483,9 @@ impl DockControlCenter {
                             } else {
                                 let n_st = TextStyle { size: 12.0, ..TextStyle::caption().weight(Weight::Semibold).color(ink) };
                                 let m_st = TextStyle { size: 10.0, ..TextStyle::caption().color(sub) };
-                                for (idx, dev) in snap.audio.iter().take(5).enumerate() {
-                                    let rr = Rect::new(FLYOUT_PAD, 82.0 + idx as f32 * 48.0, card.w - 2.0 * FLYOUT_PAD, 42.0);
+                                for (row_i, dev) in snap.audio.iter().skip(start).take(5).enumerate() {
+                                    let idx = start + row_i;
+                                    let rr = Rect::new(FLYOUT_PAD, 82.0 + row_i as f32 * 48.0, card.w - 2.0 * FLYOUT_PAD, 42.0);
                                     let is_h = hovered == Some(FlyoutZone::PickerRow(idx));
                                     let bg = if dev.is_default {
                                         accent.with_alpha(if light { 0.16 } else { 0.24 })
@@ -6803,7 +6846,7 @@ impl DockControlCenter {
                             (if wifi_on { "Disconnect Wi-Fi" } else { "Refresh Status" }, FlyoutZone::SubAction2),
                         ],
                         CcView::Bluetooth => [
-                            ("Scan Paired Devices", FlyoutZone::SubAction1),
+                            ("Scan Available Devices", FlyoutZone::SubAction1),
                             ("Sound Output Devices →", FlyoutZone::SubAction2),
                         ],
                         CcView::Audio => [
