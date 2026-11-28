@@ -64,6 +64,8 @@ mod paths;
 #[cfg(any(windows, target_os = "macos"))]
 mod png;
 #[cfg(windows)]
+mod screenshot_popup;
+#[cfg(windows)]
 mod selftest;
 #[cfg(windows)]
 mod services;

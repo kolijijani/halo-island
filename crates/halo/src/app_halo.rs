@@ -74,7 +74,10 @@ impl App {
     // ------------------------------------------------------------ clipboard
 
     pub(super) fn sync_clips(&mut self) {
-        let on = self.st.settings.clips && self.st.settings.widgets_on() && self.selftest.is_none();
+        // Keep the OS clipboard listener registered whenever not in selftest:
+        // Windows only posts `WM_CLIPBOARDUPDATE` on a copy/snip (0% idle CPU),
+        // powering both Clipboard history (when enabled) and the Screenshot Preview Pop-up.
+        let on = self.selftest.is_none();
         if on == self.clips_listening {
             return;
         }
@@ -89,14 +92,16 @@ impl App {
 
     /// Something was copied (`WM_CLIPBOARDUPDATE`, the helper window's).
     pub(super) fn clip_copied(&mut self) {
-        if !self.st.settings.clips || !self.st.settings.widgets_on() {
-            return;
-        }
-        if let Some(t) = crate::services::clipboard::read_text(self.helper) {
-            let cap = halo::clip_cap(self.st.settings.pro);
-            if self.st.clips.push(&t, cap) && self.expanded && self.st.page == PageKind::Widgets {
-                self.request_frame();
+        if self.st.settings.clips && self.st.settings.widgets_on() {
+            if let Some(t) = crate::services::clipboard::read_text(self.helper) {
+                let cap = halo::clip_cap(self.st.settings.pro);
+                if self.st.clips.push(&t, cap) && self.expanded && self.st.page == PageKind::Widgets {
+                    self.request_frame();
+                }
             }
+        }
+        if crate::services::clipboard::has_image() {
+            self.on_clipboard_image();
         }
     }
 

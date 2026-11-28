@@ -73,8 +73,12 @@ pub(crate) const TIMER_WATER: usize = 12;
 const TIMER_DOCK_PREVIEW_OPEN: usize = 13;
 /// One-shot grace timer after mouse leaves dock/preview so cursor can cross gap (240 ms).
 const TIMER_DOCK_PREVIEW_CLOSE: usize = 14;
+/// One-shot auto-dismiss timer for the Screenshot Preview Pop-up (8 s, paused on hover).
+const TIMER_SCREENSHOT_DISMISS: usize = 15;
 const DOCK_PREVIEW_OPEN_MS: u32 = 180;
 const DOCK_PREVIEW_CLOSE_MS: u32 = 240;
+const SCREENSHOT_DISMISS_MS: u32 = 8_000;
+const SCREENSHOT_LEAVE_MS: u32 = 3_500;
 /// Show over games: how long the readout shows over a game, the least time
 /// between two peeks for a frame-rate drop, and Alt+Shift+F's id.
 const PEEK_S: f64 = 5.0;
@@ -196,6 +200,9 @@ fn run(selftest_dir: Option<String>) -> Result<i32> {
     }
     if let Err(e) = crate::dock_preview::register(dock_preview_wndproc) {
         pwarn!("dock preview window: class not registered ({e})");
+    }
+    if let Err(e) = crate::screenshot_popup::register(screenshot_popup_wndproc) {
+        pwarn!("screenshot popup window: class not registered ({e})");
     }
     let hwnd = window::create_island_window()?;
     let helper = window::create_helper_window()?;
@@ -456,6 +463,15 @@ unsafe extern "system" fn dock_preview_wndproc(hwnd: HWND, msg: u32, wp: WPARAM,
     }
 }
 
+/// The floating Screenshot Preview Pop-up messages (`screenshot_popup`).
+unsafe extern "system" fn screenshot_popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let res = with_app(|app| app.handle_screenshot_popup_window(hwnd, msg, wp, lp));
+    match res {
+        Some(Some(r)) => r,
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
 /// The desktop widgets messages (`dock_widgets`).
 unsafe extern "system" fn dock_widgets_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let mut deferred = Vec::new();
@@ -566,6 +582,10 @@ pub struct App {
     dock_preview: Option<crate::dock_preview::DockPreview>,
     /// App key waiting on `TIMER_DOCK_PREVIEW_OPEN`.
     dock_preview_pending: Option<String>,
+    /// Transient floating Screenshot Preview Pop-up, alive for ~8 s after a clipboard image capture.
+    screenshot_popup: Option<crate::screenshot_popup::ScreenshotPopup>,
+    /// Last Windows clipboard sequence number shown in `screenshot_popup` (avoids duplicates).
+    last_clip_image_seq: u32,
     /// Global low-level mouse hook, active ONLY while transient dock popovers (Flyout/Stack/Launchpad) are open.
     dock_click_hook: Option<HHOOK>,
     /// Original `WINDOWPLACEMENT`s of windows safely maximized on dock startup so they restore on disable/exit.
@@ -900,6 +920,8 @@ impl App {
             dock_apps_deferred: false,
             dock_preview: None,
             dock_preview_pending: None,
+            screenshot_popup: None,
+            last_clip_image_seq: crate::services::clipboard::sequence_number(),
             dock_click_hook: None,
             dock_saved_placements: Vec::new(),
             dock_expanded: false,
@@ -1072,6 +1094,7 @@ impl App {
         self.dock_genie = None;
         self.dock_preview = None;
         self.dock_preview_pending = None;
+        self.screenshot_popup = None;
         self.sync_dock_click_hook();
         // Stops the frame count's trace session (it would outlive Halo).
         self.frames = None;
@@ -2218,6 +2241,9 @@ impl App {
         if let Some(p) = self.dock_preview.as_mut() {
             changed |= p.set_look(look);
         }
+        if let Some(sp) = self.screenshot_popup.as_mut() {
+            changed |= sp.set_look(look);
+        }
         if changed {
             self.request_frame();
         }
@@ -2592,6 +2618,11 @@ impl App {
         if let Some(p) = self.dock_preview.as_mut() {
             if p.needs_frame() {
                 p.paint(shared.clone());
+            }
+        }
+        if let Some(sp) = self.screenshot_popup.as_mut() {
+            if sp.needs_frame() {
+                sp.paint(shared.clone());
             }
         }
         let look = self.dock_look();
@@ -2975,6 +3006,137 @@ impl App {
                 crate::shell::open_system_uri("shell:RecycleBinFolder");
             }
             crate::dock::StackAction::Close => self.close_dock_stack(),
+        }
+        res
+    }
+
+    pub(super) fn on_clipboard_image(&mut self) {
+        if self.locked || self.display_off || self.fullscreen_hidden || self.selftest.is_some() {
+            return;
+        }
+        let seq = services::clipboard::sequence_number();
+        if seq != 0 && seq == self.last_clip_image_seq {
+            return;
+        }
+        let Some(img) = services::clipboard::read_image(self.helper) else {
+            return;
+        };
+        if img.width < 16 || img.height < 16 {
+            return;
+        }
+        self.last_clip_image_seq = seq;
+        let dock_on = self.st.settings.dock_enabled && self.dock.is_some();
+        if let Some(sp) = self.screenshot_popup.as_mut() {
+            sp.replace_image(&self.monitor, dock_on, img);
+        } else {
+            let look = self.dock_look();
+            let shared = self.gfx.d3d_handles();
+            match crate::screenshot_popup::ScreenshotPopup::open(&self.monitor, dock_on, img, look, shared) {
+                Ok(sp) => self.screenshot_popup = Some(sp),
+                Err(e) => {
+                    pwarn!("screenshot popup: couldn't open ({e})");
+                    return;
+                }
+            }
+        }
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_SCREENSHOT_DISMISS, SCREENSHOT_DISMISS_MS, None);
+        }
+        self.request_frame();
+    }
+
+    fn close_screenshot_popup(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_SCREENSHOT_DISMISS);
+        }
+        if self.screenshot_popup.take().is_some() {
+            self.request_frame();
+        }
+    }
+
+    fn save_screenshot_popup(&self) -> std::result::Result<std::path::PathBuf, String> {
+        let sp = self.screenshot_popup.as_ref().ok_or_else(|| "no screenshot".to_string())?;
+        let img = sp.image();
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let name = crate::screenshot_popup::format_filename(
+            st.wYear as i32,
+            st.wMonth as u32,
+            st.wDay as u32,
+            st.wHour as u32,
+            st.wMinute as u32,
+            st.wSecond as u32,
+        );
+        let dir = paths::screenshots_dir();
+        let mut path = dir.join(&name);
+        if path.exists() {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Halo");
+            for i in 1u32..=99 {
+                let cand = dir.join(format!("{stem}-{i}.png"));
+                if !cand.exists() {
+                    path = cand;
+                    break;
+                }
+            }
+        }
+        crate::png::save_rgba(&path, img.width, img.height, &img.rgba)?;
+        Ok(path)
+    }
+
+    fn handle_screenshot_popup_window(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let (res, act) = self.screenshot_popup.as_mut()?.handle_message(hwnd, msg, wp, lp);
+        match act {
+            crate::screenshot_popup::ShotAction::None => {}
+            crate::screenshot_popup::ShotAction::RequestFrame => self.request_frame(),
+            crate::screenshot_popup::ShotAction::MouseEnter => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_SCREENSHOT_DISMISS);
+                }
+                self.request_frame();
+            }
+            crate::screenshot_popup::ShotAction::MouseLeave => {
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_SCREENSHOT_DISMISS, SCREENSHOT_LEAVE_MS, None);
+                }
+                self.request_frame();
+            }
+            crate::screenshot_popup::ShotAction::Dismiss => {
+                self.close_screenshot_popup();
+            }
+            crate::screenshot_popup::ShotAction::Save => match self.save_screenshot_popup() {
+                Ok(path) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.close_screenshot_popup();
+                    self.st.notify(Icon::Camera, palette::GREEN, "Screenshot saved", name, 3.0, None);
+                    self.request_frame();
+                }
+                Err(e) => pwarn!("screenshot save failed: {e}"),
+            },
+            crate::screenshot_popup::ShotAction::PinShelf => match self.save_screenshot_popup() {
+                Ok(path) => {
+                    let path_str = path.to_string_lossy().into_owned();
+                    let n = self.st.store.shelf.add_paths(&[path_str], self.st.unix);
+                    self.save_now();
+                    self.close_screenshot_popup();
+                    self.st.notify(
+                        Icon::Camera,
+                        palette::BLUE,
+                        if n > 0 { "Pinned to Shelf" } else { "Already on Shelf" },
+                        "Saved to Pictures\\Screenshots",
+                        3.0,
+                        Some(NoticeAction::OpenPage(PageKind::Shelf)),
+                    );
+                    self.request_frame();
+                }
+                Err(e) => pwarn!("screenshot shelf pin failed: {e}"),
+            },
+            crate::screenshot_popup::ShotAction::Open => match self.save_screenshot_popup() {
+                Ok(path) => {
+                    let path_str = path.to_string_lossy().into_owned();
+                    self.close_screenshot_popup();
+                    crate::shell::open(&path_str);
+                }
+                Err(e) => pwarn!("screenshot open failed: {e}"),
+            },
         }
         res
     }
@@ -3713,6 +3875,9 @@ impl App {
                 if !keep {
                     self.close_dock_preview();
                 }
+            }
+            TIMER_SCREENSHOT_DISMISS => {
+                self.close_screenshot_popup();
             }
             TIMER_UPDATE => {
                 unsafe {
