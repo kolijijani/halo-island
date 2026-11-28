@@ -59,6 +59,22 @@ pub fn open(target: &str) {
     });
 }
 
+/// Open a built-in Windows shell/settings URI (`ms-screenclip:`, `ms-settings:*`, etc.).
+pub fn open_system_uri(uri: &str) {
+    if !is_safe_windows_uri(uri) {
+        crate::pwarn!("open_system_uri refused: {}", for_log(uri));
+        return;
+    }
+    let target = uri.to_string();
+    run("open_system_uri", move || {
+        let t = HSTRING::from(target.as_str());
+        let r = unsafe { ShellExecuteW(None, w!("open"), &t, None, None, SW_SHOWNORMAL) };
+        if (r.0 as isize) <= 32 {
+            crate::pwarn!("open_system_uri failed ({}): {}", r.0 as isize, for_log(&target));
+        }
+    });
+}
+
 /// Open dropped `files` with a running desktop app (`exe`), or fall back to each
 /// file's default handler if `exe` is unavailable or inside `WindowsApps`.
 pub fn open_with_exe(exe: Option<&str>, files: &[String]) {
@@ -362,6 +378,20 @@ fn classify(s: &str) -> Result<Target, &'static str> {
         return Err("unsupported scheme");
     }
     Err("not an absolute path or web URL")
+}
+
+/// Safe built-in Windows shell/settings URIs (`ms-screenclip:`, `ms-settings:*`, etc.).
+fn is_safe_windows_uri(s: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "ms-screenclip:",
+        "ms-settings:",
+        "ms-availablenetworks:",
+        "ms-actioncenter:",
+        "shell:recyclebinfolder",
+    ];
+    let lower = s.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+        && !s.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}'))
 }
 
 /// The part of an http(s) URL after `scheme://`: needs a host, and no

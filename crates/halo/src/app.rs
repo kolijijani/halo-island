@@ -2697,7 +2697,18 @@ impl App {
             }
             crate::dock::DockAction::OpenRecycleBin => {
                 self.close_dock_popovers();
-                crate::shell::open("shell:RecycleBinFolder");
+                crate::shell::open_system_uri("shell:RecycleBinFolder");
+            }
+            crate::dock::DockAction::CloseAppWindow(target_hwnd) => {
+                self.close_dock_popovers();
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        target_hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
             }
             crate::dock::DockAction::ToggleControlCenter(anchor_rect) => {
                 self.close_dock_stack();
@@ -2965,7 +2976,7 @@ impl App {
             }
             crate::dock::FlyoutAction::OpenUri(uri) => {
                 self.close_dock_flyout();
-                crate::shell::open(uri);
+                crate::shell::open_system_uri(uri);
             }
             crate::dock::FlyoutAction::OpenSystemPage => {
                 self.close_dock_flyout();

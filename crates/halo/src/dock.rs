@@ -501,6 +501,7 @@ pub enum DockAction {
     LaunchPinnedApp(String),
     ToggleDownloadsStack(Rect),
     OpenRecycleBin,
+    CloseAppWindow(HWND),
     ToggleControlCenter(Rect),
     ToggleTray(Rect),
     ShowMenu(POINT, bool, DockMenuTarget),
@@ -530,11 +531,6 @@ enum SlotAction {
 
 const ANCHOR_SLOTS: &[AnchorSlot] = &[
     AnchorSlot { icon: Icon::AppWindow, label: "Launchpad & Search", accent: Color::hex(0x38BDF8), action: SlotAction::Launchpad, active: false },
-    AnchorSlot { icon: Icon::AppWindow, label: "Halo Island", accent: Color::hex(0x0A84FF), action: SlotAction::ToggleIsland, active: true },
-    AnchorSlot { icon: Icon::Tray, label: "Shelf", accent: Color::hex(0x5E5CE6), action: SlotAction::Page(PageKind::Shelf), active: false },
-    AnchorSlot { icon: Icon::ListChecks, label: "Tasks", accent: Color::hex(0x30D158), action: SlotAction::Page(PageKind::Tasks), active: false },
-    AnchorSlot { icon: Icon::Clock, label: "Focus", accent: Color::hex(0xFF9F0A), action: SlotAction::Page(PageKind::Focus), active: false },
-    AnchorSlot { icon: Icon::Gear, label: "Dock Settings", accent: Color::hex(0x8E8E93), action: SlotAction::Settings, active: false },
 ];
 
 /// Register `Halo.Dock` once at process startup.
@@ -2048,6 +2044,19 @@ impl Dock {
                     }
                 }
                 (Some(LRESULT(0)), DockAction::DropToShelf(files))
+            }
+            WM_MBUTTONUP => {
+                let p = to_dip(lp, self.scale());
+                if let Some(i) = self.slot_at(p) {
+                    let vis_apps = self.visible_apps();
+                    if i >= ANCHOR_SLOTS.len() && i < ANCHOR_SLOTS.len() + vis_apps.len() {
+                        let app = &vis_apps[i - ANCHOR_SLOTS.len()];
+                        if app.running && !app.hwnd.0.is_null() {
+                            return (Some(LRESULT(0)), DockAction::CloseAppWindow(app.hwnd));
+                        }
+                    }
+                }
+                (Some(LRESULT(0)), DockAction::None)
             }
             WM_RBUTTONUP => {
                 let p = to_dip(lp, self.scale());
@@ -6780,7 +6789,7 @@ mod tests {
     fn launchpad_slot_badges_and_progress_ring_geometry() {
         assert_eq!(ANCHOR_SLOTS[0].label, "Launchpad & Search");
         assert!(ANCHOR_SLOTS[0].action == SlotAction::Launchpad);
-        assert!(ANCHOR_SLOTS.len() == 6);
+        assert!(ANCHOR_SLOTS.len() == 1);
 
         assert!(is_browser_key("chrome"));
         assert!(is_browser_key("MSEdge"));
@@ -7145,11 +7154,7 @@ mod tests {
         assert!(!flyout_bounds.contains(pt_outside));
 
         // Phase 6: Verify authentic anchor slot mapping & trash slot styling.
-        assert_eq!(ANCHOR_SLOTS.len(), 6);
-        assert_eq!(ANCHOR_SLOTS[1].action, SlotAction::ToggleIsland);
-        assert_eq!(ANCHOR_SLOTS[2].action, SlotAction::Page(PageKind::Shelf));
-        assert_eq!(ANCHOR_SLOTS[3].action, SlotAction::Page(PageKind::Tasks));
-        assert_eq!(ANCHOR_SLOTS[4].action, SlotAction::Page(PageKind::Focus));
-        assert_eq!(ANCHOR_SLOTS[5].action, SlotAction::Settings);
+        assert_eq!(ANCHOR_SLOTS.len(), 1);
+        assert_eq!(ANCHOR_SLOTS[0].action, SlotAction::Launchpad);
     }
 }
