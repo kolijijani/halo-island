@@ -2945,104 +2945,49 @@ fn draw_downloads_stack_icon(
     c.stroke_rrect(tile, tr, tile_rim, 1.0);
 }
 
-/// Draw the macOS Trash / Recycle Bin squircle tile icon: authentic wire-mesh ribbed desktop wastebasket with papers when non-empty.
+/// Draw the Recycle Bin squircle tile icon matching Halo Island's unified dock icon style.
 fn draw_trash_slot_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, light: bool, is_hover: bool, has_items: bool) {
-    let bg = if light {
-        Color::rgba(0.92, 0.94, 0.97, 0.88)
+    let (base, tint) = if has_items {
+        if light {
+            (Color::hex(0x475569).with_alpha(0.95), Color::hex(0xF97316).with_alpha(0.22))
+        } else {
+            (Color::hex(0x334155).with_alpha(0.95), Color::hex(0xFB923C).with_alpha(0.24))
+        }
+    } else if light {
+        (Color::hex(0x64748B).with_alpha(0.92), Color::hex(0x94A3B8).with_alpha(0.18))
     } else {
-        Color::hex(0x151C28).with_alpha(0.88)
+        (Color::hex(0x1E293B).with_alpha(0.94), Color::hex(0x64748B).with_alpha(0.20))
     };
-    c.fill_rrect(tile, tr, bg);
+    c.fill_rrect(tile, tr, base);
+    c.fill_rrect(tile, tr, tint);
+
+    let ic_sz = (tile.w * 0.50).clamp(16.0, 26.0);
+    let ic_box = Rect::new(
+        tile.center().x - ic_sz * 0.5,
+        tile.center().y - ic_sz * 0.5,
+        ic_sz,
+        ic_sz,
+    );
+    c.icon(Icon::Trash, ic_box, Color::white(0.96));
+
+    // Top specular glass highlight & crisp rim (matches Downloads & Launchpad tiles)
     let tile_segs = crate::pill::shape::segments(tile, tr);
     c.fill_path_fade(
         &tile_segs,
         Color::white(1.0),
         tile.y,
-        tile.y + tile.h * 0.52,
-        if light { 0.30 } else { 0.16 },
+        tile.y + tile.h * 0.48,
+        if light { 0.24 } else { 0.14 },
         0.0,
     );
     let rim = if is_hover {
-        Color::hex(0x38BDF8).with_alpha(0.70)
+        Color::hex(0x38BDF8).with_alpha(0.74)
     } else if light {
-        Color::black(0.10)
+        Color::black(0.11)
     } else {
-        Color::white(0.20)
+        Color::white(0.18)
     };
     c.stroke_rrect(tile, tr, rim, 1.0);
-
-    // Authentic wire-mesh / ribbed metallic desktop wastebasket
-    let cx = tile.center().x;
-    let cy = tile.center().y + tile.h * 0.04;
-    let rw = tile.w * 0.54;
-    let rh = tile.h * 0.14;
-    let bh = tile.h * 0.50;
-    let bw = tile.w * 0.40;
-    let bbh = tile.h * 0.10;
-
-    let top_y = cy - bh * 0.42;
-    let bot_y = cy + bh * 0.44;
-    let top_l = Point::new(cx - rw * 0.48, top_y);
-    let top_r = Point::new(cx + rw * 0.48, top_y);
-    let bot_l = Point::new(cx - bw * 0.48, bot_y);
-    let bot_r = Point::new(cx + bw * 0.48, bot_y);
-
-    if has_items {
-        // Crumpled papers peeking over the top rim when Recycle Bin has items
-        c.fill_rrect(Rect::new(cx - rw * 0.42, cy - bh * 0.60, rw * 0.38, bh * 0.32), 2.0, Color::white(0.96));
-        c.fill_rrect(Rect::new(cx - rw * 0.05, cy - bh * 0.52, rw * 0.36, bh * 0.28), 1.5, Color::hex(0x38BDF8).with_alpha(0.90));
-    }
-
-    // Canister mesh body
-    let body_col = if light {
-        Color::rgba(0.75, 0.82, 0.90, 0.45)
-    } else {
-        Color::rgba(0.25, 0.35, 0.50, 0.45)
-    };
-    let body_rect = Rect::new(cx - rw * 0.46, top_y, rw * 0.92, bh * 0.86);
-    c.fill_rrect(body_rect, 3.0, body_col);
-
-    // 5 vertical mesh bars
-    for step in 0..=4 {
-        let t = step as f32 / 4.0;
-        let px_top = top_l.x + (top_r.x - top_l.x) * t;
-        let px_bot = bot_l.x + (bot_r.x - bot_l.x) * t;
-        let bar_col = if light {
-            Color::rgba(0.40, 0.48, 0.58, 0.70)
-        } else {
-            Color::rgba(0.70, 0.80, 0.95, 0.65)
-        };
-        c.line(Point::new(px_top, top_y), Point::new(px_bot, bot_y), bar_col, 1.2);
-    }
-
-    // 2 horizontal reinforcement rings
-    for frac in [0.35, 0.70] {
-        let y_line = top_y + (bot_y - top_y) * frac;
-        let xl = top_l.x + (bot_l.x - top_l.x) * frac;
-        let xr = top_r.x + (bot_r.x - top_r.x) * frac;
-        let ring_col = if light {
-            Color::rgba(0.40, 0.48, 0.58, 0.75)
-        } else {
-            Color::rgba(0.70, 0.80, 0.95, 0.70)
-        };
-        c.line(Point::new(xl, y_line), Point::new(xr, y_line), ring_col, 1.3);
-    }
-
-    // Top metallic rim
-    let rim_col = if is_hover {
-        Color::hex(0x38BDF8)
-    } else if light {
-        Color::hex(0x64748B)
-    } else {
-        Color::hex(0xE2E8F0)
-    };
-    let rim_rect = Rect::new(cx - rw * 0.48, top_y - rh * 0.45, rw * 0.96, rh * 0.9);
-    c.fill_rrect(rim_rect, rh * 0.45, if light { Color::rgba(0.2, 0.25, 0.3, 0.15) } else { Color::rgba(0.0, 0.0, 0.0, 0.45) });
-    c.stroke_rrect(rim_rect, rh * 0.45, rim_col, 1.5);
-
-    // Bottom base foot
-    let bot_rect = Rect::new(cx - bw * 0.48, bot_y - bbh * 0.35, bw * 0.96, bbh * 0.7);
-    c.fill_rrect(bot_rect, bbh * 0.35, rim_col.with_alpha(0.75));
 }
 
 fn draw_poof_effects(c: &mut Canvas<'_>, poofs: &[PoofEffect], light: bool) {

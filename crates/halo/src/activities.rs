@@ -320,10 +320,11 @@ pub fn mini_handle() -> Geom {
     Geom::new(HANDLE_W, HANDLE_H, HANDLE_H / 2.0)
 }
 
-pub const HANDLE_W: f32 = 28.0;
+pub const HANDLE_W: f32 = 120.0;
 pub const HANDLE_H: f32 = 4.0;
-/// Where it hangs below the top edge (`App::geom_for` floats it there).
-pub const HANDLE_GAP: f32 = 3.0;
+/// Where it hangs below the top edge (`App::geom_for` floats it there),
+/// matching the bottom dock's minimized peek handle (`PEEK_W = 120`, `PEEK_H = 4`, gap `2`).
+pub const HANDLE_GAP: f32 = 2.0;
 
 /// The Hidden idle look's island, which a stepped-aside island takes too: a
 /// strip at the top edge, drawn invisible, that catches the pointer there.
@@ -430,13 +431,20 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, m: &Mode, body: Rect) {
     }
 }
 
-/// The handle's dot: Halo still runs. Static (no frame at rest); it
-/// brightens under the pointer, which is the handle's only motion.
+/// Minimized top peek handle matching the bottom dock's tucked handle:
+/// a sleek 120x4 capsule that brightens on hover.
 fn draw_handle(ui: &mut Ui, st: &AppState, body: Rect) {
     let _ = st;
     let hover = ui.input.mouse.is_some_and(|p| body.inset(-6.0, -6.0).contains(p));
-    let ink = Color::white(if hover { 0.95 } else { 0.6 });
-    ui.c.fill_rrect(Rect::from_center(body.center(), 10.0, 2.5), 1.25, ink);
+    let look = ui.c.look();
+    let alpha = if hover {
+        0.85
+    } else if look.light {
+        0.42
+    } else {
+        0.48
+    };
+    ui.c.fill_rrect(body, body.h * 0.5, look.ink.with_alpha(alpha));
 }
 
 /// Snap a DIP coordinate to the device-pixel grid (crisp small outlines at
@@ -1331,7 +1339,7 @@ mod tests {
         assert_eq!(collapsed_mode(&idle), Mode::Aside);
         assert_eq!(resting_mode(&idle), Mode::Idle, "where it would rest doesn't change");
         // Halo's mini handle, whatever the idle look (the Hidden look keeps its strip).
-        assert_eq!(geom(&Mode::Aside, &idle), Geom::new(34.0, 8.0, 4.0));
+        assert_eq!(geom(&Mode::Aside, &idle), Geom::new(HANDLE_W, HANDLE_H, HANDLE_H / 2.0));
         idle.settings.idle_style = IdleStyle::Hidden;
         assert_eq!(geom(&Mode::Idle, &idle), hidden_strip());
 

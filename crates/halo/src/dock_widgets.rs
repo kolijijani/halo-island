@@ -426,7 +426,11 @@ impl DockWidgets {
     }
 
     pub fn set_look(&mut self, look: &'static Look) -> bool {
-        if self.look.ground != look.ground || self.light != look.light {
+        if self.look.ground != look.ground
+            || self.look.ink != look.ink
+            || self.look.material != look.material
+            || self.light != look.light
+        {
             self.look = look;
             self.light = look.light;
             self.dirty = true;
@@ -474,8 +478,7 @@ impl DockWidgets {
 
             // True Halo Island Liquid Glass / Theme card
             if look.material == halo_core::look::Material::Glass {
-                let gp = crate::dock::dock_glass_params(tr, WIDGET_RADIUS, look, scale);
-                c.glass(&gp, tr);
+                Self::draw_glass_tile(&mut c, tr, look);
             } else {
                 crate::pill::shape::draw_body(&mut c, tr, WIDGET_RADIUS, look.ground, Some(look.border));
             }
@@ -500,6 +503,44 @@ impl DockWidgets {
         }
     }
 
+    fn draw_glass_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look) {
+        // Layered frosted glass matching Halo Island & Dock Liquid Glass aesthetics
+        for i in 1..=3 {
+            let grow = i as f32 * 2.5;
+            let sh = Rect::new(tr.x - grow * 0.5, tr.y + grow * 0.45, tr.w + grow, tr.h + grow);
+            c.fill_rrect(sh, WIDGET_RADIUS + grow * 0.5, Color::black(0.08 / i as f32));
+        }
+        let base = if look.light {
+            look.ground.with_alpha(0.76)
+        } else {
+            look.ground.with_alpha(0.68)
+        };
+        c.fill_rrect(tr, WIDGET_RADIUS, base);
+
+        let segs = crate::pill::shape::segments(tr, WIDGET_RADIUS);
+        c.fill_path_fade(
+            &segs,
+            Color::white(1.0),
+            tr.y,
+            tr.y + tr.h * 0.52,
+            if look.light { 0.42 } else { 0.16 },
+            0.0,
+        );
+        c.fill_path_fade(
+            &segs,
+            Color::black(1.0),
+            tr.y + tr.h * 0.60,
+            tr.bottom(),
+            0.0,
+            if look.light { 0.05 } else { 0.16 },
+        );
+
+        let inner_rim = if look.light { Color::white(0.75) } else { Color::white(0.24) };
+        c.stroke_rrect(tr.inset(0.5, 0.5), WIDGET_RADIUS - 0.5, inner_rim, 1.0);
+        let outer_rim = if look.light { Color::black(0.12) } else { Color::white(0.12) };
+        c.stroke_rrect(tr, WIDGET_RADIUS, outer_rim, 1.0);
+    }
+
     pub fn tile_rect_for_index(idx: usize) -> Rect {
         let (col, row) = (idx % 2, idx / 2);
         let x = WIDGET_MARGIN + col as f32 * (WIDGET_TILE + WIDGET_GAP);
@@ -507,9 +548,10 @@ impl DockWidgets {
         Rect::new(x, y, WIDGET_TILE, WIDGET_TILE)
     }
 
-    fn draw_analog_clock(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, _look: &Look) {
+    fn draw_analog_clock(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, look: &Look) {
         let center = Point::new(tr.x + tr.w * 0.5, tr.y + tr.h * 0.5);
         let r = 62.0;
+        let accent = look.accent.unwrap_or(ORANGE);
 
         // Dial markers
         for i in 0..12 {
@@ -519,7 +561,7 @@ impl DockWidgets {
             let p0 = Point::new(center.x + r0 * sa, center.y + r0 * ca);
             let p1 = Point::new(center.x + r * sa, center.y + r * ca);
             let w = if i % 3 == 0 { 2.5 } else { 1.5 };
-            let col = if i % 3 == 0 { Color::white(0.9) } else { Color::white(0.5) };
+            let col = if i % 3 == 0 { look.ink.with_alpha(0.92) } else { look.ink.with_alpha(0.45) };
             c.line(p0, p1, col, w);
         }
 
@@ -528,11 +570,11 @@ impl DockWidgets {
         let sec = t.second as f32;
 
         // Hands
-        Self::draw_hand(c, center, hr * PI / 6.0, 36.0, 4.0, Color::white(1.0), 6.0);
-        Self::draw_hand(c, center, min * PI / 30.0, 52.0, 2.5, Color::white(1.0), 8.0);
-        Self::draw_hand(c, center, sec * PI / 30.0, 56.0, 1.5, ORANGE, 12.0);
+        Self::draw_hand(c, center, hr * PI / 6.0, 36.0, 4.0, look.ink, 6.0);
+        Self::draw_hand(c, center, min * PI / 30.0, 52.0, 2.5, look.ink, 8.0);
+        Self::draw_hand(c, center, sec * PI / 30.0, 56.0, 1.5, accent, 12.0);
 
-        c.fill_circle(center, 3.5, ORANGE);
+        c.fill_circle(center, 3.5, accent);
     }
 
     fn draw_hand(c: &mut Canvas<'_>, center: Point, angle: f32, len: f32, width: f32, col: Color, tail: f32) {
@@ -542,59 +584,60 @@ impl DockWidgets {
         c.line(p0, p1, col, width);
     }
 
-    fn draw_digital_clock(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, _look: &Look) {
+    fn draw_digital_clock(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, look: &Look) {
         let day_idx = (t.weekday() as usize).min(6);
         let m_idx = (t.month as usize).saturating_sub(1).min(11);
         let header = format!("{}, {} {}", DAYS[day_idx], t.day, MONTHS[m_idx]).to_uppercase();
 
-        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(RED).align(Align::Center);
+        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(look.accent.unwrap_or(RED)).align(Align::Center);
         c.text(&header, Rect::new(tr.x + 8.0, tr.y + 24.0, tr.w - 16.0, 14.0), &head_st);
 
         let time_str = format!("{:02}:{:02}", t.hour, t.minute);
-        let time_st = TextStyle::new(38.0).weight(Weight::Bold).color(Color::white(1.0)).align(Align::Center);
+        let time_st = TextStyle::new(38.0).weight(Weight::Bold).color(look.ink).align(Align::Center);
         c.text(&time_str, Rect::new(tr.x + 8.0, tr.y + 54.0, tr.w - 16.0, 44.0), &time_st);
 
         let ampm = if t.hour >= 12 { "PM" } else { "AM" };
         let sec_str = format!("{:02}s  {}", t.second, ampm);
-        let sec_st = TextStyle::new(12.0).weight(Weight::Medium).color(Color::white(0.66)).align(Align::Center);
+        let sec_st = TextStyle::new(12.0).weight(Weight::Medium).color(look.ink.with_alpha(0.66)).align(Align::Center);
         c.text(&sec_str, Rect::new(tr.x + 8.0, tr.y + 104.0, tr.w - 16.0, 16.0), &sec_st);
     }
 
-    fn draw_date_tile(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, _look: &Look) {
+    fn draw_date_tile(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, look: &Look) {
         let day_idx = (t.weekday() as usize).min(6);
         let m_idx = (t.month as usize).saturating_sub(1).min(11);
 
-        let head_st = TextStyle::new(12.0).weight(Weight::Bold).color(RED).align(Align::Center);
+        let head_st = TextStyle::new(12.0).weight(Weight::Bold).color(look.accent.unwrap_or(RED)).align(Align::Center);
         c.text(DAYS[day_idx], Rect::new(tr.x + 8.0, tr.y + 24.0, tr.w - 16.0, 16.0), &head_st);
 
         let day_str = format!("{}", t.day);
-        let day_st = TextStyle::new(56.0).weight(Weight::Regular).color(Color::white(1.0)).align(Align::Center);
+        let day_st = TextStyle::new(56.0).weight(Weight::Regular).color(look.ink).align(Align::Center);
         c.text(&day_str, Rect::new(tr.x + 8.0, tr.y + 44.0, tr.w - 16.0, 60.0), &day_st);
 
-        let mon_st = TextStyle::new(13.0).weight(Weight::Medium).color(Color::white(0.8)).align(Align::Center);
+        let mon_st = TextStyle::new(13.0).weight(Weight::Medium).color(look.ink.with_alpha(0.80)).align(Align::Center);
         c.text(MONTHS[m_idx], Rect::new(tr.x + 8.0, tr.y + 122.0, tr.w - 16.0, 18.0), &mon_st);
     }
 
-    fn draw_battery_tile(c: &mut Canvas<'_>, tr: Rect, _look: &Look) {
+    fn draw_battery_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look) {
         let (pct, plugged, charging) = query_power();
         let center = Point::new(tr.x + tr.w * 0.5, tr.y + tr.h * 0.44);
         let r = 46.0;
         let w = 11.0;
 
         let col = if pct <= 20 && !plugged { RED } else { GREEN };
-        c.ring(center, r, w, pct as f32 / 100.0, Color::white(0.16), col);
+        let track = look.ink.with_alpha(if look.light { 0.14 } else { 0.16 });
+        c.ring(center, r, w, pct as f32 / 100.0, track, col);
 
         let pct_str = format!("{pct}%");
-        let pct_st = TextStyle::new(24.0).weight(Weight::Semibold).color(Color::white(1.0)).align(Align::Center);
+        let pct_st = TextStyle::new(24.0).weight(Weight::Semibold).color(look.ink).align(Align::Center);
         c.text(&pct_str, Rect::new(center.x - 40.0, center.y - 14.0, 80.0, 28.0), &pct_st);
 
         let state = if charging { "Charging" } else if plugged { "Power Adapter" } else { "Battery" };
-        let state_st = TextStyle::new(10.0).weight(Weight::Medium).color(Color::white(0.66)).align(Align::Center);
+        let state_st = TextStyle::new(10.0).weight(Weight::Medium).color(look.ink.with_alpha(0.66)).align(Align::Center);
         c.text(state, Rect::new(tr.x + 8.0, tr.y + 124.0, tr.w - 16.0, 16.0), &state_st);
     }
 
-    fn draw_system_tile_stats(c: &mut Canvas<'_>, tr: Rect, _look: &Look, cpu: f32, mem: f32, disk: f32) {
-        let head_st = TextStyle::new(11.0).weight(Weight::Bold).color(Color::white(0.56));
+    fn draw_system_tile_stats(c: &mut Canvas<'_>, tr: Rect, look: &Look, cpu: f32, mem: f32, disk: f32) {
+        let head_st = TextStyle::new(11.0).weight(Weight::Bold).color(look.ink.with_alpha(0.58));
         c.text("SYSTEM", Rect::new(tr.x + 16.0, tr.y + 16.0, 100.0, 14.0), &head_st);
 
         let pad = 16.0;
@@ -608,16 +651,16 @@ impl DockWidgets {
         ];
 
         for (lbl, val, col) in items {
-            let l_st = TextStyle::new(11.0).weight(Weight::Semibold).color(Color::white(0.88));
+            let l_st = TextStyle::new(11.0).weight(Weight::Semibold).color(look.ink.with_alpha(0.88));
             c.text(lbl, Rect::new(tr.x + pad, ry, 60.0, 14.0), &l_st);
 
             let pct_s = format!("{:.0}%", (val * 100.0).round());
-            let r_st = TextStyle::new(11.0).weight(Weight::Medium).color(Color::white(0.56)).align(Align::Right);
+            let r_st = TextStyle::new(11.0).weight(Weight::Medium).color(look.ink.with_alpha(0.60)).align(Align::Right);
             c.text(&pct_s, Rect::new(tr.x + tr.w - pad - 60.0, ry, 60.0, 14.0), &r_st);
 
             let by = ry + 16.0;
             let bg_r = Rect::new(tr.x + pad, by, bw, 6.0);
-            c.fill_rrect(bg_r, 3.0, Color::white(0.14));
+            c.fill_rrect(bg_r, 3.0, look.ink.with_alpha(if look.light { 0.12 } else { 0.14 }));
 
             let bar_w = (bw * val).clamp(6.0, bw);
             let fg_r = Rect::new(tr.x + pad, by, bar_w, 6.0);

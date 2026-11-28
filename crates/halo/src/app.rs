@@ -562,6 +562,8 @@ pub struct App {
     dock_click_hook: Option<HHOOK>,
     /// Original `WINDOWPLACEMENT`s of windows safely maximized on dock startup so they restore on disable/exit.
     dock_saved_placements: Vec<(HWND, WINDOWPLACEMENT)>,
+    /// True when the island was expanded by clicking an item on the dock and the pointer hasn't hovered the island yet.
+    dock_expanded: bool,
     wifi_connected: Option<bool>,
     wifi_ssid: String,
     wifi_internet: Option<bool>,
@@ -892,6 +894,7 @@ impl App {
             dock_preview_pending: None,
             dock_click_hook: None,
             dock_saved_placements: Vec::new(),
+            dock_expanded: false,
             wifi_connected: None,
             wifi_ssid: String::new(),
             wifi_internet: None,
@@ -1422,6 +1425,7 @@ impl App {
                 self.input.mouse = Some(p);
                 if !self.hovering {
                     self.hovering = true;
+                    self.dock_expanded = false;
                     self.collapse_due = false;
                     unsafe {
                         let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
@@ -2873,7 +2877,7 @@ impl App {
                 }
                 self.st.save();
                 self.st.page = PageKind::Shelf;
-                self.expand();
+                self.expand_from_dock();
                 self.sync_dock_tray();
                 self.request_frame();
                 pinfo!("dock shelf drop: {n} new item(s)");
@@ -3473,7 +3477,13 @@ impl App {
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_COLLAPSE);
                 }
-                if self.free_to_collapse() {
+                let dock_auto_close = self.dock_expanded
+                    && !self.hovering
+                    && !self.text_focus
+                    && !self.drag_hover
+                    && !self.menu_open
+                    && !self.phone_holds();
+                if self.free_to_collapse() || dock_auto_close {
                     self.collapse();
                 }
             }
@@ -4521,8 +4531,9 @@ impl App {
     /// so it collapses back automatically if the pointer never moves onto the island.
     fn expand_from_dock(&mut self) {
         self.expand();
-        if self.expanded && !self.hovering && !self.st.pinned && !self.text_focus && !self.drag_hover && !self.menu_open && !self.phone_holds() {
-            const DOCK_EXPAND_GRACE_MS: u32 = 4500;
+        if self.expanded && !self.hovering && !self.text_focus && !self.drag_hover && !self.menu_open && !self.phone_holds() {
+            self.dock_expanded = true;
+            const DOCK_EXPAND_GRACE_MS: u32 = 2500;
             unsafe {
                 SetTimer(self.hwnd, TIMER_COLLAPSE, DOCK_EXPAND_GRACE_MS.max(self.st.settings.collapse_delay_ms), None);
             }
@@ -4545,6 +4556,7 @@ impl App {
     }
 
     fn collapse(&mut self) {
+        self.dock_expanded = false;
         if self.expanded {
             self.expanded = false;
             if self.text_focus {
@@ -5687,7 +5699,10 @@ impl App {
                     // band at the top edge) takes the mouse too.
                     canvas.fill_rect(r, Color::black(1.0 / 255.0));
                 }
-                if let Some(p) = glass.as_ref() {
+                let bare_aside = mode == Mode::Aside && !morphing;
+                if bare_aside {
+                    // Mini handle draws its own sleek 120x4 capsule (matching the tucked dock handle).
+                } else if let Some(p) = glass.as_ref() {
                     canvas.glass(p, canvas_r);
                 } else {
                     let island_color = if hidden_idle { Color::black(1.0 / 255.0) } else { palette::ISLAND };

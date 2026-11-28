@@ -168,27 +168,7 @@ fn version_zero() -> u32 {
 }
 
 pub fn default_dock_pinned() -> Vec<String> {
-    let mut pins = Vec::new();
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let dir = std::path::PathBuf::from(appdata)
-            .join("Microsoft")
-            .join("Internet Explorer")
-            .join("Quick Launch")
-            .join("User Pinned")
-            .join("TaskBar");
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
-                    if let Some(s) = p.to_str() {
-                        pins.push(s.to_string());
-                    }
-                }
-            }
-            pins.sort_by_key(|a| a.to_ascii_lowercase());
-        }
-    }
-    pins
+    Vec::new()
 }
 
 pub fn default_dock_widget_items() -> Vec<String> {

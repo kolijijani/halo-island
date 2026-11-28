@@ -781,32 +781,6 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
                         ),
                     ],
                 ),
-                Block::Group(
-                    Some("Pinned apps"),
-                    {
-                        let mut pinned_rows: Vec<Item> = s
-                            .dock_pinned
-                            .iter()
-                            .take(64)
-                            .enumerate()
-                            .map(|(i, spec)| {
-                                item(
-                                    Key::DockPinned(i as u8),
-                                    &dock_pinned_label(spec),
-                                    Some(spec.as_str()),
-                                    Ctl::Button("Unpin"),
-                                )
-                            })
-                            .collect();
-                        pinned_rows.push(item(
-                            Key::DockResetPinned,
-                            "Reset pinned apps",
-                            Some("Restore the default pinned dock apps; right-click any running app in the dock to Keep in Dock"),
-                            Ctl::Button("Reset"),
-                        ));
-                        pinned_rows
-                    },
-                ),
             ]
         }
         Section::Music => vec![
@@ -1020,8 +994,6 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::Dock, "Downloads stack", Key::DockShowDownloads),
     (Section::Dock, "System tray & Control Center", Key::DockShowTray),
     (Section::Dock, "Desktop widgets", Key::DockWidgets),
-    (Section::Dock, "Pinned app", Key::DockPinned(0)),
-    (Section::Dock, "Reset pinned apps", Key::DockResetPinned),
     (Section::Music, "Synced lyrics", Key::Lyrics),
     (Section::Music, "Lyrics pronunciation", Key::Pronunciation),
     (Section::Music, "Timing", Key::LyricsOffset),
@@ -2953,7 +2925,6 @@ mod tests {
             // Its words are the row's own label (the slots are one item).
             match states.iter().find_map(|st| rows(*s, st).into_iter().find(|i| i.key == *k)) {
                 Some(it) if *k == Key::Widget(0) => assert_eq!(it.label, "Slot 1"),
-                Some(it) if *k == Key::DockPinned(0) => assert_eq!(it.label, "File Explorer"),
                 Some(it) => assert_eq!(it.label, *label, "{k:?}"),
                 None => {}
             }
