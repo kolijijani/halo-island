@@ -49,10 +49,10 @@ const CONTENT_Y: f32 = 70.0;
 /// Sidebar search box and section rows.
 const SEARCH_Y: f32 = 54.0;
 const SEARCH_H: f32 = 26.0;
-const NAV_Y: f32 = 90.0;
-const NAV_H: f32 = 29.0;
+const NAV_Y: f32 = 86.0;
+const NAV_H: f32 = 27.0;
 const NAV_GAP: f32 = 1.5;
-const NAV_TILE: f32 = 21.0;
+const NAV_TILE: f32 = 20.0;
 /// Rows: one line, or a label over a dim line.
 const ROW_H: f32 = 40.0;
 const ROW_H_SUB: f32 = 52.0;
@@ -149,6 +149,7 @@ const WALLPAPER: Color = Color::hex(0x3B4A7A);
 /// The window's sections, in the sidebar's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
+    QuickSetup,
     General,
     Appearance,
     Island,
@@ -168,7 +169,8 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 15] = [
+    pub const ALL: [Section; 16] = [
+        Section::QuickSetup,
         Section::General,
         Section::Appearance,
         Section::Island,
@@ -188,6 +190,7 @@ impl Section {
 
     pub fn title(self) -> &'static str {
         match self {
+            Section::QuickSetup => "Quick Setup",
             Section::General => "General",
             Section::Appearance => "Appearance",
             Section::Island => "Island",
@@ -209,6 +212,7 @@ impl Section {
     /// For the self-test's file names.
     pub fn key(self) -> &'static str {
         match self {
+            Section::QuickSetup => "quick-setup",
             Section::General => "general",
             Section::Appearance => "appearance",
             Section::Island => "island",
@@ -229,6 +233,7 @@ impl Section {
 
     fn icon(self) -> Icon {
         match self {
+            Section::QuickSetup => Icon::Ai,
             Section::General => Icon::Gear,
             Section::Appearance => Icon::Eye,
             Section::Island => Icon::AppWindow,
@@ -250,6 +255,7 @@ impl Section {
     /// The colour of its tile in the sidebar.
     fn tint(self) -> Color {
         match self {
+            Section::QuickSetup => Color::hex(0x34C759),
             Section::General => Color::hex(0x8E8E93),
             Section::Appearance => Color::hex(0x5E5CE6),
             Section::Island => palette::BLUE,
@@ -372,6 +378,10 @@ pub enum Key {
     DockWidgetReset,
     DockPinned(u8),
     DockResetPinned,
+    WizardPreset(u8),
+    WizardPrayer,
+    WizardLocate,
+    WizardReset,
 }
 
 /// A row's control, at its right end.
@@ -420,6 +430,12 @@ pub enum Block {
     Note(&'static str),
     /// Halo Pro's key: the field, Activate, and what it said.
     ProKey,
+    /// Quick Setup wizard step bar (`0..=3`).
+    WizardHeader(u8),
+    /// Quick Setup usage tips ("Cara Guna").
+    WizardTips,
+    /// Quick Setup navigation bar (Back / Next / Finish).
+    WizardFooter(u8),
 }
 
 /// What a click on a row's control did.
@@ -618,10 +634,91 @@ fn dock_pinned_label(spec: &str) -> String {
         .to_string()
 }
 
+/// Quick Setup's 4 guided steps (`0..=3`), reusing live settings controls.
+pub fn wizard_blocks(step: u8, st: &AppState) -> Vec<Block> {
+    let s = &st.settings;
+    let step = step.min(3);
+    let mut out = vec![Block::WizardHeader(step)];
+    match step {
+        0 => {
+            let mac_sub = if s.pro {
+                "Floating Pill, Glass theme, auto-hide Dock & taskbar"
+            } else {
+                "Clean Notch, mini handle, classic look (Dock & Pill need Halo Pro)"
+            };
+            out.push(Block::Group(
+                Some("1-Click Profiles"),
+                vec![
+                    item(Key::WizardPreset(0), "Mac Style", Some(mac_sub), Ctl::Button("Apply")),
+                    item(Key::WizardPreset(1), "Minimal", Some("Clean top Notch, mini handle, Dock & widgets off"), Ctl::Button("Apply")),
+                    item(Key::WizardPreset(2), "Daily Muslim", Some("Prayer times, auto-location & Desktop Widgets ready"), Ctl::Button("Apply")),
+                ],
+            ));
+            out.push(Block::Themes);
+            out.push(Block::Group(
+                Some("Basics"),
+                vec![
+                    item(Key::Autostart, AUTOSTART.0, Some(AUTOSTART.1), Ctl::Switch(st.ui.autostart)),
+                    switch(Key::Clock24, "24-hour clock", None, s.use_24h),
+                ],
+            ));
+        }
+        1 => {
+            out.push(Block::NotchTypes);
+            let mut rows = vec![
+                switch(Key::StepAside, "Mini handle over maximized apps", Some("Halo shrinks to a thin handle at the top edge"), s.step_aside),
+            ];
+            if cfg!(windows) {
+                rows.push(item(Key::Display, "Display", Some("All: follows the active window"), Ctl::Choice(names(&DISPLAYS), chosen(&DISPLAYS, s.monitor))));
+                let dock_sub = if s.pro {
+                    "Floating macOS-style app shelf at the bottom"
+                } else {
+                    "Floating macOS-style app shelf (Halo Pro)"
+                };
+                rows.push(switch(Key::DockEnabled, "Enable Bottom Dock", Some(dock_sub), s.dock_enabled && s.pro));
+                rows.push(switch(Key::DockHideTaskbar, "Auto-hide Windows taskbar", Some("Restores automatically when off or exiting"), s.dock_hide_taskbar));
+                rows.push(switch(Key::DockBottomMost, "Anchor Dock to bottom edge", Some("Keeps open apps unobstructed"), s.dock_bottom_most));
+            }
+            out.push(Block::Group(Some("Island & Dock"), rows));
+        }
+        2 => {
+            let city_sub = if let Some((_, _, name)) = st.weather_place() {
+                format!("Current: {name}")
+            } else {
+                "Auto-detects your city for Weather & Prayer times".to_string()
+            };
+            let loc_btn = match st.prayer.locate {
+                crate::state::Locate::Asking => "Finding...",
+                _ => "Use my location",
+            };
+            let mut rows = vec![
+                switch(Key::MediaActivity, "Now Playing on island", Some("Shows album art and equalizer while music plays"), s.show_media_activity),
+                switch(Key::Sounds, "Sounds", Some("Soft sound for timers, drops and reminders"), s.sounds),
+                switch(Key::WizardPrayer, "Prayer times", Some("Daily prayer schedule, countdown & adzan add-on"), st.prayer_on()),
+                item(Key::WizardLocate, "Location", Some(&city_sub), Ctl::Button(loc_btn)),
+            ];
+            if cfg!(windows) {
+                rows.push(switch(Key::DockWidgets, "Desktop Widgets", Some("Clock, Weather, Calendar & quick cards on desktop"), s.dock_widgets));
+            }
+            out.push(Block::Group(Some("Daily features"), rows));
+        }
+        _ => {
+            out.push(Block::WizardTips);
+            out.push(Block::Group(
+                Some("Reset"),
+                vec![item(Key::WizardReset, "Reset quick settings to defaults", Some("Restores Classic Notch and turns Dock off"), Ctl::Button("Reset"))],
+            ));
+        }
+    }
+    out.push(Block::WizardFooter(step));
+    out
+}
+
 /// What `section` shows for `st`.
 pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
     let s = &st.settings;
     match section {
+        Section::QuickSetup => wizard_blocks(0, st),
         Section::General => {
             let mut rows = vec![
                 item(Key::Autostart, AUTOSTART.0, Some(AUTOSTART.1), Ctl::Switch(st.ui.autostart)),
@@ -1528,6 +1625,62 @@ pub fn apply(st: &mut AppState, key: Key, act: Act) {
             st.cmd(Command::OpenUrl("https://lrclib.net".into()));
             return;
         }
+        Key::WizardPreset(idx) => {
+            match idx {
+                0 => {
+                    // Mac Style
+                    if s.pro {
+                        s.notch_type = NotchType::Pill;
+                        s.notch_theme = NotchTheme::Glass;
+                        s.dock_enabled = true;
+                        s.dock_theme = DockThemeMode::LiquidGlass;
+                        s.dock_hide_taskbar = true;
+                        s.dock_bottom_most = true;
+                    } else {
+                        s.notch_type = NotchType::Notch;
+                        s.notch_theme = NotchTheme::Classic;
+                    }
+                    s.step_aside = true;
+                }
+                1 => {
+                    // Minimal
+                    s.notch_type = NotchType::Notch;
+                    s.notch_theme = NotchTheme::Classic;
+                    s.step_aside = true;
+                    s.dock_enabled = false;
+                    s.dock_hide_taskbar = false;
+                    s.dock_widgets = false;
+                }
+                2 => {
+                    // Daily Muslim
+                    s.step_aside = true;
+                    s.set_addon(halo_core::addons::PRAYER_TIMES.id, true);
+                    s.prayer.follow_location = true;
+                    s.dock_widgets = true;
+                    st.cmd(Command::Locate);
+                }
+                _ => return,
+            }
+        }
+        Key::WizardPrayer => {
+            let on = st.prayer_on();
+            st.settings.set_addon(halo_core::addons::PRAYER_TIMES.id, !on);
+        }
+        Key::WizardLocate => {
+            st.prayer.locate = crate::state::Locate::Asking;
+            st.cmd(Command::Locate);
+            return;
+        }
+        Key::WizardReset => {
+            s.notch_type = NotchType::Notch;
+            s.notch_theme = NotchTheme::Classic;
+            s.step_aside = true;
+            s.dock_enabled = false;
+            s.dock_hide_taskbar = false;
+            s.dock_widgets = false;
+            s.show_media_activity = true;
+            s.sounds = true;
+        }
     }
     st.cmd(Command::SaveSettings);
 }
@@ -1566,6 +1719,8 @@ pub struct View {
     pub input: Input,
     hits: Vec<Hit>,
     pub section: Section,
+    /// Active step (`0..=3`) when showing `Section::QuickSetup`.
+    pub wizard_step: u8,
     /// Sidebar quick-search query (empty = show `section`).
     pub query: String,
     scroll: Scroll,
@@ -1596,7 +1751,7 @@ struct Scroll {
 
 impl View {
     pub fn new(section: Section) -> Self {
-        View { input: Input::default(), hits: Vec::new(), section, query: String::new(), scroll: Scroll::default(), motion: Motion::default(), dirty: true, moving: false }
+        View { input: Input::default(), hits: Vec::new(), section, wizard_step: 0, query: String::new(), scroll: Scroll::default(), motion: Motion::default(), dirty: true, moving: false }
     }
 
     /// Focus the sidebar search box (Ctrl+F).
@@ -1707,10 +1862,16 @@ impl View {
         hits.clear();
         {
             let mut ui = Ui::new(c, &mut self.input, &mut hits, now);
-            match draw(&mut ui, st, self.section, &mut self.query, frame, light, &mut self.scroll, &mut self.motion) {
+            match draw(&mut ui, st, self.section, self.wizard_step, &mut self.query, frame, light, &mut self.scroll, &mut self.motion) {
                 Some(Nav::Section(s)) => {
                     self.query.clear();
                     self.section = s;
+                    self.scroll = Scroll::default();
+                    self.motion.leave_section();
+                    out.again = true;
+                }
+                Some(Nav::Step(step)) => {
+                    self.wizard_step = step.min(3);
                     self.scroll = Scroll::default();
                     self.motion.leave_section();
                     out.again = true;
@@ -1867,6 +2028,7 @@ const K_LIT: u64 = 6;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Nav {
     Section(Section),
+    Step(u8),
     Close,
 }
 
@@ -1879,6 +2041,9 @@ fn search_blocks(st: &AppState, query: &str) -> (Vec<Block>, Vec<Section>) {
     let mut out = Vec::new();
     let mut matched_secs = Vec::new();
     for sec in sections(st) {
+        if sec == Section::QuickSetup {
+            continue;
+        }
         let sec_low = sec.title().to_lowercase();
         let mut items = Vec::new();
         for b in blocks(sec, st) {
@@ -1904,7 +2069,7 @@ fn search_blocks(st: &AppState, query: &str) -> (Vec<Block>, Vec<Section>) {
 /// The whole window: the card, the sidebar and the section (or search results).
 /// Returns the section picked in the sidebar, or the close button.
 #[allow(clippy::too_many_arguments)]
-fn draw(ui: &mut Ui, st: &mut AppState, section: Section, query: &mut String, frame: Frame, light: bool, sc: &mut Scroll, m: &mut Motion) -> Option<Nav> {
+fn draw(ui: &mut Ui, st: &mut AppState, section: Section, wizard_step: u8, query: &mut String, frame: Frame, light: bool, sc: &mut Scroll, m: &mut Motion) -> Option<Nav> {
     let card = frame.card;
     let sf = surfaces(light);
     // Windows' borderless window: its own shadow and rounded corners.
@@ -1973,16 +2138,23 @@ fn draw(ui: &mut Ui, st: &mut AppState, section: Section, query: &mut String, fr
     let x = content.x;
     let shown_blocks = if searching {
         if *query == q_before { search_res } else { search_blocks(st, query).0 }
+    } else if section == Section::QuickSetup {
+        wizard_blocks(wizard_step, st)
     } else {
         blocks(section, st)
     };
+    let mut wizard_nav = None;
     if searching && shown_blocks.is_empty() {
         let msg = format!("No settings match \"{}\"", query.trim());
         ui.c.text(&msg, Rect::new(x, y + 32.0, content.w, 22.0), &TextStyle::body().color(palette::TEXT_DIM).center());
         y += 64.0;
     } else {
         for (bi, b) in shown_blocks.into_iter().enumerate() {
-            y = draw_block(ui, st, &b, bi, Rect::new(x, y, content.w, 0.0), view, &sf, m);
+            let (ny, nav) = draw_block(ui, st, &b, bi, Rect::new(x, y, content.w, 0.0), view, &sf, m);
+            y = ny;
+            if nav.is_some() {
+                wizard_nav = nav;
+            }
         }
     }
     ui.c.unclip();
@@ -1993,6 +2165,9 @@ fn draw(ui: &mut Ui, st: &mut AppState, section: Section, query: &mut String, fr
     }
     if close {
         return Some(Nav::Close);
+    }
+    if wizard_nav.is_some() {
+        return wizard_nav;
     }
     picked.filter(|p| searching || *p != section).map(Nav::Section)
 }
@@ -2131,6 +2306,9 @@ fn block_h(st: &AppState, b: &Block) -> f32 {
         Block::Addons => crate::pages::addons::height(st),
         Block::Note(_) => 18.0,
         Block::ProKey => pro_key_h(st),
+        Block::WizardHeader(_) => 68.0,
+        Block::WizardTips => GROUP_TITLE_H + 3.0 * ROW_H_SUB + 30.0,
+        Block::WizardFooter(_) => 44.0,
     }
 }
 
@@ -2140,15 +2318,16 @@ fn fill_group(ui: &mut Ui, r: Rect, color: Color) {
 }
 
 /// Draw block `b` (the `bi`-th) from `at`'s top left, `at.w` wide; returns
-/// where the next one starts.
+/// where the next one starts and any wizard navigation triggered.
 #[allow(clippy::too_many_arguments)]
-fn draw_block(ui: &mut Ui, st: &mut AppState, b: &Block, bi: usize, at: Rect, view: Rect, sf: &Surfaces, m: &mut Motion) -> f32 {
+fn draw_block(ui: &mut Ui, st: &mut AppState, b: &Block, bi: usize, at: Rect, view: Rect, sf: &Surfaces, m: &mut Motion) -> (f32, Option<Nav>) {
     let h = block_h(st, b);
     let r = Rect::new(at.x, at.y, at.w, h);
     let next = r.bottom() + GROUP_GAP;
     if visible(r.inset(-4.0, -4.0), view).is_none() {
-        return next;
+        return (next, None);
     }
+    let mut nav = None;
     match b {
         Block::Group(title, items) => {
             let mut y = r.y;
@@ -2185,8 +2364,107 @@ fn draw_block(ui: &mut Ui, st: &mut AppState, b: &Block, bi: usize, at: Rect, vi
             fill_group(ui, r, sf.group);
             draw_pro_key(ui, st, r.inset(ROW_PAD, 14.0), view);
         }
+        Block::WizardHeader(step) => nav = draw_wizard_header(ui, st, *step, r, view, sf),
+        Block::WizardTips => draw_wizard_tips(ui, r, sf),
+        Block::WizardFooter(step) => nav = draw_wizard_footer(ui, st, *step, r, view),
     }
-    next
+    (next, nav)
+}
+
+fn draw_wizard_header(ui: &mut Ui, st: &AppState, step: u8, r: Rect, view: Rect, sf: &Surfaces) -> Option<Nav> {
+    const STEPS: [&str; 4] = ["1. Style", "2. Island & Dock", "3. Daily", "4. Cara Guna"];
+    const SUBS: [&str; 4] = [
+        "Pick a 1-click profile or theme. Changes preview live right away.",
+        "Choose your island shape and bottom dock layout.",
+        "Turn on everyday tools and auto-detect your location.",
+        "Quick tips to get around Halo Island. Every sidebar tab stays available for advanced settings.",
+    ];
+    let gap = 6.0;
+    let sw = (r.w - gap * 3.0) / 4.0;
+    let mut nav = None;
+    for (i, label) in STEPS.iter().enumerate() {
+        let pr = Rect::new(r.x + i as f32 * (sw + gap), r.y, sw, 30.0);
+        let active = i as u8 == step;
+        let done = (i as u8) < step;
+        let fill = if active {
+            st.accent
+        } else if done {
+            st.accent.with_alpha(0.22)
+        } else {
+            sf.group
+        };
+        ui.c.unthemed(|c| c.fill_rrect(pr, 8.0, fill));
+        let ink = if active { palette::ON_ACCENT } else if done { palette::TEXT } else { palette::TEXT_DIM };
+        ui.c.text(label, pr, &TextStyle::footnote().weight(if active { Weight::Bold } else { Weight::Semibold }).color(ink).center());
+        if let Some(hit) = visible(pr, view) {
+            if ui.button(wid_n("settingswin.wiz.step", i as u64), hit).clicked && !active {
+                nav = Some(Nav::Step(i as u8));
+            }
+        }
+    }
+    ui.c.text(SUBS[step.min(3) as usize], Rect::new(r.x + 2.0, r.y + 38.0, r.w - 4.0, 28.0), &TextStyle::footnote().color(palette::TEXT_DIM));
+    nav
+}
+
+fn draw_wizard_tips(ui: &mut Ui, r: Rect, sf: &Surfaces) {
+    const TIPS: [(Icon, &str, &str); 3] = [
+        (Icon::AppWindow, "Hover top edge to open", "Move your pointer to the island to expand it; move away to close."),
+        (Icon::App, "Click or scroll tabs", "Switch between Media, Weather, Focus, Prayer times and System at a glance."),
+        (Icon::Tray, "Drag & drop files to Shelf", "Drop files onto the island to keep them handy across apps."),
+    ];
+    ui.c.text("Cara Guna Halo Island", Rect::new(r.x + 2.0, r.y, r.w, GROUP_TITLE_H - 6.0), &TextStyle::footnote().weight(Weight::Semibold).color(palette::TEXT_DIM));
+    let card = Rect::new(r.x, r.y + GROUP_TITLE_H, r.w, 3.0 * ROW_H_SUB);
+    fill_group(ui, card, sf.group);
+    let px = 1.0 / ui.c.scale().max(0.5);
+    for (i, (icon, title, sub)) in TIPS.iter().enumerate() {
+        let row = Rect::new(card.x, card.y + i as f32 * ROW_H_SUB, card.w, ROW_H_SUB);
+        if i > 0 {
+            ui.c.fill_rect(Rect::new(row.x + ROW_PAD, row.y, row.w - ROW_PAD, px), RULE);
+        }
+        let icon_r = Rect::new(row.x + ROW_PAD, row.y + (ROW_H_SUB - 24.0) * 0.5, 24.0, 24.0);
+        ui.c.fill_rrect(icon_r, 6.0, Color::white(0.09));
+        ui.c.icon(*icon, icon_r.inset(5.0, 5.0), palette::TEXT);
+        let tx = icon_r.right() + 12.0;
+        let tw = (row.right() - ROW_PAD - tx).max(0.0);
+        ui.c.text(title, Rect::new(tx, row.y + 8.0, tw, 18.0), &TextStyle::body().weight(Weight::Semibold));
+        ui.c.text(sub, Rect::new(tx, row.y + 27.0, tw, 18.0), &TextStyle::footnote().color(palette::TEXT_DIM));
+    }
+    ui.c.text(
+        "Need deeper control? All 15 tabs in the sidebar remain available as Advanced Settings.",
+        Rect::new(r.x + 2.0, card.bottom() + 10.0, r.w - 4.0, 18.0),
+        &TextStyle::footnote().color(palette::TEXT_FAINT),
+    );
+}
+
+fn draw_wizard_footer(ui: &mut Ui, st: &AppState, step: u8, r: Rect, view: Rect) -> Option<Nav> {
+    let mut nav = None;
+    let y = r.y + 6.0;
+    if step > 0 {
+        let bw = ui.pill_width("Back", false, true);
+        let br = Rect::new(r.x, y, bw, PILL_SMALL + 2.0);
+        if ui.pill(wid("settingswin.wiz.back"), br, "Back", None, PillStyle::Utility).clicked && visible(br, view).is_some() {
+            nav = Some(Nav::Step(step - 1));
+        }
+    }
+    if step < 3 {
+        let nw = ui.pill_width("Next", false, true).max(82.0);
+        let nr = Rect::new(r.right() - nw, y, nw, PILL_SMALL + 2.0);
+        if ui.pill(wid("settingswin.wiz.next"), nr, "Next", None, PillStyle::Primary(st.accent)).clicked && visible(nr, view).is_some() {
+            nav = Some(Nav::Step(step + 1));
+        }
+    } else {
+        let fw = ui.pill_width("Finish", false, true).max(86.0);
+        let fr = Rect::new(r.right() - fw, y, fw, PILL_SMALL + 2.0);
+        if ui.pill(wid("settingswin.wiz.finish"), fr, "Finish", None, PillStyle::Primary(st.accent)).clicked && visible(fr, view).is_some() {
+            nav = Some(Nav::Close);
+        }
+        let aw = ui.pill_width("Advanced Settings", false, true);
+        let ar = Rect::new(fr.x - PILL_GAP - aw, y, aw, PILL_SMALL + 2.0);
+        if ui.pill(wid("settingswin.wiz.adv"), ar, "Advanced Settings", None, PillStyle::Utility).clicked && visible(ar, view).is_some() {
+            nav = Some(Nav::Section(Section::General));
+        }
+    }
+    nav
 }
 
 /// Settings › Halo Pro, like an account: a badge that tells a trial from
@@ -3119,6 +3397,9 @@ mod tests {
         let mut drawn: Vec<(Section, Key)> = Vec::new();
         for st in &states {
             for s in Section::ALL {
+                if s == Section::QuickSetup {
+                    continue;
+                }
                 for it in rows(s, st) {
                     let k = (s, item_key(it.key));
                     if !drawn.contains(&k) {
@@ -3331,7 +3612,8 @@ mod tests {
     fn prayer_has_a_section_only_while_its_add_on_is_on() {
         let st = state();
         assert!(!sections(&st).contains(&Section::Prayer));
-        assert_eq!(sections(&st).first(), Some(&Section::General));
+        assert_eq!(sections(&st).first(), Some(&Section::QuickSetup));
+        assert_eq!(sections(&st).get(1), Some(&Section::General));
         assert_eq!(sections(&st).last(), Some(&Section::About));
     }
 
@@ -3691,5 +3973,31 @@ mod tests {
         assert!(matches!(st.cmds.last(), Some(Command::PreviewHud(crate::state::HudKind::Brightness { .. }))));
         apply(&mut st, Key::HudMic, Act::Preview);
         assert!(matches!(st.cmds.last(), Some(Command::PreviewHud(crate::state::HudKind::Mic { muted: true }))));
+    }
+
+    #[test]
+    fn quick_setup_wizard_steps_and_presets_work() {
+        let mut st = state();
+        st.settings.pro = true;
+        for step in 0..4 {
+            let bs = wizard_blocks(step, &st);
+            assert!(matches!(bs.first(), Some(Block::WizardHeader(s)) if *s == step));
+            assert!(matches!(bs.last(), Some(Block::WizardFooter(s)) if *s == step));
+        }
+        // Mac Style preset (Pro)
+        apply(&mut st, Key::WizardPreset(0), Act::Press);
+        assert_eq!(st.settings.notch_type, NotchType::Pill);
+        assert_eq!(st.settings.notch_theme, NotchTheme::Glass);
+        assert!(st.settings.dock_enabled && st.settings.dock_hide_taskbar);
+        // Minimal preset
+        apply(&mut st, Key::WizardPreset(1), Act::Press);
+        assert_eq!(st.settings.notch_type, NotchType::Notch);
+        assert_eq!(st.settings.notch_theme, NotchTheme::Classic);
+        assert!(!st.settings.dock_enabled && !st.settings.dock_widgets);
+        // Daily Muslim preset
+        apply(&mut st, Key::WizardPreset(2), Act::Press);
+        assert!(st.settings.addon_on(halo_core::addons::PRAYER_TIMES.id));
+        assert!(st.settings.prayer.follow_location && st.settings.dock_widgets);
+        assert!(st.cmds.iter().any(|c| matches!(c, Command::Locate)));
     }
 }

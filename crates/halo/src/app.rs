@@ -227,11 +227,19 @@ fn run(selftest_dir: Option<String>) -> Result<i32> {
 
     let (tx, rx) = mpsc::channel();
     let sink = EventSink::new(tx, SendHwnd::new(hwnd));
+    let is_selftest = selftest_dir.is_some();
     let mut app = App::new(hwnd, helper, sink, rx, settings, store, selftest_dir, s_out.writable(), d_out.writable())?;
     app.st.ui.license = Some(license);
     app.st.ui.license_device = services::license::device();
     APP.with(|c| *c.borrow_mut() = Some(app));
     with_app(|app| app.start());
+    // Auto-open Quick Setup once on first run for brand-new users.
+    if s_out == LoadOutcome::Missing && !is_selftest {
+        with_app(|app| {
+            let mut deferred = Vec::new();
+            app.open_settings_window(Some(crate::settings_window::Section::QuickSetup), &mut deferred);
+        });
+    }
     pinfo!("started; entering message loop");
 
     let mut msg = MSG::default();
