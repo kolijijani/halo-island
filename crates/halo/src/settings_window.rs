@@ -2183,9 +2183,7 @@ fn draw_block(ui: &mut Ui, st: &mut AppState, b: &Block, bi: usize, at: Rect, vi
         Block::Note(t) => ui.c.text(t, Rect::new(r.x + 2.0, r.y, r.w, r.h), &TextStyle::footnote().color(palette::TEXT_FAINT)),
         Block::ProKey => {
             fill_group(ui, r, sf.group);
-            if visible(r, view).is_some_and(|v| v.h >= r.h - 0.5) {
-                draw_pro_key(ui, st, r.inset(ROW_PAD, 14.0));
-            }
+            draw_pro_key(ui, st, r.inset(ROW_PAD, 14.0), view);
         }
     }
     next
@@ -2199,7 +2197,7 @@ fn draw_block(ui: &mut Ui, st: &mut AppState, b: &Block, bi: usize, at: Rect, vi
 /// license server (HALO- and four groups of five) is redeemed there for
 /// this install, and its token checked here too (`services::license`).
 /// Nothing is asked of a server to draw it.
-fn draw_pro_key(ui: &mut Ui, st: &mut AppState, r: Rect) {
+fn draw_pro_key(ui: &mut Ui, st: &mut AppState, r: Rect, view: Rect) {
     use halo_core::license::{self, State};
     let grant = st.ui.license.as_ref().and_then(|l| l.as_ref().ok()).cloned();
     let refused = st.ui.license.as_ref().and_then(|l| l.as_ref().err().copied().flatten());
@@ -2255,7 +2253,7 @@ fn draw_pro_key(ui: &mut Ui, st: &mut AppState, r: Rect) {
         if let Some(hash) = st.ui.license_device.clone().filter(|_| *label == "This PC") {
             let cw = ui.pill_width("Copy ID", false, true);
             let cr = Rect::new(r.right() - cw, y - 2.0, cw, PILL_SMALL);
-            if ui.pill(wid("settingswin.pro.copy"), cr, "Copy ID", None, PillStyle::Utility).clicked {
+            if ui.pill(wid("settingswin.pro.copy"), cr, "Copy ID", None, PillStyle::Utility).clicked && visible(cr, view).is_some() {
                 st.cmd(Command::ClipBack(hash));
             }
             vw = (cr.x - 8.0 - r.x - 90.0).max(0.0);
@@ -2283,7 +2281,8 @@ fn draw_pro_key(ui: &mut Ui, st: &mut AppState, r: Rect) {
         st.ui.pro_trouble = None;
     }
     let b = Rect::new(field.right() + PILL_GAP, y + 2.0, bw, PILL_SMALL);
-    let pressed = ui.pill(wid("settingswin.pro.activate"), b, label, None, if pro { PillStyle::Utility } else { PillStyle::Primary(palette::YELLOW) }).clicked;
+    let pressed = ui.pill(wid("settingswin.pro.activate"), b, label, None, if pro { PillStyle::Utility } else { PillStyle::Primary(palette::YELLOW) }).clicked
+        && visible(b, view).is_some();
     if pro && pressed {
         st.settings.pro_key.clear();
         st.settings.pro = false;
@@ -2478,9 +2477,20 @@ fn draw_row(ui: &mut Ui, it: &Item, at: (usize, usize), row: Rect, view: Rect, a
     let inner = row.inset(ROW_PAD, 0.0);
     let mut act = None;
     // The control's room at the right end.
+    let compact_choice_w = 216.0_f32.min((inner.w * 0.48).max(150.0));
+    let use_cycle_choice = match &it.ctl {
+        Ctl::Choice(names, _) => names.len() > 4 || picker_width(ui, names) > inner.w * 0.58,
+        _ => false,
+    };
     let ctl_w = match &it.ctl {
         Ctl::Switch(_) => SWITCH_W,
-        Ctl::Choice(names, _) => picker_width(ui, names),
+        Ctl::Choice(names, _) => {
+            if use_cycle_choice {
+                compact_choice_w
+            } else {
+                picker_width(ui, names)
+            }
+        }
         Ctl::Stepper(_) => 2.0 * STEP_BTN + STEP_VALUE_W,
         Ctl::Button(label) => ui.pill_width(label, true, true),
     };
@@ -2529,7 +2539,12 @@ fn draw_row(ui: &mut Ui, it: &Item, at: (usize, usize), row: Rect, view: Rect, a
         }
         Ctl::Choice(names, sel) => {
             let y = row.center().y - PICKER_H / 2.0;
-            if let Some(i) = picker_glide(ui, m, &format!("settingswin.pick.{}.{}", at.0, at.1), ctl_x, y, names, *sel, whole) {
+            if use_cycle_choice {
+                let track = Rect::new(ctl_x, y, ctl_w, PICKER_H);
+                if let Some(i) = picker_cycle(ui, m, &format!("settingswin.pick.{}.{}", at.0, at.1), track, names, *sel, whole) {
+                    act = Some(Act::Pick(i));
+                }
+            } else if let Some(i) = picker_glide(ui, m, &format!("settingswin.pick.{}.{}", at.0, at.1), ctl_x, y, names, *sel, whole) {
                 act = Some(Act::Pick(i));
             }
         }
@@ -2659,6 +2674,57 @@ fn picker_glide(ui: &mut Ui, m: &mut Motion, id: &str, x: f32, y: f32, names: &[
         }
         ui.c.text(name, *cell, &st.color(Color::lerp(palette::TEXT_DIM, palette::TEXT, lit)).center());
     }
+    picked
+}
+
+/// Compact pill selector (`‹ Current ›`) for `Ctl::Choice` lists that have too
+/// many or too wide options to fit in a horizontal segmented track.
+fn picker_cycle(ui: &mut Ui, m: &mut Motion, id: &str, track: Rect, names: &[&str], sel: Option<usize>, live: bool) -> Option<usize> {
+    if names.is_empty() {
+        return None;
+    }
+    let cur = sel.unwrap_or(0).min(names.len() - 1);
+    ui.c.fill_rrect(track, track.h / 2.0, palette::SURFACE);
+    let btn_w = 24.0;
+    let prev_r = Rect::new(track.x + SEG_INSET, track.y + SEG_INSET, btn_w, track.h - 2.0 * SEG_INSET);
+    let next_r = Rect::new(track.right() - SEG_INSET - btn_w, track.y + SEG_INSET, btn_w, track.h - 2.0 * SEG_INSET);
+    let mid_r = Rect::new(prev_r.right() + 2.0, track.y + SEG_INSET, (next_r.x - prev_r.right() - 4.0).max(0.0), track.h - 2.0 * SEG_INSET);
+
+    let prev_id = wid_n(id, 100);
+    let next_id = wid_n(id, 101);
+    let mid_id = wid_n(id, 102);
+
+    let mut picked = None;
+    for (bid, r, glyph, step) in [(prev_id, prev_r, "\u{2039}", names.len() - 1), (next_id, next_r, "\u{203a}", 1)] {
+        let resp = if live { ui.button(bid, r) } else { Default::default() };
+        let to = if resp.pressed { 0.16 } else if resp.hovered { 0.10 } else { 0.0 };
+        let wash = m.fade(mkey(bid, K_WASH), to, WASH);
+        if wash != to {
+            m.cover(r);
+        }
+        if wash > 0.0 {
+            ui.c.fill_rrect(r, r.h / 2.0, Color::white(wash));
+        }
+        let col = if resp.hovered || resp.pressed { palette::TEXT } else { palette::TEXT_DIM };
+        ui.c.text(glyph, r, &TextStyle::body().weight(Weight::Semibold).color(col).center());
+        if resp.clicked {
+            picked = Some((cur + step) % names.len());
+        }
+    }
+
+    let mresp = if live { ui.button(mid_id, mid_r) } else { Default::default() };
+    let mto = if mresp.pressed { 0.10 } else if mresp.hovered { 0.05 } else { 0.0 };
+    let mwash = m.fade(mkey(mid_id, K_WASH), mto, WASH);
+    if mwash != mto {
+        m.cover(mid_r);
+    }
+    if mwash > 0.0 {
+        ui.c.fill_rrect(mid_r, mid_r.h / 2.0, Color::white(mwash));
+    }
+    if mresp.clicked {
+        picked = Some((cur + 1) % names.len());
+    }
+    ui.c.text(names[cur], mid_r, &TextStyle::footnote().weight(Weight::Semibold).color(palette::TEXT).center());
     picked
 }
 

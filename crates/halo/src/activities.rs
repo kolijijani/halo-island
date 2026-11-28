@@ -435,7 +435,11 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, m: &Mode, body: Rect) {
 /// a sleek 120x4 capsule that brightens on hover.
 fn draw_handle(ui: &mut Ui, st: &AppState, body: Rect) {
     let _ = st;
-    let hover = ui.input.mouse.is_some_and(|p| body.inset(-6.0, -6.0).contains(p));
+    // Island::current() clamps height to >= 8 DIPs, so draw the actual 4 DIP
+    // capsule at the top of `body` to match the bottom dock's PEEK_H = 4.0.
+    let w = HANDLE_W.min(body.w);
+    let bar = Rect::new(body.center().x - w * 0.5, body.y, w, HANDLE_H);
+    let hover = ui.input.mouse.is_some_and(|p| bar.inset(-8.0, -6.0).contains(p));
     let look = ui.c.look();
     let alpha = if hover {
         0.85
@@ -444,7 +448,7 @@ fn draw_handle(ui: &mut Ui, st: &AppState, body: Rect) {
     } else {
         0.48
     };
-    ui.c.fill_rrect(body, body.h * 0.5, look.ink.with_alpha(alpha));
+    ui.c.fill_rrect(bar, bar.h * 0.5, look.ink.with_alpha(alpha));
 }
 
 /// Snap a DIP coordinate to the device-pixel grid (crisp small outlines at
