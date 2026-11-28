@@ -508,7 +508,11 @@ fn evaluate(w: &Watch, hint: Option<HMONITOR>) -> Verdict {
         if quns == QUNS_RUNNING_D3D_FULL_SCREEN {
             return Verdict::on("Direct3D full screen", fg.hwnd);
         }
-        if quns == QUNS_BUSY {
+        // When the system taskbar is hidden (e.g. Halo Dock autohide), any
+        // ordinary maximized app spans the full monitor and causes Windows to
+        // report `QUNS_BUSY`. Ignore `QUNS_BUSY` for ordinary framed/maximized
+        // windows so normal apps don't trigger fullscreen / in-game FPS mode.
+        if quns == QUNS_BUSY && !is_ordinary_window(fg.hwnd) {
             return Verdict::on("the shell reports a full-screen app", fg.hwnd);
         }
     }
