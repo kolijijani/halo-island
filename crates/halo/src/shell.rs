@@ -229,18 +229,110 @@ pub fn recycle_files(files: &[String]) {
 
 /// Empty the Windows Recycle Bin (`SHEmptyRecycleBinW`) on a worker thread and refresh dock stats.
 pub fn empty_recycle_bin(owner: windows::Win32::Foundation::HWND, sink: Option<crate::events::EventSink>) {
+    empty_recycle_bin_with_flags(owner, 0, sink);
+}
+
+/// Immediately empty the Windows Recycle Bin without confirmation popup (used by the Recycle Bin stack's "Clear All").
+pub fn empty_recycle_bin_now(owner: windows::Win32::Foundation::HWND, sink: Option<crate::events::EventSink>) {
+    use windows::Win32::UI::Shell::{SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND};
+    empty_recycle_bin_with_flags(owner, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND, sink);
+}
+
+fn empty_recycle_bin_with_flags(
+    owner: windows::Win32::Foundation::HWND,
+    flags: u32,
+    sink: Option<crate::events::EventSink>,
+) {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
     let owner_raw = owner.0 as isize;
     run("empty_recycle_bin", move || {
         unsafe {
             let hwnd = windows::Win32::Foundation::HWND(owner_raw as *mut _);
-            let _ = SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0);
+            let _ = SHEmptyRecycleBinW(hwnd, PCWSTR::null(), flags);
         }
         if let Some(s) = sink {
             s.send(crate::events::AppEvent::DockAppsChanged);
         }
     });
+}
+
+/// Lightweight entry describing an item currently inside the Windows Recycle Bin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecycleBinEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// Enumerate up to `limit` items currently in the Windows Recycle Bin using Shell COM
+/// (`FOLDERID_RecycleBinFolder`). Called lazily only when the user opens the Recycle Bin stack.
+pub fn scan_recycle_bin_items(limit: usize) -> Vec<RecycleBinEntry> {
+    use windows::core::{GUID, Interface};
+    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::SystemServices::SFGAO_FOLDER;
+    use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_RecycleBinFolder, IEnumShellItems, IShellItem, IShellItem2,
+        KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN_NORMALDISPLAY,
+    };
+
+    if cfg!(test) || limit == 0 {
+        return Vec::new();
+    }
+    const PKEY_SIZE: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+        pid: 12,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(folder): windows::core::Result<IShellItem> =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+        else {
+            return out;
+        };
+        let Ok(enumerator): windows::core::Result<IEnumShellItems> =
+            folder.BindToHandler(None, &BHID_EnumItems)
+        else {
+            return out;
+        };
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        while out.len() < limit {
+            let mut fetched = 0u32;
+            if enumerator.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            if let Some(item) = batch[0].take() {
+                let name = item
+                    .GetDisplayName(SIGDN_NORMALDISPLAY)
+                    .ok()
+                    .map(|pw| {
+                        let s = pw.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pw.0 as *const _));
+                        s
+                    })
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    continue;
+                }
+                let is_dir = item
+                    .GetAttributes(SFGAO_FOLDER)
+                    .map(|a| (a.0 & SFGAO_FOLDER.0) != 0)
+                    .unwrap_or(false);
+                let size = if is_dir {
+                    0
+                } else {
+                    item.cast::<IShellItem2>()
+                        .ok()
+                        .and_then(|i2| i2.GetUInt64(&PKEY_SIZE).ok())
+                        .unwrap_or(0)
+                };
+                out.push(RecycleBinEntry { name, is_dir, size });
+            }
+        }
+    }
+    out
 }
 
 /// Query total item count and total byte size across all Recycle Bins (`SHQueryRecycleBinW`).

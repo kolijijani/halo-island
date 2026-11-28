@@ -41,6 +41,7 @@ pub mod sound;
 pub mod notifications;
 pub mod stocks;
 pub mod sysmon;
+pub mod system_pickers;
 pub mod update;
 pub mod usage;
 pub mod weather;

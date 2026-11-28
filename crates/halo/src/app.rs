@@ -2082,10 +2082,15 @@ impl App {
             return;
         }
         let instant = self.reduce_motion || self.st.power.saver;
+        let hide_tb = self.st.settings.dock_hide_taskbar;
         let Some(d) = self.dock.as_mut() else { return };
         let self_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
         let has_max =
             services::dock_apps::has_maximized_window_on_monitor(self.monitor.handle, self_pid);
+        if has_max && hide_tb {
+            crate::dock::ensure_primary_work_area_full();
+            services::dock_apps::refit_maximized_windows_on_monitor(self.monitor.handle, self_pid);
+        }
         if d.set_auto_tuck(has_max, instant) {
             self.request_frame();
         }
@@ -2581,9 +2586,13 @@ impl App {
             }
         }
         let look = self.dock_look();
+        let live_widgets = self.dock_widgets.is_some().then(|| self.dock_widget_live_data());
         if let Some(w) = self.dock_widgets.as_mut() {
             if !self.locked && !self.display_off {
-                let changed = w.check_periodic_tick();
+                let mut changed = w.check_periodic_tick();
+                if let Some(live) = live_widgets {
+                    changed |= w.set_live_data(live);
+                }
                 if changed || w.needs_frame() {
                     w.paint(&self.monitor, look);
                 }
@@ -2718,9 +2727,10 @@ impl App {
             crate::dock::DockAction::ToggleDownloadsStack(icon_rect) => {
                 self.close_dock_flyout();
                 self.close_dock_launchpad();
-                if self.dock_stack.is_some() {
+                if self.dock_stack.as_ref().is_some_and(|s| s.mode() == crate::dock::StackMode::Downloads) {
                     self.close_dock_stack();
                 } else {
+                    self.close_dock_stack();
                     let look = self.dock_look();
                     let shared = self.gfx.d3d_handles();
                     match crate::dock::DockStack::open(&self.monitor, icon_rect, look, shared) {
@@ -2736,9 +2746,27 @@ impl App {
                     }
                 }
             }
-            crate::dock::DockAction::OpenRecycleBin => {
-                self.close_dock_popovers();
-                crate::shell::open_system_uri("shell:RecycleBinFolder");
+            crate::dock::DockAction::ToggleRecycleBinStack(icon_rect) => {
+                self.close_dock_flyout();
+                self.close_dock_launchpad();
+                if self.dock_stack.as_ref().is_some_and(|s| s.mode() == crate::dock::StackMode::RecycleBin) {
+                    self.close_dock_stack();
+                } else {
+                    self.close_dock_stack();
+                    let look = self.dock_look();
+                    let shared = self.gfx.d3d_handles();
+                    match crate::dock::DockStack::open_recycle_bin(&self.monitor, icon_rect, look, shared) {
+                        Ok(s) => {
+                            self.dock_stack = Some(s);
+                            if let Some(d) = self.dock.as_mut() {
+                                d.set_stack_open(true);
+                            }
+                            self.sync_dock_click_hook();
+                            self.request_frame();
+                        }
+                        Err(e) => pwarn!("recycle bin stack: couldn't open ({e})"),
+                    }
+                }
             }
             crate::dock::DockAction::CloseAppWindow(target_hwnd) => {
                 self.close_dock_popovers();
@@ -2928,6 +2956,14 @@ impl App {
             crate::dock::StackAction::OpenPath(path) => {
                 self.close_dock_stack();
                 crate::shell::open(&path);
+            }
+            crate::dock::StackAction::EmptyRecycleBin => {
+                self.close_dock_stack();
+                crate::shell::empty_recycle_bin_now(self.hwnd, Some(self.sink.clone()));
+            }
+            crate::dock::StackAction::OpenRecycleBin => {
+                self.close_dock_stack();
+                crate::shell::open_system_uri("shell:RecycleBinFolder");
             }
             crate::dock::StackAction::Close => self.close_dock_stack(),
         }
@@ -3120,6 +3156,121 @@ impl App {
         res
     }
 
+    fn dock_widget_live_data(&self) -> crate::dock_widgets::WidgetLiveData {
+        let fps = self.st.game.rate.map(|r| r.fps.round().max(0.0) as u32);
+        let game_name = self.st.game.app.clone().unwrap_or_default();
+
+        let (media_title, media_artist, media_playing, media_lyric, media_progress) =
+            if let Some(m) = self.st.media.as_ref() {
+                let pos = m.timeline.position_at(self.st.now);
+                let dur = m.timeline.duration_s.max(0.0);
+                let frac = if dur > 0.5 { (pos / dur) as f32 } else { 0.0 };
+                let lyric = if self.st.lyrics.track_key == m.track_key {
+                    self.st
+                        .lyrics
+                        .lyrics
+                        .as_ref()
+                        .and_then(|l| {
+                            let shifted = pos + self.st.settings.lyrics_offset_ms as f64 / 1000.0;
+                            l.line_index_at(shifted)
+                                .and_then(|idx| l.lines.get(idx))
+                                .map(|line| line.text.clone())
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                (m.title.clone(), m.artist.clone(), m.is_playing(), lyric, frac.clamp(0.0, 1.0))
+            } else {
+                (String::new(), String::new(), false, String::new(), 0.0)
+            };
+
+        let (weather_temp_c, weather_desc, weather_city) =
+            if let Some((w, _)) = self.st.weather.last.as_ref() {
+                (
+                    Some(w.temp_c.round() as i16),
+                    halo_core::halo::weather_words(w.code).to_string(),
+                    self.st
+                        .weather_ip
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .map(|c| c.name.clone())
+                        .unwrap_or_default(),
+                )
+            } else {
+                (None, String::new(), String::new())
+            };
+
+        let focus_active = self.st.pomodoro.is_active();
+        let focus_secs = self.st.pomodoro.remaining(self.st.now).ceil().max(0.0) as u32;
+        let focus_frac = self.st.pomodoro.progress(self.st.now);
+        let focus_phase = format!("{:?}", self.st.pomodoro.phase).to_uppercase();
+
+        let tasks_open = self.st.store.tasks.open_count();
+        let tasks_preview: Vec<String> = self
+            .st
+            .store
+            .tasks
+            .tasks
+            .iter()
+            .filter(|t| !t.done)
+            .take(3)
+            .map(|t| t.text.clone())
+            .collect();
+
+        let (prayer_name, prayer_time, prayer_in, prayer_place) =
+            if let Some(m) = self
+                .st
+                .prayer_site()
+                .and_then(|s| halo_core::prayer::next_prayer(&s, self.st.prayer_now()))
+            {
+                let name = format!("{:?}", m.prayer);
+                let rem = (m.at - self.st.prayer_now()).max(0);
+                let now_day_secs =
+                    self.st.local.hour as i64 * 3600 + self.st.local.minute as i64 * 60 + self.st.local.second as i64;
+                let target_mins = (((now_day_secs + rem).rem_euclid(86400)) / 60) as u32;
+                let time = format!("{:02}:{:02}", target_mins / 60, target_mins % 60);
+                let in_str = if rem >= 3600 {
+                    format!("in {}h {:02}m", rem / 3600, (rem % 3600) / 60)
+                } else {
+                    format!("in {}m", (rem / 60).max(1))
+                };
+                let place = self
+                    .st
+                    .prayer
+                    .place
+                    .as_ref()
+                    .map(|p| p.label.clone())
+                    .unwrap_or_default();
+                (name, time, in_str, place)
+            } else {
+                (String::new(), String::new(), String::new(), String::new())
+            };
+
+        crate::dock_widgets::WidgetLiveData {
+            fps,
+            game_name,
+            media_title,
+            media_artist,
+            media_playing,
+            media_lyric,
+            media_progress,
+            weather_temp_c,
+            weather_desc,
+            weather_city,
+            focus_active,
+            focus_phase,
+            focus_secs,
+            focus_frac,
+            tasks_open,
+            tasks_preview,
+            prayer_name,
+            prayer_time,
+            prayer_in,
+            prayer_place,
+        }
+    }
+
     fn sync_dock_widgets(&mut self) {
         let enabled = !self.in_selftest && self.st.settings.dock_widgets;
 
@@ -3178,7 +3329,7 @@ impl App {
                 }
                 crate::dock_widgets::WidgetsAction::OpenSettings => {
                     self.collapse();
-                    self.open_settings_window(Some(Section::Dock), deferred);
+                    self.open_settings_window(Some(Section::Widgets), deferred);
                 }
             }
         }

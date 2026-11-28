@@ -933,15 +933,7 @@ pub fn maximize_existing_windows_on_monitor(monitor: isize, self_pid: u32) -> Ve
                 if !IsZoomed(hwnd).as_bool() {
                     ctx.targets.push((hwnd, wp));
                 } else {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND::default(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
+                    expand_maximized_window_to_monitor_bottom(hwnd, ctx.hmon);
                 }
             }
         }
@@ -974,6 +966,80 @@ pub fn restore_maximized_windows(saved: &mut Vec<(HWND, WINDOWPLACEMENT)>) {
                 let _ = SetWindowPlacement(hwnd, &wp);
             }
         }
+    }
+}
+
+/// If a zoomed window's bottom stops short of `hmon`'s full bottom (e.g. clamped to the old
+/// taskbar work area), stretch it down cleanly to `rcMonitor.bottom` while preserving its
+/// invisible DWM frame border and zoomed state.
+unsafe fn expand_maximized_window_to_monitor_bottom(
+    hwnd: HWND,
+    hmon: windows::Win32::Graphics::Gdi::HMONITOR,
+) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        return;
+    }
+    let mut rc = RECT::default();
+    if GetWindowRect(hwnd, &mut rc).is_err() {
+        return;
+    }
+    // Maximized windows extend slightly past monitor edges by the invisible resize border (~8px).
+    let border = (rc.right - mi.rcMonitor.right).clamp(0, 24);
+    let target_bottom = mi.rcMonitor.bottom + border;
+    if rc.bottom + 4 < target_bottom {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            rc.left,
+            rc.top,
+            (rc.right - rc.left).max(1),
+            (target_bottom - rc.top).max(1),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
+/// Refit any currently maximized top-level app windows on `monitor` whose bottom still stops above
+/// the hidden taskbar/dock zone so they span all the way to the bottom edge of the screen.
+pub fn refit_maximized_windows_on_monitor(monitor: isize, self_pid: u32) {
+    use windows::Win32::Graphics::Gdi::HMONITOR;
+    if monitor == 0 {
+        return;
+    }
+    let hmon = HMONITOR(monitor as *mut c_void);
+
+    struct Ctx {
+        hmon: HMONITOR,
+        self_pid: u32,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = unsafe { &*(lp.0 as *const Ctx) };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == ctx.self_pid {
+                return BOOL(1);
+            }
+            if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != ctx.hmon {
+                return BOOL(1);
+            }
+            expand_maximized_window_to_monitor_bottom(hwnd, ctx.hmon);
+        }
+        BOOL(1)
+    }
+
+    let ctx = Ctx { hmon, self_pid };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&ctx as *const Ctx as isize));
     }
 }
 

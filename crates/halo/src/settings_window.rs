@@ -50,8 +50,8 @@ const CONTENT_Y: f32 = 70.0;
 const SEARCH_Y: f32 = 54.0;
 const SEARCH_H: f32 = 26.0;
 const NAV_Y: f32 = 90.0;
-const NAV_H: f32 = 30.0;
-const NAV_GAP: f32 = 2.0;
+const NAV_H: f32 = 29.0;
+const NAV_GAP: f32 = 1.5;
 const NAV_TILE: f32 = 21.0;
 /// Rows: one line, or a label over a dim line.
 const ROW_H: f32 = 40.0;
@@ -153,6 +153,7 @@ pub enum Section {
     Appearance,
     Island,
     Dock,
+    Widgets,
     Music,
     Popups,
     Tabs,
@@ -167,11 +168,12 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 14] = [
+    pub const ALL: [Section; 15] = [
         Section::General,
         Section::Appearance,
         Section::Island,
         Section::Dock,
+        Section::Widgets,
         Section::Music,
         Section::Popups,
         Section::Tabs,
@@ -190,6 +192,7 @@ impl Section {
             Section::Appearance => "Appearance",
             Section::Island => "Island",
             Section::Dock => "Dock",
+            Section::Widgets => "Widgets",
             Section::Music => "Music and lyrics",
             Section::Popups => "Pop-ups",
             Section::Tabs => "Tabs",
@@ -210,6 +213,7 @@ impl Section {
             Section::Appearance => "appearance",
             Section::Island => "island",
             Section::Dock => "dock",
+            Section::Widgets => "widgets",
             Section::Music => "music",
             Section::Popups => "popups",
             Section::Tabs => "tabs",
@@ -229,6 +233,7 @@ impl Section {
             Section::Appearance => Icon::Eye,
             Section::Island => Icon::AppWindow,
             Section::Dock => Icon::Tray,
+            Section::Widgets => Icon::App,
             Section::Music => Icon::Music,
             Section::Popups => Icon::Volume,
             Section::Tabs => Icon::App,
@@ -249,6 +254,7 @@ impl Section {
             Section::Appearance => Color::hex(0x5E5CE6),
             Section::Island => palette::BLUE,
             Section::Dock => Color::hex(0x38BDF8),
+            Section::Widgets => Color::hex(0xBF5AF2),
             Section::Music => palette::PINK,
             Section::Popups => palette::CYAN,
             Section::Tabs => palette::GREEN,
@@ -263,10 +269,10 @@ impl Section {
     }
 
     /// Prayer times and Caffeine have a section only while their add-ons are
-    /// on, AI usage only with Studio Pro, and Dock on Windows.
+    /// on, AI usage only with Studio Pro, and Dock/Widgets on Windows.
     pub fn shown(self, st: &AppState) -> bool {
         match self {
-            Section::Dock => cfg!(windows),
+            Section::Dock | Section::Widgets => cfg!(windows),
             Section::Prayer => st.prayer_on(),
             Section::Caffeine => st.caffeine_on(),
             Section::Ai => st.ai_usage_on(),
@@ -361,6 +367,9 @@ pub enum Key {
     DockShowDownloads,
     DockShowTray,
     DockWidgets,
+    DockWidgetPosition,
+    DockWidgetSlot(u8),
+    DockWidgetReset,
     DockPinned(u8),
     DockResetPinned,
 }
@@ -773,11 +782,94 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
                             Some("Weather, Wi-Fi, volume slider, battery, Focus Mode and clock"),
                             s.dock_show_tray,
                         ),
+                    ],
+                ),
+            ]
+        }
+        Section::Widgets => {
+            #[cfg(windows)]
+            let widget_labels: Vec<&'static str> = crate::dock_widgets::WIDGET_CATALOG
+                .iter()
+                .map(|(_, lbl)| *lbl)
+                .collect();
+            #[cfg(not(windows))]
+            let widget_labels: Vec<&'static str> = vec!["Analog Clock", "Calendar & Date", "Battery", "System", "Disabled (Hidden)"];
+
+            let slot_choice = |idx: usize| -> Option<usize> {
+                let id = s.dock_widget_items.get(idx).map(String::as_str).unwrap_or(match idx {
+                    0 => "clock",
+                    1 => "date",
+                    2 => "battery",
+                    3 => "system",
+                    _ => "none",
+                });
+                #[cfg(windows)]
+                {
+                    Some(crate::dock_widgets::widget_catalog_index(id))
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = id;
+                    Some(0)
+                }
+            };
+            let pos_idx = match s.dock_widget_position.as_str() {
+                "top-right" => Some(0),
+                "top-left" => Some(1),
+                "bottom-right" => Some(2),
+                "bottom-left" => Some(3),
+                _ => None,
+            };
+            vec![
+                Block::Group(
+                    Some("Desktop widgets (2×2)"),
+                    vec![
                         switch(
                             Key::DockWidgets,
-                            "Desktop widgets",
-                            Some("2x2 Liquid Glass tiles on wallpaper: clock, calendar, battery, and system stats"),
+                            "Enable Desktop Widgets",
+                            Some("2×2 Liquid Glass tiles sitting on your desktop wallpaper — drag any tile to move"),
                             s.dock_widgets,
+                        ),
+                        item(
+                            Key::DockWidgetPosition,
+                            "Screen corner",
+                            Some("Snap the 2×2 widget grid to a corner (or drag freely on the desktop)"),
+                            Ctl::Choice(vec!["Top Right", "Top Left", "Bottom Right", "Bottom Left"], pos_idx),
+                        ),
+                    ],
+                ),
+                Block::Group(
+                    Some("Customize 2×2 tiles"),
+                    vec![
+                        item(
+                            Key::DockWidgetSlot(0),
+                            "Top Left tile",
+                            Some("Choose any Halo Island widget or disable this slot"),
+                            Ctl::Choice(widget_labels.clone(), slot_choice(0)),
+                        ),
+                        item(
+                            Key::DockWidgetSlot(1),
+                            "Top Right tile",
+                            Some("Choose any Halo Island widget or disable this slot"),
+                            Ctl::Choice(widget_labels.clone(), slot_choice(1)),
+                        ),
+                        item(
+                            Key::DockWidgetSlot(2),
+                            "Bottom Left tile",
+                            Some("Choose any Halo Island widget or disable this slot"),
+                            Ctl::Choice(widget_labels.clone(), slot_choice(2)),
+                        ),
+                        item(
+                            Key::DockWidgetSlot(3),
+                            "Bottom Right tile",
+                            Some("Choose any Halo Island widget or disable this slot"),
+                            Ctl::Choice(widget_labels, slot_choice(3)),
+                        ),
+                        item(
+                            Key::DockWidgetReset,
+                            "Reset layout",
+                            Some("Restore default Clock, Calendar, Battery and System tiles"),
+                            Ctl::Button("Reset"),
                         ),
                     ],
                 ),
@@ -993,7 +1085,13 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::Dock, "Running apps", Key::DockShowApps),
     (Section::Dock, "Downloads stack", Key::DockShowDownloads),
     (Section::Dock, "System tray & Control Center", Key::DockShowTray),
-    (Section::Dock, "Desktop widgets", Key::DockWidgets),
+    (Section::Widgets, "Enable Desktop Widgets", Key::DockWidgets),
+    (Section::Widgets, "Screen corner", Key::DockWidgetPosition),
+    (Section::Widgets, "Top Left tile", Key::DockWidgetSlot(0)),
+    (Section::Widgets, "Top Right tile", Key::DockWidgetSlot(1)),
+    (Section::Widgets, "Bottom Left tile", Key::DockWidgetSlot(2)),
+    (Section::Widgets, "Bottom Right tile", Key::DockWidgetSlot(3)),
+    (Section::Widgets, "Reset layout", Key::DockWidgetReset),
     (Section::Music, "Synced lyrics", Key::Lyrics),
     (Section::Music, "Lyrics pronunciation", Key::Pronunciation),
     (Section::Music, "Timing", Key::LyricsOffset),
@@ -1246,6 +1344,55 @@ pub fn apply(st: &mut AppState, key: Key, act: Act) {
         Key::DockShowDownloads => s.dock_show_downloads = !s.dock_show_downloads,
         Key::DockShowTray => s.dock_show_tray = !s.dock_show_tray,
         Key::DockWidgets => s.dock_widgets = !s.dock_widgets,
+        Key::DockWidgetPosition => match act {
+            Act::Pick(0) => {
+                s.dock_widget_position = "top-right".into();
+                s.dock_widget_offset = None;
+            }
+            Act::Pick(1) => {
+                s.dock_widget_position = "top-left".into();
+                s.dock_widget_offset = None;
+            }
+            Act::Pick(2) => {
+                s.dock_widget_position = "bottom-right".into();
+                s.dock_widget_offset = None;
+            }
+            Act::Pick(3) => {
+                s.dock_widget_position = "bottom-left".into();
+                s.dock_widget_offset = None;
+            }
+            _ => return,
+        },
+        Key::DockWidgetSlot(slot) => {
+            #[cfg(windows)]
+            if let Act::Pick(choice) = act {
+                if let Some(&(id, _)) = crate::dock_widgets::WIDGET_CATALOG.get(choice) {
+                    let slot = slot as usize;
+                    let defaults = ["clock", "date", "battery", "system"];
+                    while s.dock_widget_items.len() < 4 {
+                        let i = s.dock_widget_items.len();
+                        s.dock_widget_items.push(defaults[i].into());
+                    }
+                    if slot < s.dock_widget_items.len() {
+                        s.dock_widget_items[slot] = id.into();
+                    }
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = slot;
+                return;
+            }
+        }
+        Key::DockWidgetReset => {
+            s.dock_widget_items = vec!["clock".into(), "date".into(), "battery".into(), "system".into()];
+            s.dock_widget_position = "top-right".into();
+            s.dock_widget_offset = None;
+        }
         Key::DockPinned(i) => {
             if !s.dock_pinned.is_empty() {
                 let idx = (i as usize).min(s.dock_pinned.len() - 1);

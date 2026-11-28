@@ -501,7 +501,7 @@ pub enum DockAction {
     ToggleAppWindow { hwnd: HWND, minimized: bool, focused: bool, icon_rect: Rect },
     LaunchPinnedApp(String),
     ToggleDownloadsStack(Rect),
-    OpenRecycleBin,
+    ToggleRecycleBinStack(Rect),
     CloseAppWindow(HWND),
     AdjustVolume(f32),
     ToggleControlCenter(Rect),
@@ -555,12 +555,11 @@ pub fn register_flyout(wndproc: crate::window::WndProc) -> Result<()> {
 /// expanding the primary work area to full screen while hidden and restoring it cleanly on exit/disable.
 pub fn set_system_taskbar_hidden(hide: bool) {
     use std::sync::atomic::Ordering;
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
     if cfg!(test) {
         TASKBAR_HIDDEN_BY_HALO.store(hide, Ordering::SeqCst);
         return;
     }
-    let first_hide = if hide {
+    let _first_hide = if hide {
         !TASKBAR_HIDDEN_BY_HALO.swap(true, Ordering::AcqRel)
     } else if !TASKBAR_HIDDEN_BY_HALO.swap(false, Ordering::AcqRel) {
         return;
@@ -587,38 +586,9 @@ pub fn set_system_taskbar_hidden(hide: bool) {
         }
     }
     unsafe {
-        if hide && first_hide {
-            let mut work = RECT::default();
-            if SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some(&mut work as *mut RECT as *mut _),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-            .is_ok()
-            {
-                let hmon = MonitorFromPoint(POINT { x: work.left, y: work.top }, MONITOR_DEFAULTTOPRIMARY);
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetMonitorInfoW(hmon, &mut mi).as_bool() && work.bottom < mi.rcMonitor.bottom {
-                    if let Ok(mut slot) = PREV_WORK_AREA.lock() {
-                        if slot.is_none() {
-                            *slot = Some(work);
-                        }
-                    }
-                    let mut full = work;
-                    full.bottom = mi.rcMonitor.bottom;
-                    let _ = SystemParametersInfoW(
-                        SPI_SETWORKAREA,
-                        0,
-                        Some(&mut full as *mut RECT as *mut _),
-                        SPIF_SENDCHANGE,
-                    );
-                }
-            }
-        } else if !hide {
+        if hide {
+            ensure_primary_work_area_full();
+        } else {
             if let Ok(mut slot) = PREV_WORK_AREA.lock() {
                 if let Some(mut prev) = slot.take() {
                     let _ = SystemParametersInfoW(
@@ -631,6 +601,49 @@ pub fn set_system_taskbar_hidden(hide: bool) {
             }
         }
     }
+}
+
+/// Ensure the primary monitor's work area extends to `rcMonitor.bottom` while the taskbar is hidden.
+/// Returns `true` if `SPI_SETWORKAREA` was updated.
+pub fn ensure_primary_work_area_full() -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+    if cfg!(test) || !is_system_taskbar_hidden() {
+        return false;
+    }
+    unsafe {
+        let mut work = RECT::default();
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            let hmon = MonitorFromPoint(POINT { x: work.left, y: work.top }, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() && work.bottom < mi.rcMonitor.bottom {
+                if let Ok(mut slot) = PREV_WORK_AREA.lock() {
+                    if slot.is_none() {
+                        *slot = Some(work);
+                    }
+                }
+                let mut full = work;
+                full.bottom = mi.rcMonitor.bottom;
+                return SystemParametersInfoW(
+                    SPI_SETWORKAREA,
+                    0,
+                    Some(&mut full as *mut RECT as *mut _),
+                    SPIF_SENDCHANGE,
+                )
+                .is_ok();
+            }
+        }
+    }
+    false
 }
 
 /// Whether Halo currently has the Windows system taskbar hidden.
@@ -2153,7 +2166,8 @@ impl Dock {
                         return (Some(LRESULT(0)), DockAction::ToggleDownloadsStack(icon_rect));
                     }
                     if i == self.trash_slot_index() {
-                        return (Some(LRESULT(0)), DockAction::OpenRecycleBin);
+                        let icon_rect = self.slot_screen_rect(i);
+                        return (Some(LRESULT(0)), DockAction::ToggleRecycleBinStack(icon_rect));
                     }
                 }
                 (Some(LRESULT(0)), DockAction::RequestFrame)
@@ -3669,11 +3683,19 @@ pub struct DownloadItem {
     pub size: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackMode {
+    Downloads,
+    RecycleBin,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StackAction {
     None,
     RequestFrame,
     OpenPath(String),
+    EmptyRecycleBin,
+    OpenRecycleBin,
     Close,
 }
 
@@ -3782,7 +3804,7 @@ pub fn stack_surface_rect(mon: &MonitorInfo, anchor_screen: Rect, item_count: us
     (x, y, w, h)
 }
 
-/// Transient Downloads stack popover (`Halo.DockStack`): exists only while open.
+/// Transient Downloads / Recycle Bin stack popover (`Halo.DockStack`): exists only while open.
 pub struct DockStack {
     gfx: Option<Gfx>,
     glass: crate::glass::Glass,
@@ -3792,9 +3814,12 @@ pub struct DockStack {
     dpi: u32,
     light: bool,
     look: &'static Look,
+    mode: StackMode,
     dir: std::path::PathBuf,
     items: Vec<DownloadItem>,
-    hovered: Option<usize>, // usize::MAX = "Open Folder" header button
+    total_items: u64,
+    total_bytes: u64,
+    hovered: Option<usize>, // usize::MAX = header action button ("Open" or "Clear All")
     tracking: bool,
     shown: bool,
     dirty: bool,
@@ -3817,12 +3842,63 @@ impl DockStack {
     pub fn open(mon: &MonitorInfo, anchor_screen: Rect, look: &'static Look, shared: Option<SharedD3d>) -> Result<Self> {
         let dir = crate::paths::media_downloads_dir();
         let items = scan_downloads_in(&dir, STACK_MAX_ITEMS);
+        let count = items.len() as u64;
+        Self::open_with(mon, anchor_screen, look, shared, StackMode::Downloads, dir, items, count, 0)
+    }
+
+    pub fn open_recycle_bin(
+        mon: &MonitorInfo,
+        anchor_screen: Rect,
+        look: &'static Look,
+        shared: Option<SharedD3d>,
+    ) -> Result<Self> {
+        let (total_items, total_bytes) = crate::shell::query_recycle_bin_stats();
+        let entries = crate::shell::scan_recycle_bin_items(STACK_MAX_ITEMS);
+        let items: Vec<DownloadItem> = entries
+            .into_iter()
+            .map(|e| DownloadItem {
+                path: std::path::PathBuf::from(&e.name),
+                name: e.name,
+                is_dir: e.is_dir,
+                size: e.size,
+            })
+            .collect();
+        let count = total_items.max(items.len() as u64);
+        Self::open_with(
+            mon,
+            anchor_screen,
+            look,
+            shared,
+            StackMode::RecycleBin,
+            std::path::PathBuf::new(),
+            items,
+            count,
+            total_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with(
+        mon: &MonitorInfo,
+        anchor_screen: Rect,
+        look: &'static Look,
+        shared: Option<SharedD3d>,
+        mode: StackMode,
+        dir: std::path::PathBuf,
+        items: Vec<DownloadItem>,
+        total_items: u64,
+        total_bytes: u64,
+    ) -> Result<Self> {
         let (x, y, w, h) = stack_surface_rect(mon, anchor_screen, items.len());
+        let title = match mode {
+            StackMode::Downloads => w!("Halo Downloads Stack"),
+            StackMode::RecycleBin => w!("Halo Recycle Bin Stack"),
+        };
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 STACK_CLASS,
-                w!("Halo Downloads Stack"),
+                title,
                 WS_POPUP,
                 x,
                 y,
@@ -3854,13 +3930,20 @@ impl DockStack {
             dpi: mon.dpi,
             light: look.light,
             look,
+            mode,
             dir,
             items,
+            total_items,
+            total_bytes,
             hovered: None,
             tracking: false,
             shown: false,
             dirty: true,
         })
+    }
+
+    pub fn mode(&self) -> StackMode {
+        self.mode
     }
 
     pub fn set_look(&mut self, look: &'static Look) -> bool {
@@ -3904,7 +3987,8 @@ impl DockStack {
 
     fn open_btn_rect(&self) -> Rect {
         let card = self.card_dip();
-        Rect::new(card.w - STACK_PAD - 58.0, STACK_PAD + 4.0, 58.0, 24.0)
+        let w = if self.mode == StackMode::RecycleBin { 74.0 } else { 58.0 };
+        Rect::new(card.w - STACK_PAD - w, STACK_PAD + 4.0, w, 24.0)
     }
 
     fn row_rect(&self, i: usize) -> Rect {
@@ -3967,11 +4051,29 @@ impl DockStack {
                 let hit = self.hit_test(to_dip(lp, self.scale()));
                 match hit {
                     Some(usize::MAX) => {
-                        return (Some(LRESULT(0)), StackAction::OpenPath(self.dir.to_string_lossy().into_owned()));
+                        return match self.mode {
+                            StackMode::Downloads => (
+                                Some(LRESULT(0)),
+                                StackAction::OpenPath(self.dir.to_string_lossy().into_owned()),
+                            ),
+                            StackMode::RecycleBin => {
+                                if self.total_items > 0 || !self.items.is_empty() {
+                                    (Some(LRESULT(0)), StackAction::EmptyRecycleBin)
+                                } else {
+                                    (Some(LRESULT(0)), StackAction::None)
+                                }
+                            }
+                        };
                     }
                     Some(i) => {
                         if let Some(item) = self.items.get(i) {
-                            return (Some(LRESULT(0)), StackAction::OpenPath(item.path.to_string_lossy().into_owned()));
+                            return match self.mode {
+                                StackMode::Downloads => (
+                                    Some(LRESULT(0)),
+                                    StackAction::OpenPath(item.path.to_string_lossy().into_owned()),
+                                ),
+                                StackMode::RecycleBin => (Some(LRESULT(0)), StackAction::OpenRecycleBin),
+                            };
                         }
                     }
                     None => {}
@@ -4037,33 +4139,73 @@ impl DockStack {
                     crate::pill::shape::draw_body(c, body, STACK_R, look.ground, Some(look.border));
                 }
 
-                // Header (.stk-head: icon + "Downloads Stack" + count subtitle + "Open" button)
-                let sky = Color::hex(0x38BDF8);
-                c.icon(Icon::Download, Rect::new(STACK_PAD + 2.0, STACK_PAD + 6.0, 15.0, 15.0), sky);
+                // Header (.stk-head: icon + title + count subtitle + action button)
+                let is_trash = self.mode == StackMode::RecycleBin;
+                let hdr_icon = if is_trash { Icon::Trash } else { Icon::Download };
+                let hdr_icon_c = if is_trash { Color::hex(0xFB7185) } else { Color::hex(0x38BDF8) };
+                c.icon(hdr_icon, Rect::new(STACK_PAD + 2.0, STACK_PAD + 6.0, 15.0, 15.0), hdr_icon_c);
                 let hdr_st = TextStyle::body().weight(Weight::Semibold).color(ink);
-                c.text("Downloads Stack", Rect::new(STACK_PAD + 23.0, STACK_PAD + 3.0, 136.0, 22.0), &hdr_st);
-                let sub_label = format!("{} recent", self.items.len());
+                let hdr_title = if is_trash { "Recycle Bin" } else { "Downloads Stack" };
+                c.text(hdr_title, Rect::new(STACK_PAD + 23.0, STACK_PAD + 3.0, 136.0, 22.0), &hdr_st);
+                let sub_label = if is_trash {
+                    if self.total_items == 0 && self.items.is_empty() {
+                        "Empty".to_string()
+                    } else if self.total_bytes > 0 {
+                        format!("{} items · {}", self.total_items, format_file_size(self.total_bytes))
+                    } else {
+                        format!("{} items", self.total_items)
+                    }
+                } else {
+                    format!("{} recent", self.items.len())
+                };
                 let sub_st = TextStyle::caption().color(sub);
-                c.text(&sub_label, Rect::new(STACK_PAD + 23.0, STACK_PAD + 20.0, 110.0, 14.0), &sub_st);
+                c.text(&sub_label, Rect::new(STACK_PAD + 23.0, STACK_PAD + 20.0, 150.0, 14.0), &sub_st);
 
-                let btn_bg = if hovered == Some(usize::MAX) {
+                let has_trash_items = self.total_items > 0 || !self.items.is_empty();
+                let danger = Color::hex(0xF43F5E);
+                let btn_bg = if is_trash {
+                    if !has_trash_items {
+                        if light { Color::black(0.04) } else { Color::white(0.05) }
+                    } else if hovered == Some(usize::MAX) {
+                        danger.with_alpha(0.38)
+                    } else {
+                        danger.with_alpha(0.20)
+                    }
+                } else if hovered == Some(usize::MAX) {
                     accent.with_alpha(0.28)
                 } else if light {
                     Color::black(0.06)
                 } else {
                     Color::white(0.10)
                 };
+                let btn_rim = if is_trash && has_trash_items {
+                    danger.with_alpha(if hovered == Some(usize::MAX) { 0.72 } else { 0.44 })
+                } else if hovered == Some(usize::MAX) {
+                    accent.with_alpha(0.55)
+                } else {
+                    rim
+                };
                 c.fill_rrect(open_btn, 8.0, btn_bg);
-                c.stroke_rrect(open_btn, 8.0, if hovered == Some(usize::MAX) { accent.with_alpha(0.55) } else { rim }, 1.0);
-                let btn_st = TextStyle::caption().weight(Weight::Medium).center().color(ink);
-                c.text("Open", open_btn, &btn_st);
+                c.stroke_rrect(open_btn, 8.0, btn_rim, 1.0);
+                let btn_color = if is_trash {
+                    if has_trash_items {
+                        if light { Color::hex(0xBE123C) } else { Color::hex(0xFDA4AF) }
+                    } else {
+                        sub
+                    }
+                } else {
+                    ink
+                };
+                let btn_st = TextStyle::caption().weight(Weight::Medium).center().color(btn_color);
+                c.text(if is_trash { "Clear All" } else { "Open" }, open_btn, &btn_st);
 
                 let div_y = STACK_PAD + STACK_HDR_H;
                 c.fill_rrect(Rect::new(STACK_PAD, div_y, card.w - 2.0 * STACK_PAD, 1.0), 0.5, rim.with_alpha(0.10));
 
                 if self.items.is_empty() {
                     let empty_st = TextStyle::caption().center().color(sub);
-                    c.text("No recent downloads", Rect::new(STACK_PAD, div_y + 10.0, card.w - 2.0 * STACK_PAD, 28.0), &empty_st);
+                    let empty_msg = if is_trash { "Recycle Bin is empty" } else { "No recent downloads" };
+                    c.text(empty_msg, Rect::new(STACK_PAD, div_y + 10.0, card.w - 2.0 * STACK_PAD, 28.0), &empty_st);
                 } else {
                     let count = self.items.len();
                     let name_st = TextStyle::caption().weight(Weight::Semibold).color(ink);
@@ -4101,8 +4243,8 @@ impl DockStack {
                         let ic = if item.is_dir { Icon::Folder } else { Icon::File };
                         c.icon(ic, ico_box.inset(7.0, 7.0), badge_c);
 
-                        // Right "NEW" tag on newest item (.stk-tag)
-                        let right_pad = if i == 0 {
+                        // Right "NEW" tag on newest download item (.stk-tag)
+                        let right_pad = if !is_trash && i == 0 {
                             let tag_r = Rect::new(rr.right() - 42.0, rr.y + (rr.h - 17.0) * 0.5, 34.0, 17.0);
                             c.fill_rrect(tag_r, 5.5, Color::hex(0x2ED573).with_alpha(0.20));
                             let tag_st = TextStyle::new(9.0).weight(Weight::Bold).center().color(Color::hex(0x4ADE80));
@@ -4116,7 +4258,15 @@ impl DockStack {
                         let tx = ico_box.right() + 9.0;
                         let tw = (rr.right() - tx - right_pad).max(30.0);
                         c.text(&item.name, Rect::new(tx, rr.y + 5.0, tw, 16.0), &name_st);
-                        let info = if item.is_dir {
+                        let info = if is_trash {
+                            if item.is_dir {
+                                "Folder · Recycle Bin".to_string()
+                            } else if item.size > 0 {
+                                format!("{} · {kind_tag}", format_file_size(item.size))
+                            } else {
+                                format!("{kind_tag} · Recycle Bin")
+                            }
+                        } else if item.is_dir {
                             "Folder · Downloads".to_string()
                         } else {
                             format!("{} · {kind_tag}", format_file_size(item.size))
@@ -4935,6 +5085,8 @@ pub enum CcView {
     #[default]
     Main,
     Wifi,
+    Bluetooth,
+    Audio,
     Battery,
     Calendar,
     Ai,
@@ -4997,6 +5149,7 @@ pub enum FlyoutZone {
     BatteryEnergyTile,
     BatterySysTile,
     AiRow(usize),
+    PickerRow(usize),
     CalPrev,
     CalNext,
     CalToday,
@@ -5339,12 +5492,24 @@ impl DockControlCenter {
         }
         self.view = view;
         self.hovered = None;
-        if view == CcView::Tray {
-            self.tray_opened_at = std::time::Instant::now();
-            self.tray_hosted = crate::services::tray_host::start(self.hwnd);
-            unsafe {
-                let _ = SetTimer(self.hwnd, 77, 500, None);
+        match view {
+            CcView::Tray => {
+                self.tray_opened_at = std::time::Instant::now();
+                self.tray_hosted = crate::services::tray_host::start(self.hwnd);
+                unsafe {
+                    let _ = SetTimer(self.hwnd, 77, 500, None);
+                }
             }
+            CcView::Wifi => {
+                crate::services::system_pickers::refresh_wifi_async(self.live.ssid.clone(), self.hwnd);
+            }
+            CcView::Bluetooth => {
+                crate::services::system_pickers::refresh_bluetooth_async(self.hwnd);
+            }
+            CcView::Audio => {
+                crate::services::system_pickers::refresh_audio_outputs_async(self.hwnd);
+            }
+            _ => {}
         }
         self.dirty = true;
     }
@@ -5523,6 +5688,21 @@ impl DockControlCenter {
                     return Some(FlyoutZone::BatteryEnergyTile);
                 }
             }
+            if matches!(self.view, CcView::Wifi | CcView::Bluetooth | CcView::Audio) {
+                let snap = crate::services::system_pickers::snapshot();
+                let count = match self.view {
+                    CcView::Wifi => snap.wifi.len().min(5),
+                    CcView::Bluetooth => snap.bt.len().min(5),
+                    CcView::Audio => snap.audio.len().min(5),
+                    _ => 0,
+                };
+                for idx in 0..count {
+                    let rr = Rect::new(FLYOUT_PAD, 82.0 + idx as f32 * 48.0, card.w - 2.0 * FLYOUT_PAD, 42.0);
+                    if rr.contains(p) {
+                        return Some(FlyoutZone::PickerRow(idx));
+                    }
+                }
+            }
             if self.view == CcView::Ai {
                 let count = self.extra.ai_rows.len().min(4);
                 for idx in 0..count {
@@ -5619,6 +5799,13 @@ impl DockControlCenter {
             WM_MOUSEACTIVATE => (Some(LRESULT(MA_NOACTIVATE as isize)), FlyoutAction::None),
             m if m == crate::services::tray_host::WM_TRAY_HOST_DATA => {
                 if self.view == CcView::Tray {
+                    self.dirty = true;
+                    return (Some(LRESULT(0)), FlyoutAction::RequestFrame);
+                }
+                (Some(LRESULT(0)), FlyoutAction::None)
+            }
+            m if m == crate::services::system_pickers::WM_CC_PICKER_DATA => {
+                if matches!(self.view, CcView::Wifi | CcView::Bluetooth | CcView::Audio) {
                     self.dirty = true;
                     return (Some(LRESULT(0)), FlyoutAction::RequestFrame);
                 }
@@ -5755,8 +5942,7 @@ impl DockControlCenter {
                     return (Some(LRESULT(0)), FlyoutAction::SetVolume(v));
                 }
                 let act = match self.hit_test(p) {
-                    Some(FlyoutZone::TileWifi) => FlyoutAction::OpenUri("ms-availablenetworks:"),
-                    Some(FlyoutZone::NetworkBox) | Some(FlyoutZone::SubWifi) => {
+                    Some(FlyoutZone::TileWifi) | Some(FlyoutZone::NetworkBox) | Some(FlyoutZone::SubWifi) => {
                         self.set_view(CcView::Wifi);
                         FlyoutAction::RequestFrame
                     }
@@ -5781,6 +5967,39 @@ impl DockControlCenter {
                     }
                     Some(FlyoutZone::SubBack) => {
                         self.set_view(CcView::Main);
+                        FlyoutAction::RequestFrame
+                    }
+                    Some(FlyoutZone::PickerRow(idx)) => {
+                        let snap = crate::services::system_pickers::snapshot();
+                        match self.view {
+                            CcView::Wifi => {
+                                if let Some(net) = snap.wifi.get(idx) {
+                                    if net.connected {
+                                        crate::services::system_pickers::disconnect_wifi_async(self.hwnd);
+                                    } else {
+                                        crate::services::system_pickers::connect_wifi_async(net.ssid.clone(), self.hwnd);
+                                    }
+                                    self.dirty = true;
+                                }
+                            }
+                            CcView::Bluetooth => {
+                                if let Some(dev) = snap.bt.get(idx) {
+                                    crate::services::system_pickers::connect_bluetooth_async(dev.clone(), self.hwnd);
+                                    self.dirty = true;
+                                }
+                            }
+                            CcView::Audio => {
+                                if let Some(out) = snap.audio.get(idx) {
+                                    crate::services::system_pickers::select_audio_output_async(
+                                        out.id.clone(),
+                                        out.name.clone(),
+                                        self.hwnd,
+                                    );
+                                    self.dirty = true;
+                                }
+                            }
+                            _ => {}
+                        }
                         FlyoutAction::RequestFrame
                     }
                     Some(FlyoutZone::TrayCell(cell)) => {
@@ -5808,9 +6027,29 @@ impl DockControlCenter {
                         FlyoutAction::RequestFrame
                     }
                     Some(FlyoutZone::SubAction1) => match self.view {
-                        CcView::Wifi => FlyoutAction::OpenUri("ms-availablenetworks:"),
-                        CcView::Battery => FlyoutAction::OpenUri("ms-settings:powersleep"),
-                        CcView::Calendar => FlyoutAction::OpenUri("ms-actioncenter:"),
+                        CcView::Wifi => {
+                            crate::services::system_pickers::refresh_wifi_async(self.live.ssid.clone(), self.hwnd);
+                            self.dirty = true;
+                            FlyoutAction::RequestFrame
+                        }
+                        CcView::Bluetooth => {
+                            crate::services::system_pickers::refresh_bluetooth_async(self.hwnd);
+                            self.dirty = true;
+                            FlyoutAction::RequestFrame
+                        }
+                        CcView::Audio => {
+                            crate::services::system_pickers::refresh_audio_outputs_async(self.hwnd);
+                            self.dirty = true;
+                            FlyoutAction::RequestFrame
+                        }
+                        CcView::Battery => FlyoutAction::OpenSystemPage,
+                        CcView::Calendar => {
+                            let (y, m, _) = cc_today_ymd();
+                            self.cal_year = y;
+                            self.cal_month = m;
+                            self.dirty = true;
+                            FlyoutAction::RequestFrame
+                        }
                         CcView::Ai => FlyoutAction::OpenAiPage,
                         CcView::Tray => {
                             self.stop_tray_host();
@@ -5822,17 +6061,49 @@ impl DockControlCenter {
                         CcView::Main => FlyoutAction::None,
                     },
                     Some(FlyoutZone::SubAction2) => match self.view {
-                        CcView::Wifi => FlyoutAction::OpenUri("ms-settings:network-wifi"),
+                        CcView::Wifi => {
+                            if self.tray.wifi_connected == Some(true) {
+                                crate::services::system_pickers::disconnect_wifi_async(self.hwnd);
+                            } else {
+                                crate::services::system_pickers::refresh_wifi_async(self.live.ssid.clone(), self.hwnd);
+                            }
+                            self.dirty = true;
+                            FlyoutAction::RequestFrame
+                        }
+                        CcView::Bluetooth => {
+                            self.set_view(CcView::Audio);
+                            FlyoutAction::RequestFrame
+                        }
+                        CcView::Audio => FlyoutAction::ToggleMute,
                         CcView::Battery => FlyoutAction::OpenSystemPage,
-                        CcView::Calendar => FlyoutAction::OpenUri("ms-settings:dateandtime"),
+                        CcView::Calendar => {
+                            self.set_view(CcView::Main);
+                            FlyoutAction::RequestFrame
+                        }
                         CcView::Ai => FlyoutAction::OpenAiPage,
-                        CcView::Tray => FlyoutAction::OpenUri("ms-settings:taskbar"),
+                        CcView::Tray => {
+                            self.set_view(CcView::Main);
+                            FlyoutAction::RequestFrame
+                        }
                         CcView::Main => FlyoutAction::None,
                     },
-                    Some(FlyoutZone::TileBluetooth) => FlyoutAction::OpenUri("ms-settings:bluetooth"),
+                    Some(FlyoutZone::TileBluetooth) => {
+                        self.set_view(CcView::Bluetooth);
+                        FlyoutAction::RequestFrame
+                    }
                     Some(FlyoutZone::TileFocus) => FlyoutAction::ToggleFocus,
                     Some(FlyoutZone::TileSnip) => FlyoutAction::OpenUri("ms-screenclip:"),
-                    Some(FlyoutZone::BrightnessIcon) => FlyoutAction::OpenUri("ms-settings:display"),
+                    Some(FlyoutZone::BrightnessIcon) => {
+                        let next = match self.brightness_pct {
+                            p if p > 80 => 75,
+                            p if p > 55 => 50,
+                            p if p > 30 => 25,
+                            _ => 100,
+                        };
+                        self.brightness_pct = next;
+                        self.dirty = true;
+                        FlyoutAction::SetBrightness(next)
+                    }
                     Some(FlyoutZone::BrightnessSlider) => {
                         let pct = self.brightness_at_x(p.x);
                         self.brightness_pct = pct;
@@ -5841,9 +6112,13 @@ impl DockControlCenter {
                     }
                     Some(FlyoutZone::VolumeIcon) => FlyoutAction::ToggleMute,
                     Some(FlyoutZone::VolumeSlider) => FlyoutAction::SetVolume(self.volume_at_x(p.x)),
-                    Some(FlyoutZone::VolumeOutput) => FlyoutAction::OpenUri("ms-settings:sound"),
-                    Some(FlyoutZone::BatteryEnergyTile) => FlyoutAction::OpenUri("ms-settings:batterysaver"),
-                    Some(FlyoutZone::BatterySysTile) | Some(FlyoutZone::FooterSystem) => FlyoutAction::OpenSystemPage,
+                    Some(FlyoutZone::VolumeOutput) => {
+                        self.set_view(CcView::Audio);
+                        FlyoutAction::RequestFrame
+                    }
+                    Some(FlyoutZone::BatteryEnergyTile) | Some(FlyoutZone::BatterySysTile) | Some(FlyoutZone::FooterSystem) => {
+                        FlyoutAction::OpenSystemPage
+                    }
                     Some(FlyoutZone::AiRow(_)) => FlyoutAction::OpenAiPage,
                     None => FlyoutAction::None,
                 };
@@ -6013,7 +6288,9 @@ impl DockControlCenter {
                     c.text("← Control Center", Rect::new(back_r.x + 8.0, back_r.y + 4.0, back_r.w - 12.0, 18.0), &back_st);
 
                     let view_title = match view {
-                        CcView::Wifi => "WI-FI & NETWORK",
+                        CcView::Wifi => "WI-FI NETWORKS",
+                        CcView::Bluetooth => "BLUETOOTH DEVICES",
+                        CcView::Audio => "SOUND OUTPUT",
                         CcView::Battery => "BATTERY & POWER",
                         CcView::Calendar => "CALENDAR",
                         CcView::Ai => "AI QUOTA & USAGE",
@@ -6033,62 +6310,161 @@ impl DockControlCenter {
 
                     match view {
                         CcView::Wifi => {
-                            let hero = Rect::new(FLYOUT_PAD, 58.0, card.w - 2.0 * FLYOUT_PAD, 92.0);
-                            c.fill_rrect(hero, 14.0, if light { Color::black(0.05) } else { Color::white(0.07) });
-                            c.stroke_rrect(hero, 14.0, if light { Color::black(0.08) } else { Color::white(0.10) }, 1.0);
-                            let cir_c = Point::new(hero.x + 28.0, hero.y + 32.0);
-                            let ac = if wifi_on { Color::hex(0x2563EB) } else { Color::hex(0x64748B) };
-                            c.fill_circle(cir_c, 16.0, ac);
-                            c.icon(
-                                if wifi_on { Icon::Wifi } else { Icon::WifiOff },
-                                Rect::new(cir_c.x - 8.0, cir_c.y - 8.0, 16.0, 16.0),
-                                Color::white(1.0),
-                            );
-                            let t_st = TextStyle { size: 13.5, ..TextStyle::caption().weight(Weight::Semibold).color(ink) };
-                            c.text(wifi_sub, Rect::new(hero.x + 54.0, hero.y + 13.0, hero.w - 66.0, 18.0), &t_st);
-                            let net_txt = match (wifi_known, wifi_on, live.internet) {
-                                (false, _, _) => "Checking connection…",
-                                (true, false, _) => "Wi-Fi adapter offline",
-                                (true, true, Some(true)) => "Connected · Internet reachable",
-                                (true, true, Some(false)) => "Connected · No internet access",
-                                (true, true, None) => "Connected · Checking reachability…",
-                            };
-                            let s_st = TextStyle { size: 11.0, ..TextStyle::caption().color(sub) };
-                            c.text(net_txt, Rect::new(hero.x + 54.0, hero.y + 33.0, hero.w - 66.0, 15.0), &s_st);
-                            let sig_txt = if !wifi_known {
-                                "Reading adapter status…".to_string()
-                            } else if !wifi_on {
-                                "Radio switched off".to_string()
-                            } else if let Some(sig) = live.wifi_signal {
-                                format!("Signal: {sig}% · Live WLAN")
+                            let snap = crate::services::system_pickers::snapshot();
+                            let status_line = if !snap.wifi_status.is_empty() {
+                                snap.wifi_status.clone()
+                            } else if snap.wifi_loading {
+                                "Scanning nearby Wi-Fi networks…".to_string()
+                            } else if wifi_on {
+                                format!("Connected: {wifi_sub} · Click a network to switch")
                             } else {
-                                "Active WLAN link".to_string()
+                                "Click a saved network to connect".to_string()
                             };
-                            c.text(&sig_txt, Rect::new(hero.x + 14.0, hero.y + 62.0, hero.w - 28.0, 15.0), &s_st);
+                            let st_style = TextStyle { size: 10.5, ..TextStyle::caption().color(sub) };
+                            c.text(&status_line, Rect::new(FLYOUT_PAD, 56.0, card.w - 2.0 * FLYOUT_PAD, 16.0), &st_style);
 
-                            let info_r = Rect::new(FLYOUT_PAD, 160.0, card.w - 2.0 * FLYOUT_PAD, 156.0);
-                            c.fill_rrect(info_r, 14.0, if light { Color::black(0.04) } else { Color::rgba(0.0, 0.0, 0.0, 0.24) });
-                            let h_st = TextStyle { size: 10.0, ..TextStyle::caption().weight(Weight::Bold).color(sub.with_alpha(0.65)) };
-                            c.text("NETWORK DETAILS", Rect::new(info_r.x + 12.0, info_r.y + 10.0, 180.0, 14.0), &h_st);
-                            let sec_str = if !wifi_on {
-                                "—"
-                            } else if live.wifi_security.is_empty() {
-                                "Secured"
+                            if snap.wifi.is_empty() {
+                                let empty_r = Rect::new(FLYOUT_PAD, 82.0, card.w - 2.0 * FLYOUT_PAD, 96.0);
+                                c.fill_rrect(empty_r, 12.0, if light { Color::black(0.05) } else { Color::white(0.06) });
+                                let msg = if snap.wifi_loading { "Scanning Wi-Fi…" } else { "No nearby Wi-Fi networks found" };
+                                c.text(msg, Rect::new(empty_r.x + 12.0, empty_r.y + 38.0, empty_r.w - 24.0, 18.0), &TextStyle::caption().center().color(sub));
                             } else {
-                                &live.wifi_security
+                                let n_st = TextStyle { size: 12.0, ..TextStyle::caption().weight(Weight::Semibold).color(ink) };
+                                let m_st = TextStyle { size: 10.0, ..TextStyle::caption().color(sub) };
+                                for (idx, net) in snap.wifi.iter().take(5).enumerate() {
+                                    let rr = Rect::new(FLYOUT_PAD, 82.0 + idx as f32 * 48.0, card.w - 2.0 * FLYOUT_PAD, 42.0);
+                                    let is_h = hovered == Some(FlyoutZone::PickerRow(idx));
+                                    let bg = if net.connected {
+                                        accent.with_alpha(if light { 0.16 } else { 0.24 })
+                                    } else if is_h {
+                                        accent.with_alpha(if light { 0.10 } else { 0.16 })
+                                    } else if light {
+                                        Color::black(0.04)
+                                    } else {
+                                        Color::white(0.06)
+                                    };
+                                    c.fill_rrect(rr, 10.0, bg);
+                                    if net.connected || is_h {
+                                        c.stroke_rrect(rr, 10.0, accent.with_alpha(if net.connected { 0.60 } else { 0.38 }), 1.0);
+                                    }
+                                    let ic_col = if net.connected { accent } else { ink.with_alpha(0.75) };
+                                    c.icon(Icon::Wifi, Rect::new(rr.x + 10.0, rr.y + 13.0, 15.0, 15.0), ic_col);
+                                    c.text(&net.ssid, Rect::new(rr.x + 33.0, rr.y + 5.0, rr.w - 108.0, 16.0), &n_st);
+                                    let detail = if net.connected {
+                                        format!("Connected · {}%", net.signal)
+                                    } else if net.saved {
+                                        format!("Saved · {}%{}", net.signal, if net.secured { " · Secured" } else { " · Open" })
+                                    } else {
+                                        format!("{}%{}", net.signal, if net.secured { " · Secured" } else { " · Open" })
+                                    };
+                                    c.text(&detail, Rect::new(rr.x + 33.0, rr.y + 22.0, rr.w - 108.0, 14.0), &m_st);
+                                    let badge = if net.connected { "Disconnect" } else { "Connect" };
+                                    let b_col = if net.connected { Color::hex(0x34C759) } else if is_h { accent } else { sub };
+                                    let b_st = TextStyle { size: 10.0, ..TextStyle::caption().weight(Weight::Semibold).right().color(b_col) };
+                                    c.text(badge, Rect::new(rr.right() - 74.0, rr.y + 13.0, 64.0, 16.0), &b_st);
+                                }
+                            }
+                        }
+                        CcView::Bluetooth => {
+                            let snap = crate::services::system_pickers::snapshot();
+                            let status_line = if !snap.bt_status.is_empty() {
+                                snap.bt_status.clone()
+                            } else if snap.bt_loading {
+                                "Scanning paired Bluetooth devices…".to_string()
+                            } else {
+                                "Click a paired device to connect".to_string()
                             };
-                            let rows = [
-                                ("Primary SSID", if wifi_on { wifi_sub } else { "None" }),
-                                ("Internet Status", if !wifi_known { "Checking…" } else if !wifi_on { "Offline" } else if live.internet == Some(false) { "No internet" } else { "Online" }),
-                                ("Bluetooth Link", if live.bt_name.is_empty() { "Standby" } else { &live.bt_name }),
-                                ("Security", sec_str),
-                            ];
-                            let l_st = TextStyle { size: 11.0, ..TextStyle::caption().color(sub) };
-                            let v_st = TextStyle { size: 11.0, ..TextStyle::caption().weight(Weight::Semibold).right().color(ink) };
-                            for (idx, (k, val)) in rows.into_iter().enumerate() {
-                                let ry = info_r.y + 34.0 + idx as f32 * 28.0;
-                                c.text(k, Rect::new(info_r.x + 12.0, ry, 130.0, 16.0), &l_st);
-                                c.text(val, Rect::new(info_r.right() - 170.0, ry, 158.0, 16.0), &v_st);
+                            let st_style = TextStyle { size: 10.5, ..TextStyle::caption().color(sub) };
+                            c.text(&status_line, Rect::new(FLYOUT_PAD, 56.0, card.w - 2.0 * FLYOUT_PAD, 16.0), &st_style);
+
+                            if snap.bt.is_empty() {
+                                let empty_r = Rect::new(FLYOUT_PAD, 82.0, card.w - 2.0 * FLYOUT_PAD, 96.0);
+                                c.fill_rrect(empty_r, 12.0, if light { Color::black(0.05) } else { Color::white(0.06) });
+                                let msg = if snap.bt_loading { "Scanning Bluetooth…" } else { "No paired Bluetooth devices found" };
+                                c.text(msg, Rect::new(empty_r.x + 12.0, empty_r.y + 38.0, empty_r.w - 24.0, 18.0), &TextStyle::caption().center().color(sub));
+                            } else {
+                                let n_st = TextStyle { size: 12.0, ..TextStyle::caption().weight(Weight::Semibold).color(ink) };
+                                let m_st = TextStyle { size: 10.0, ..TextStyle::caption().color(sub) };
+                                for (idx, dev) in snap.bt.iter().take(5).enumerate() {
+                                    let rr = Rect::new(FLYOUT_PAD, 82.0 + idx as f32 * 48.0, card.w - 2.0 * FLYOUT_PAD, 42.0);
+                                    let is_h = hovered == Some(FlyoutZone::PickerRow(idx));
+                                    let bg = if dev.connected {
+                                        Color::hex(0x0A84FF).with_alpha(if light { 0.16 } else { 0.24 })
+                                    } else if is_h {
+                                        accent.with_alpha(if light { 0.10 } else { 0.16 })
+                                    } else if light {
+                                        Color::black(0.04)
+                                    } else {
+                                        Color::white(0.06)
+                                    };
+                                    c.fill_rrect(rr, 10.0, bg);
+                                    if dev.connected || is_h {
+                                        c.stroke_rrect(rr, 10.0, accent.with_alpha(if dev.connected { 0.60 } else { 0.38 }), 1.0);
+                                    }
+                                    let ic_col = if dev.connected { Color::hex(0x38BDF8) } else { ink.with_alpha(0.75) };
+                                    c.icon(Icon::Bluetooth, Rect::new(rr.x + 10.0, rr.y + 13.0, 15.0, 15.0), ic_col);
+                                    c.text(&dev.name, Rect::new(rr.x + 33.0, rr.y + 5.0, rr.w - 108.0, 16.0), &n_st);
+                                    let detail = if dev.connected {
+                                        if dev.is_le { "Connected · Bluetooth LE" } else { "Connected" }
+                                    } else if dev.is_le {
+                                        "Paired · Bluetooth LE"
+                                    } else {
+                                        "Paired · Standby"
+                                    };
+                                    c.text(detail, Rect::new(rr.x + 33.0, rr.y + 22.0, rr.w - 108.0, 14.0), &m_st);
+                                    let badge = if dev.connected { "Active" } else { "Connect" };
+                                    let b_col = if dev.connected { Color::hex(0x34C759) } else if is_h { accent } else { sub };
+                                    let b_st = TextStyle { size: 10.0, ..TextStyle::caption().weight(Weight::Semibold).right().color(b_col) };
+                                    c.text(badge, Rect::new(rr.right() - 74.0, rr.y + 13.0, 64.0, 16.0), &b_st);
+                                }
+                            }
+                        }
+                        CcView::Audio => {
+                            let snap = crate::services::system_pickers::snapshot();
+                            let status_line = if !snap.audio_status.is_empty() {
+                                snap.audio_status.clone()
+                            } else if snap.audio_loading {
+                                "Loading audio output devices…".to_string()
+                            } else {
+                                "Click an output device to switch instantly".to_string()
+                            };
+                            let st_style = TextStyle { size: 10.5, ..TextStyle::caption().color(sub) };
+                            c.text(&status_line, Rect::new(FLYOUT_PAD, 56.0, card.w - 2.0 * FLYOUT_PAD, 16.0), &st_style);
+
+                            if snap.audio.is_empty() {
+                                let empty_r = Rect::new(FLYOUT_PAD, 82.0, card.w - 2.0 * FLYOUT_PAD, 96.0);
+                                c.fill_rrect(empty_r, 12.0, if light { Color::black(0.05) } else { Color::white(0.06) });
+                                let msg = if snap.audio_loading { "Loading outputs…" } else { "No active audio outputs found" };
+                                c.text(msg, Rect::new(empty_r.x + 12.0, empty_r.y + 38.0, empty_r.w - 24.0, 18.0), &TextStyle::caption().center().color(sub));
+                            } else {
+                                let n_st = TextStyle { size: 12.0, ..TextStyle::caption().weight(Weight::Semibold).color(ink) };
+                                let m_st = TextStyle { size: 10.0, ..TextStyle::caption().color(sub) };
+                                for (idx, dev) in snap.audio.iter().take(5).enumerate() {
+                                    let rr = Rect::new(FLYOUT_PAD, 82.0 + idx as f32 * 48.0, card.w - 2.0 * FLYOUT_PAD, 42.0);
+                                    let is_h = hovered == Some(FlyoutZone::PickerRow(idx));
+                                    let bg = if dev.is_default {
+                                        accent.with_alpha(if light { 0.16 } else { 0.24 })
+                                    } else if is_h {
+                                        accent.with_alpha(if light { 0.10 } else { 0.16 })
+                                    } else if light {
+                                        Color::black(0.04)
+                                    } else {
+                                        Color::white(0.06)
+                                    };
+                                    c.fill_rrect(rr, 10.0, bg);
+                                    if dev.is_default || is_h {
+                                        c.stroke_rrect(rr, 10.0, accent.with_alpha(if dev.is_default { 0.60 } else { 0.38 }), 1.0);
+                                    }
+                                    let ic_col = if dev.is_default { accent } else { ink.with_alpha(0.75) };
+                                    c.icon(Icon::Volume, Rect::new(rr.x + 10.0, rr.y + 13.0, 15.0, 15.0), ic_col);
+                                    c.text(&dev.name, Rect::new(rr.x + 33.0, rr.y + 5.0, rr.w - 104.0, 16.0), &n_st);
+                                    let detail = if dev.is_default { "Default Output · Active" } else { "Playback Device" };
+                                    c.text(detail, Rect::new(rr.x + 33.0, rr.y + 22.0, rr.w - 104.0, 14.0), &m_st);
+                                    let badge = if dev.is_default { "Active" } else { "Use" };
+                                    let b_col = if dev.is_default { Color::hex(0x34C759) } else if is_h { accent } else { sub };
+                                    let b_st = TextStyle { size: 10.0, ..TextStyle::caption().weight(Weight::Semibold).right().color(b_col) };
+                                    c.text(badge, Rect::new(rr.right() - 68.0, rr.y + 13.0, 58.0, 16.0), &b_st);
+                                }
                             }
                         }
                         CcView::Battery => {
@@ -6420,11 +6796,22 @@ impl DockControlCenter {
                     }
 
                     let actions = match view {
-                        CcView::Wifi => [("Available Networks…", FlyoutZone::SubAction1), ("Network & Internet Settings…", FlyoutZone::SubAction2)],
-                        CcView::Battery => [("Power & Battery Settings…", FlyoutZone::SubAction1), ("Open System Monitor →", FlyoutZone::SubAction2)],
-                        CcView::Calendar => [("Notifications Center", FlyoutZone::SubAction1), ("Date & Time Settings…", FlyoutZone::SubAction2)],
+                        CcView::Wifi => [
+                            ("Scan Available Networks", FlyoutZone::SubAction1),
+                            (if wifi_on { "Disconnect Wi-Fi" } else { "Refresh Status" }, FlyoutZone::SubAction2),
+                        ],
+                        CcView::Bluetooth => [
+                            ("Scan Paired Devices", FlyoutZone::SubAction1),
+                            ("Sound Output Devices →", FlyoutZone::SubAction2),
+                        ],
+                        CcView::Audio => [
+                            ("Refresh Audio Outputs", FlyoutZone::SubAction1),
+                            (if tray.muted { "Unmute Audio" } else { "Mute Audio" }, FlyoutZone::SubAction2),
+                        ],
+                        CcView::Battery => [("System Power & Telemetry →", FlyoutZone::SubAction1), ("Open System Monitor →", FlyoutZone::SubAction2)],
+                        CcView::Calendar => [("Jump to Today", FlyoutZone::SubAction1), ("Back to Control Center", FlyoutZone::SubAction2)],
                         CcView::Ai => [("Open AI Usage Tab →", FlyoutZone::SubAction1), ("Configure Providers…", FlyoutZone::SubAction2)],
-                        CcView::Tray => [("Refresh Tray Icons", FlyoutZone::SubAction1), ("Taskbar & Notification Settings…", FlyoutZone::SubAction2)],
+                        CcView::Tray => [("Refresh Tray Icons", FlyoutZone::SubAction1), ("Back to Control Center", FlyoutZone::SubAction2)],
                         CcView::Main => [("", FlyoutZone::SubAction1), ("", FlyoutZone::SubAction2)],
                     };
                     for (idx, (lbl, z)) in actions.into_iter().enumerate() {

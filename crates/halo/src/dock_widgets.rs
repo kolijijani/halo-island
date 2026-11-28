@@ -32,6 +32,59 @@ pub const WIDGET_GAP: f32 = 14.0;
 pub const WIDGET_RADIUS: f32 = 26.0;
 pub const WIDGET_MARGIN: f32 = 22.0;
 
+/// All selectable 2×2 Desktop Widget types (id, display label).
+pub const WIDGET_CATALOG: &[(&str, &str)] = &[
+    ("clock", "Analog Clock"),
+    ("digital_clock", "Digital Clock"),
+    ("date", "Calendar & Date"),
+    ("battery", "Battery"),
+    ("system", "System (CPU / RAM / SSD)"),
+    ("fps", "FPS & Game Stats"),
+    ("media", "Music Player & Lyrics"),
+    ("weather", "Weather"),
+    ("focus", "Focus Timer"),
+    ("tasks", "Tasks"),
+    ("prayer", "Prayer Times"),
+    ("none", "Disabled (Hidden)"),
+];
+
+pub fn widget_catalog_index(id: &str) -> usize {
+    let norm = if id == "calendar" { "date" } else { id };
+    WIDGET_CATALOG
+        .iter()
+        .position(|(k, _)| *k == norm)
+        .unwrap_or(WIDGET_CATALOG.len() - 1)
+}
+
+pub fn widget_catalog_label(id: &str) -> &'static str {
+    WIDGET_CATALOG[widget_catalog_index(id)].1
+}
+
+/// Live snapshot of Halo Island state pushed into Desktop Widgets on paint/change.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WidgetLiveData {
+    pub fps: Option<u32>,
+    pub game_name: String,
+    pub media_title: String,
+    pub media_artist: String,
+    pub media_playing: bool,
+    pub media_lyric: String,
+    pub media_progress: f32,
+    pub weather_temp_c: Option<i16>,
+    pub weather_desc: String,
+    pub weather_city: String,
+    pub focus_active: bool,
+    pub focus_phase: String,
+    pub focus_secs: u32,
+    pub focus_frac: f32,
+    pub tasks_open: usize,
+    pub tasks_preview: Vec<String>,
+    pub prayer_name: String,
+    pub prayer_time: String,
+    pub prayer_in: String,
+    pub prayer_place: String,
+}
+
 const DAYS: [&str; 7] = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"];
 const MONTHS: [&str; 12] = [
     "January", "February", "March", "April", "May", "June",
@@ -131,6 +184,7 @@ pub struct DockWidgets {
     cpu: f32,
     mem: f32,
     disk: f32,
+    live: WidgetLiveData,
     last_poll: Instant,
     dirty: bool,
 }
@@ -268,6 +322,7 @@ impl DockWidgets {
             cpu: 0.0,
             mem: 0.0,
             disk: 0.0,
+            live: WidgetLiveData::default(),
             last_poll: Instant::now(),
             dirty: true,
         };
@@ -411,6 +466,16 @@ impl DockWidgets {
         }
     }
 
+    pub fn set_live_data(&mut self, live: WidgetLiveData) -> bool {
+        if self.live != live {
+            self.live = live;
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_position_and_offset(&mut self, mon: &MonitorInfo, position: String, offset: Option<(i32, i32)>) -> bool {
         if self.position != position || self.offset != offset {
             self.position = position;
@@ -461,6 +526,7 @@ impl DockWidgets {
         let cpu = self.cpu;
         let mem = self.mem;
         let disk = self.disk;
+        let live = self.live.clone();
         let pos = self.pos;
 
         let Some(gfx) = self.gfx.as_mut() else { return };
@@ -489,6 +555,12 @@ impl DockWidgets {
                 "date" | "calendar" => Self::draw_date_tile(&mut c, tr, &t, look),
                 "battery" => Self::draw_battery_tile(&mut c, tr, look),
                 "system" => Self::draw_system_tile_stats(&mut c, tr, look, cpu, mem, disk),
+                "fps" => Self::draw_fps_tile(&mut c, tr, look, &live, cpu, mem),
+                "media" => Self::draw_media_tile(&mut c, tr, look, &live),
+                "weather" => Self::draw_weather_tile(&mut c, tr, look, &live),
+                "focus" => Self::draw_focus_tile(&mut c, tr, look, &live),
+                "tasks" => Self::draw_tasks_tile(&mut c, tr, look, &live),
+                "prayer" => Self::draw_prayer_tile(&mut c, tr, look, &live),
                 _ => {}
             }
         }
@@ -670,6 +742,185 @@ impl DockWidgets {
         }
     }
 
+    fn draw_fps_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData, cpu: f32, mem: f32) {
+        let accent = look.accent.unwrap_or(GREEN);
+        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(accent);
+        c.text("FPS & GAME", Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 14.0), &head_st);
+
+        let (fps_txt, fps_col) = match live.fps {
+            Some(f) if f >= 60 => (format!("{f}"), GREEN),
+            Some(f) if f >= 30 => (format!("{f}"), YELLOW),
+            Some(f) => (format!("{f}"), RED),
+            None => ("—".to_string(), look.ink.with_alpha(0.55)),
+        };
+        let big_st = TextStyle::new(40.0).weight(Weight::Bold).color(fps_col);
+        c.text(&fps_txt, Rect::new(tr.x + 14.0, tr.y + 34.0, tr.w - 58.0, 44.0), &big_st);
+        let unit_st = TextStyle::new(11.0).weight(Weight::Semibold).color(look.ink.with_alpha(0.60));
+        c.text("FPS", Rect::new(tr.x + 104.0, tr.y + 56.0, 44.0, 16.0), &unit_st);
+
+        let game = if live.game_name.is_empty() { "Desktop / Idle" } else { &live.game_name };
+        let g_st = TextStyle::new(11.0).weight(Weight::Medium).color(look.ink.with_alpha(0.82));
+        c.text(game, Rect::new(tr.x + 14.0, tr.y + 84.0, tr.w - 28.0, 16.0), &g_st);
+
+        let pill_bg = if look.light { Color::black(0.06) } else { Color::white(0.08) };
+        let p_w = (tr.w - 34.0) * 0.5;
+        let lbl_st = TextStyle::new(9.5).weight(Weight::Bold).color(look.ink.with_alpha(0.56));
+        let val_st = TextStyle::new(12.0).weight(Weight::Bold).color(look.ink);
+        for (i, (k, v)) in [
+            ("CPU", format!("{}%", (cpu * 100.0).round() as u8)),
+            ("RAM", format!("{}%", (mem * 100.0).round() as u8)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pr = Rect::new(tr.x + 14.0 + i as f32 * (p_w + 6.0), tr.y + 110.0, p_w, 38.0);
+            c.fill_rrect(pr, 10.0, pill_bg);
+            c.text(k, Rect::new(pr.x + 8.0, pr.y + 5.0, pr.w - 12.0, 12.0), &lbl_st);
+            c.text(&v, Rect::new(pr.x + 8.0, pr.y + 18.0, pr.w - 12.0, 16.0), &val_st);
+        }
+    }
+
+    fn draw_media_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
+        let accent = look.accent.unwrap_or(Color::hex(0xFF375F));
+        let status = if live.media_title.is_empty() {
+            "MUSIC"
+        } else if live.media_playing {
+            "NOW PLAYING"
+        } else {
+            "PAUSED"
+        };
+        let head_st = TextStyle::new(9.5).weight(Weight::Bold).color(accent);
+        c.text(status, Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 14.0), &head_st);
+
+        if live.media_title.is_empty() {
+            let empty_st = TextStyle::new(13.0).weight(Weight::Semibold).color(look.ink.with_alpha(0.75)).align(Align::Center);
+            c.text("No media", Rect::new(tr.x + 12.0, tr.y + 62.0, tr.w - 24.0, 20.0), &empty_st);
+            let sub_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.52)).align(Align::Center);
+            c.text("Play a song for lyrics", Rect::new(tr.x + 12.0, tr.y + 84.0, tr.w - 24.0, 16.0), &sub_st);
+            return;
+        }
+
+        let title_st = TextStyle::new(13.5).weight(Weight::Bold).color(look.ink);
+        c.text(&live.media_title, Rect::new(tr.x + 14.0, tr.y + 32.0, tr.w - 28.0, 18.0), &title_st);
+        let artist_st = TextStyle::new(11.0).color(look.ink.with_alpha(0.68));
+        c.text(&live.media_artist, Rect::new(tr.x + 14.0, tr.y + 52.0, tr.w - 28.0, 15.0), &artist_st);
+
+        // Synced lyrics box
+        let lyr_box = Rect::new(tr.x + 12.0, tr.y + 74.0, tr.w - 24.0, 56.0);
+        let lyr_bg = if look.light { Color::black(0.05) } else { Color::white(0.07) };
+        c.fill_rrect(lyr_box, 10.0, lyr_bg);
+        let lyric = if live.media_lyric.is_empty() {
+            "♪ Lyrics ready when synced"
+        } else {
+            &live.media_lyric
+        };
+        let lyr_st = TextStyle::new(11.0)
+            .weight(Weight::Semibold)
+            .color(if live.media_lyric.is_empty() { look.ink.with_alpha(0.50) } else { look.ink })
+            .wrap();
+        c.text(lyric, lyr_box.inset(8.0, 6.0), &lyr_st);
+
+        // Progress bar
+        let bar = Rect::new(tr.x + 14.0, tr.y + 140.0, tr.w - 28.0, 5.0);
+        let track_col = if look.light { Color::black(0.12) } else { Color::white(0.14) };
+        c.fill_rrect(bar, 2.5, track_col);
+        let fill_w = (bar.w * live.media_progress.clamp(0.0, 1.0)).max(4.0);
+        c.fill_rrect(Rect::new(bar.x, bar.y, fill_w, bar.h), 2.5, accent);
+    }
+
+    fn draw_weather_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
+        let accent = look.accent.unwrap_or(BLUE);
+        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(accent);
+        let city = if live.weather_city.is_empty() { "WEATHER" } else { &live.weather_city };
+        c.text(city, Rect::new(tr.x + 14.0, tr.y + 16.0, tr.w - 28.0, 15.0), &head_st);
+
+        let temp_txt = live
+            .weather_temp_c
+            .map(|t| format!("{t}°"))
+            .unwrap_or_else(|| "—°".to_string());
+        let temp_st = TextStyle::new(46.0).weight(Weight::Regular).color(look.ink);
+        c.text(&temp_txt, Rect::new(tr.x + 14.0, tr.y + 42.0, tr.w - 28.0, 52.0), &temp_st);
+
+        let desc = if live.weather_desc.is_empty() { "Waiting for weather" } else { &live.weather_desc };
+        let desc_st = TextStyle::new(12.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.84));
+        c.text(desc, Rect::new(tr.x + 14.0, tr.y + 108.0, tr.w - 28.0, 18.0), &desc_st);
+    }
+
+    fn draw_focus_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
+        let accent = if live.focus_active { ORANGE } else { look.accent.unwrap_or(ORANGE) };
+        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(accent);
+        let phase = if live.focus_phase.is_empty() { "FOCUS TIMER" } else { &live.focus_phase };
+        c.text(phase, Rect::new(tr.x + 14.0, tr.y + 16.0, tr.w - 28.0, 15.0), &head_st);
+
+        let mins = live.focus_secs / 60;
+        let secs = live.focus_secs % 60;
+        let clock_str = format!("{mins:02}:{secs:02}");
+        let big_st = TextStyle::new(36.0).weight(Weight::Bold).color(look.ink).align(Align::Center);
+        c.text(&clock_str, Rect::new(tr.x + 8.0, tr.y + 52.0, tr.w - 16.0, 42.0), &big_st);
+
+        let st_txt = if live.focus_active { "Session active" } else { "Ready to focus" };
+        let sub_st = TextStyle::new(11.0).color(look.ink.with_alpha(0.66)).align(Align::Center);
+        c.text(st_txt, Rect::new(tr.x + 8.0, tr.y + 102.0, tr.w - 16.0, 16.0), &sub_st);
+
+        let bar = Rect::new(tr.x + 16.0, tr.y + 132.0, tr.w - 32.0, 6.0);
+        let track = if look.light { Color::black(0.12) } else { Color::white(0.14) };
+        c.fill_rrect(bar, 3.0, track);
+        if live.focus_frac > 0.01 {
+            c.fill_rrect(Rect::new(bar.x, bar.y, (bar.w * live.focus_frac.clamp(0.0, 1.0)).max(6.0), bar.h), 3.0, accent);
+        }
+    }
+
+    fn draw_tasks_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
+        let accent = look.accent.unwrap_or(PURPLE);
+        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(accent);
+        c.text("TASKS", Rect::new(tr.x + 14.0, tr.y + 15.0, 80.0, 14.0), &head_st);
+
+        let cnt = format!("{} open", live.tasks_open);
+        let cnt_st = TextStyle::new(10.0).weight(Weight::Semibold).color(look.ink.with_alpha(0.62)).align(Align::Right);
+        c.text(&cnt, Rect::new(tr.right() - 74.0, tr.y + 15.0, 60.0, 14.0), &cnt_st);
+
+        if live.tasks_preview.is_empty() {
+            let ok_st = TextStyle::new(13.0).weight(Weight::Semibold).color(GREEN).align(Align::Center);
+            c.text("All caught up", Rect::new(tr.x + 12.0, tr.y + 68.0, tr.w - 24.0, 20.0), &ok_st);
+            return;
+        }
+
+        let row_bg = if look.light { Color::black(0.05) } else { Color::white(0.07) };
+        let row_st = TextStyle::new(11.0).weight(Weight::Medium).color(look.ink);
+        for (i, task) in live.tasks_preview.iter().take(3).enumerate() {
+            let rr = Rect::new(tr.x + 12.0, tr.y + 38.0 + i as f32 * 38.0, tr.w - 24.0, 32.0);
+            c.fill_rrect(rr, 9.0, row_bg);
+            c.fill_circle(Point::new(rr.x + 11.0, rr.y + rr.h * 0.5), 3.0, accent);
+            c.text(task, Rect::new(rr.x + 20.0, rr.y + 8.0, rr.w - 26.0, 16.0), &row_st);
+        }
+    }
+
+    fn draw_prayer_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
+        let teal = Color::hex(0x30B0A0);
+        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(teal);
+        c.text("PRAYER TIMES", Rect::new(tr.x + 14.0, tr.y + 15.0, tr.w - 28.0, 14.0), &head_st);
+
+        if live.prayer_name.is_empty() {
+            let sub_st = TextStyle::new(11.5).color(look.ink.with_alpha(0.60)).align(Align::Center);
+            c.text("Enable Prayer add-on", Rect::new(tr.x + 12.0, tr.y + 68.0, tr.w - 24.0, 20.0), &sub_st);
+            return;
+        }
+
+        let name_st = TextStyle::new(15.0).weight(Weight::Bold).color(look.ink);
+        c.text(&live.prayer_name, Rect::new(tr.x + 14.0, tr.y + 38.0, tr.w - 28.0, 20.0), &name_st);
+
+        let time_st = TextStyle::new(32.0).weight(Weight::Bold).color(teal);
+        c.text(&live.prayer_time, Rect::new(tr.x + 14.0, tr.y + 62.0, tr.w - 28.0, 38.0), &time_st);
+
+        let in_st = TextStyle::new(11.0).weight(Weight::Medium).color(look.ink.with_alpha(0.75));
+        c.text(&live.prayer_in, Rect::new(tr.x + 14.0, tr.y + 108.0, tr.w - 28.0, 16.0), &in_st);
+
+        if !live.prayer_place.is_empty() {
+            let pl_st = TextStyle::new(10.0).color(look.ink.with_alpha(0.52));
+            c.text(&live.prayer_place, Rect::new(tr.x + 14.0, tr.y + 128.0, tr.w - 28.0, 14.0), &pl_st);
+        }
+    }
+
     pub fn handle_message(&mut self, hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM, mon: &MonitorInfo) -> (Option<LRESULT>, Option<WidgetsAction>) {
         let scale = mon.scale().max(1.0);
         let dip_pt = |lp: LPARAM| -> Point {
@@ -836,14 +1087,7 @@ impl DockWidgets {
             3 => "Bottom Right",
             _ => "Tile",
         };
-        let slot_label = format!("Tile {} - {} ({})", slot + 1, slot_name, match cur_kind.as_str() {
-            "clock" => "Analog Clock",
-            "digital_clock" => "Digital Clock",
-            "date" | "calendar" => "Calendar & Date",
-            "battery" => "Battery",
-            "system" => "System",
-            _ => "Hidden",
-        });
+        let slot_label = format!("Tile {} - {} ({})", slot + 1, slot_name, widget_catalog_label(&cur_kind));
 
         unsafe {
             let menu = CreatePopupMenu().ok()?;
@@ -883,12 +1127,10 @@ impl DockWidgets {
                 })
             };
 
-            push_item("Analog Clock", cur_kind == "clock", true, set_widget("clock"));
-            push_item("Digital Clock", cur_kind == "digital_clock", true, set_widget("digital_clock"));
-            push_item("Calendar & Date", cur_kind == "date" || cur_kind == "calendar", true, set_widget("date"));
-            push_item("Battery", cur_kind == "battery", true, set_widget("battery"));
-            push_item("System (CPU / RAM / Disk)", cur_kind == "system", true, set_widget("system"));
-            push_item("Hide this tile", cur_kind == "none", true, set_widget("none"));
+            let norm_cur = if cur_kind == "calendar" { "date" } else { cur_kind.as_str() };
+            for &(id, label) in WIDGET_CATALOG {
+                push_item(label, norm_cur == id, true, set_widget(id));
+            }
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
@@ -929,7 +1171,7 @@ impl DockWidgets {
                 })
             }));
 
-            push_item("Dock Settings…", false, true, Box::new(|_, _| Some(WidgetsAction::OpenSettings)));
+            push_item("Widget Settings…", false, true, Box::new(|_, _| Some(WidgetsAction::OpenSettings)));
 
             let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, self.hwnd, None);
             let _ = DestroyMenu(menu);
