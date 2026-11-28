@@ -366,7 +366,7 @@ unsafe extern "system" fn helper_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         Some(None) => DefWindowProcW(hwnd, msg, wp, lp),
         // Helper messages are re-posted to the island window, which forwards
         // tray/appbar ids back to the helper handler.
-        None if matches!(msg, WM_APP_TRAY | WM_APP_APPBAR) => {
+        None if matches!(msg, WM_APP_TRAY | WM_APP_APPBAR | WM_APP_DOCK_CLICK) => {
             let _ = note_missed(msg, wp, lp);
             LRESULT(0)
         }
@@ -410,13 +410,13 @@ unsafe extern "system" fn dock_ll_mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) 
             let pt = info.pt;
             let outside = with_app(|app| {
                 if app.has_dock_popover_open() && !app.is_screen_point_in_dock_or_popovers(pt) {
-                    Some(app.hwnd)
+                    Some(app.helper)
                 } else {
                     None
                 }
             });
-            if let Some(Some(main_hwnd)) = outside {
-                let _ = PostMessageW(main_hwnd, WM_APP_DOCK_CLICK, WPARAM(0), LPARAM(((pt.y as isize) << 16) | (pt.x as u16 as isize)));
+            if let Some(Some(helper_hwnd)) = outside {
+                let _ = PostMessageW(helper_hwnd, WM_APP_DOCK_CLICK, WPARAM(0), LPARAM(((pt.y as isize) << 16) | (pt.x as u16 as isize)));
             }
         }
     }
@@ -586,6 +586,8 @@ pub struct App {
     screenshot_popup: Option<crate::screenshot_popup::ScreenshotPopup>,
     /// Last Windows clipboard sequence number shown in `screenshot_popup` (avoids duplicates).
     last_clip_image_seq: u32,
+    /// Clipboard image arrived while `fullscreen_hidden` (e.g. `ScreenClippingHost` still closing); flush on exit.
+    pending_clip_image: bool,
     /// Global low-level mouse hook, active ONLY while transient dock popovers (Flyout/Stack/Launchpad) are open.
     dock_click_hook: Option<HHOOK>,
     /// Original `WINDOWPLACEMENT`s of windows safely maximized on dock startup so they restore on disable/exit.
@@ -922,6 +924,7 @@ impl App {
             dock_preview_pending: None,
             screenshot_popup: None,
             last_clip_image_seq: crate::services::clipboard::sequence_number(),
+            pending_clip_image: false,
             dock_click_hook: None,
             dock_saved_placements: Vec::new(),
             dock_expanded: false,
@@ -2759,6 +2762,7 @@ impl App {
             || self.dock_flyout.as_ref().is_some_and(|f| f.needs_frame())
             || self.dock_launchpad.as_ref().is_some_and(|lp| lp.needs_frame())
             || self.dock_preview.as_ref().is_some_and(|p| p.needs_frame())
+            || self.screenshot_popup.as_ref().is_some_and(|sp| sp.needs_frame())
             || self.dock_widgets.as_ref().is_some_and(|w| w.needs_frame())
             || self.dock_genie.is_some()
     }
@@ -3180,9 +3184,14 @@ impl App {
     }
 
     pub(super) fn on_clipboard_image(&mut self) {
-        if self.locked || self.display_off || self.fullscreen_hidden || self.selftest.is_some() {
+        if self.locked || self.display_off || self.selftest.is_some() {
             return;
         }
+        if self.fullscreen_hidden {
+            self.pending_clip_image = true;
+            return;
+        }
+        self.pending_clip_image = false;
         let seq = services::clipboard::sequence_number();
         if seq != 0 && seq == self.last_clip_image_seq {
             return;
@@ -5241,6 +5250,8 @@ impl App {
                 }
                 self.hovering = false;
                 self.input.mouse = None;
+            } else if std::mem::take(&mut self.pending_clip_image) {
+                self.on_clipboard_image();
             }
             let why = if self.fullscreen_on && !self.st.settings.hide_in_fullscreen && self.st.game.active { " (show over games)" } else { "" };
             pinfo!("fullscreen app {}: island {}{why}", if self.fullscreen_on { "in front" } else { "gone" }, if hide { "hidden" } else { "shown" });
