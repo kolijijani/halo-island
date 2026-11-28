@@ -240,3 +240,9 @@
 {"id": "put-select-sound-output-next-to-sound-sl", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Add Output pill next to volume slider opening ms-settings:sound", "ts": 1795881973}
 {"id": "scroll-wheel-volume-control-on-dock-and-", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Handle WM_MOUSEWHEEL on dock to adjust master volume", "ts": 1795881973}
 {"id": "quick-window-switcher-peek-on-dock-hover", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Reduce dock hover preview delay to 180ms for snappier window peek/switcher", "ts": 1795881973}
+{"id": "auto-hide-dock-when-maximized-apps-open", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
+{"id": "safe-maximize-existing-windows-on-dock-s", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
+{"id": "remove-icon-from-dock-when-app-closes", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
+{"id": "dock-recycle-bin-with-size-details-and-a", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
+{"id": "keep-hidden-tray-popup-open-on-right-cli", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
+{"id": "fix-widget-not-appearing-on-desktop", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
