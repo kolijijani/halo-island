@@ -194,13 +194,6 @@ impl SettingsWindow {
                     canvas.clip(r);
                 }
                 let out = self.view.draw(&mut canvas, st, now, frame, light);
-                if let Some((active_device, pending_code)) = st.ui.license_conflict.clone() {
-                    let mut ui = crate::ui::Ui::new(&mut canvas, &mut self.view.input, &mut self.view.hits, now);
-                    if let Some(take_over) = crate::ui::draw_license_conflict(&mut ui, frame.card, &active_device) {
-                        st.ui.license_conflict = None;
-                        st.cmds.push(crate::commands::Command::LicenseConflictChoice { take_over, code: pending_code });
-                    }
-                }
                 if clip.is_some() {
                     canvas.unclip();
                 }

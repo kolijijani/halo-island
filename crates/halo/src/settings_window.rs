@@ -1879,6 +1879,13 @@ impl View {
                 Some(Nav::Close) => out.close = true,
                 None => {}
             }
+            if let Some((active_device, pending_code)) = st.ui.license_conflict.clone() {
+                if let Some(take_over) = crate::ui::draw_license_conflict(&mut ui, frame.card, &active_device) {
+                    st.ui.license_conflict = None;
+                    st.cmds.push(crate::commands::Command::LicenseConflictChoice { take_over, code: pending_code });
+                    out.again = true;
+                }
+            }
             out.again |= ui.repaint_requested();
         }
         self.hits = hits;
