@@ -6306,37 +6306,11 @@ impl App {
                     draw_content(&mut canvas, &mut self.input, &mut hits, &mut self.st, mode, lay, body, transition, now)
                 };
                 if let Some((active_device, pending_code)) = self.st.ui.license_conflict.clone() {
-                    if matches!(self.mode, Mode::Expanded(_)) {
+                    if self.settings_win.is_none() && matches!(self.mode, Mode::Expanded(_)) {
                         let mut ui = Ui::new(&mut canvas, &mut self.input, &mut hits, now);
-                        ui.c.fill_rrect(body, 22.0, Color::rgba(0.04, 0.04, 0.06, 0.78));
-                        let cw = (body.w - 36.0).min(340.0);
-                        let ch = 152.0;
-                        let card = Rect::from_center(body.center(), cw, ch);
-                        ui.c.fill_rrect(card, 16.0, Color::rgba(0.09, 0.10, 0.13, 0.98));
-                        ui.c.stroke_rrect(card, 16.0, Color::white(0.14), 1.0);
-                        let inner = card.inset(16.0, 14.0);
-                        ui.c.text(
-                            "Halo Pro License",
-                            Rect::new(inner.x, inner.y, inner.w, 22.0),
-                            &crate::gfx::TextStyle::new(crate::gfx::ts::HEADLINE),
-                        );
-                        let msg = format!("Active on \"{active_device}\". Switch Halo Pro to this PC?");
-                        ui.c.text(
-                            &msg,
-                            Rect::new(inner.x, inner.y + 28.0, inner.w, 46.0),
-                            &crate::gfx::TextStyle::new(crate::gfx::ts::BODY).color(palette::TEXT_DIM).wrap(),
-                        );
-                        let by = inner.bottom() - 32.0;
-                        let bw = (inner.w - 10.0) * 0.5;
-                        let keep_r = Rect::new(inner.x, by, bw, 32.0);
-                        let use_r = Rect::new(inner.x + bw + 10.0, by, bw, 32.0);
-                        if ui.pill_button(wid("license.conflict.keep"), keep_r, "Keep Other", None, palette::SURFACE, palette::TEXT).clicked {
+                        if let Some(take_over) = crate::ui::draw_license_conflict(&mut ui, body, &active_device) {
                             self.st.ui.license_conflict = None;
-                            self.sink.send(AppEvent::LicenseConflictChoice { take_over: false, code: pending_code.clone() });
-                        }
-                        if ui.pill_button(wid("license.conflict.use"), use_r, "Use Here", None, Color::rgba(0.35, 0.62, 1.0, 1.0), Color::white(1.0)).clicked {
-                            self.st.ui.license_conflict = None;
-                            self.sink.send(AppEvent::LicenseConflictChoice { take_over: true, code: pending_code });
+                            self.sink.send(AppEvent::LicenseConflictChoice { take_over, code: pending_code });
                         }
                     }
                 }
@@ -7019,6 +6993,9 @@ impl App {
                 Command::RevealPath(p) => shell::reveal(&p),
                 Command::DragOut(paths) => deferred.push(Deferred::DragOut(paths)),
                 Command::TabMenu(tabs) => deferred.push(Deferred::TabMenu(tabs)),
+                Command::LicenseConflictChoice { take_over, code } => {
+                    self.sink.send(AppEvent::LicenseConflictChoice { take_over, code });
+                }
                 Command::LoadThumb(p) => {
                     if !self.st.shelf_thumbs.contains_key(&p) {
                         self.st.shelf_thumbs.insert(p.clone(), None);

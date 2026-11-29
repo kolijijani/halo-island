@@ -1717,7 +1717,7 @@ pub struct Painted {
 /// The content and its input, whichever window shows it.
 pub struct View {
     pub input: Input,
-    hits: Vec<Hit>,
+    pub(crate) hits: Vec<Hit>,
     pub section: Section,
     /// Active step (`0..=3`) when showing `Section::QuickSetup`.
     pub wizard_step: u8,

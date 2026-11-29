@@ -177,6 +177,8 @@ pub enum Command {
     GetCities(String),
     /// "…" at the end of a crowded tab row: these tabs, in a menu.
     TabMenu(Vec<PageKind>),
+    /// User's choice on the in-app license conflict modal.
+    LicenseConflictChoice { take_over: bool, code: Option<String> },
     /// "Use my location" pressed: ask Windows (or macOS) where the PC is now,
     /// whatever the last answer was (`AppEvent::Located`).
     Locate,
