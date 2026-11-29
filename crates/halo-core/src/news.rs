@@ -16,11 +16,20 @@ use crate::datetime::days_from_civil;
 
 /// The feeds offered in Settings: (name, address). The first is the default.
 /// Each is a news organisation's own public feed: no key, no account.
-pub const PRESETS: [(&str, &str); 4] = [
+pub const PRESETS: [(&str, &str); 13] = [
     ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml"),
     ("CNA", "https://www.channelnewsasia.com/api/v1/rss-outbound-feed?_format=xml"),
     ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
     ("Bernama", "https://www.bernama.com/en/rssfeed.php"),
+    ("Bernama BM", "https://www.bernama.com/bm/rssfeed.php"),
+    ("Astro Awani", "https://www.astroawani.com/rss/latest/public"),
+    ("Malay Mail", "https://www.malaymail.com/feed/rss/malaysia"),
+    ("The Star", "https://www.thestar.com.my/rss/News"),
+    ("Free Malaysia Today", "https://www.freemalaysiatoday.com/feed/"),
+    ("Berita Harian", "https://www.bharian.com.my/rss/berita"),
+    ("Sinar Harian", "https://www.sinarharian.com.my/rssFeed/200"),
+    ("Harian Metro", "https://www.hmetro.com.my/rss/utama"),
+    ("New Straits Times", "https://www.nst.com.my/rss/news"),
 ];
 
 /// Stories shown: the feed's first ones, which its editors put on top.
