@@ -266,13 +266,14 @@ try {
     [Native]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)  # left up
     Start-Sleep -Seconds 2
     Shot "4-maximized-window"
-    # The handle's middle row (2 DIP gap + half its 8 DIP height): the
+    # The handle's middle row (2 DIP gap + half its 4 DIP height): the
     # island, on screen. 20 DIPs down, inside where it rests, the window.
-    $handle = [int](6 * $dpi)
+    $handle = [int](4 * $dpi)
     $over = ClassAt $cx $handle
     $c = PixelAt ($cx - [int](12 * $dpi)) $handle
-    $ok = $over -eq "Halo.Island" -and ($pill -or (IsGround $c))
-    Expect "stays-over-maximized" $ok "window at ($cx, $handle) = '$over', pixel ($($cx - [int](12 * $dpi)), $handle) = rgb($($c.R), $($c.G), $($c.B))"
+    $bg = PixelAt ($cx + [int](100 * $dpi)) $handle
+    $ok = $over -eq "Halo.Island" -and ($pill -or ([Math]::Abs($c.R - $bg.R) -ge 24))
+    Expect "stays-over-maximized" $ok "window at ($cx, $handle) = '$over', pixel ($($cx - [int](12 * $dpi)), $handle) = rgb($($c.R), $($c.G), $($c.B)), titlebar = rgb($($bg.R), $($bg.G), $($bg.B))"
     $tab = [int](20 * $dpi)
     $under = ClassAt $cx $tab
     Expect "steps-aside-over-maximized" ($under -ne "Halo.Island") "window at ($cx, $tab) = '$under'"
