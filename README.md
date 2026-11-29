@@ -33,6 +33,8 @@
 <p align="center">
   <a href="https://github.com/kolijijani/halo-island/releases/latest"><img src="https://img.shields.io/github/v/release/kolijijani/halo-island?label=latest&color=F0892E" height="20" alt="Latest release"></a>
   <a href="https://github.com/kolijijani/halo-island/blob/metrics/README.md"><img src="https://raw.githubusercontent.com/kolijijani/halo-island/metrics/badge.svg" height="20" alt="Downloads so far"></a>
+  <img src="https://img.shields.io/badge/Windows-10_%26_11-F0892E" height="20" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/telemetry-zero-F0892E" height="20" alt="Zero telemetry">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-555555" height="20" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/built_with-Rust-555555?logo=rust" height="20" alt="Built with Rust">
 </p>
@@ -57,21 +59,38 @@
 - **Zero waste at rest:** Draws nothing while nothing moves, pauses animations when locked, display off, or on battery saver, and never runs features you haven't switched on.
 - **Your files stay yours:** Tasks, Shelf, focus history, and Caffeine logs stay in your user folder. Phone drop uses your local Wi-Fi or end-to-end encrypted WebRTC. Every network request is documented in [PRIVACY.md](PRIVACY.md).
 
+### How Halo Island compares
+
+| | Halo Island | Typical Electron / WebView Apps |
+|---|---|---|
+| **Installer size** | **2.4 MB** | 80–150+ MB |
+| **Runtime** | **Native Rust** (Win32 + Direct2D) | Bundled Chromium + Node.js |
+| **Idle CPU** | **0%** (redraws only on motion) | 1–5% background polling |
+| **All-in-one** | **Island + Liquid Glass Dock + Widgets + Phone Drop** | Single-purpose or paid add-ons |
+| **Privacy** | **0 accounts, 0 analytics, local-first** | Account/cloud required |
+
 ---
 
 ## New in v0.3.1
 
 Everything below ships today in **v0.3.1** ([full release notes](docs/release-notes/v0.3.1.md)):
 
-| Liquid Glass Dock & Genie Flyouts | Flexible Desktop Widgets & Live Karaoke Lyrics |
-| :---: | :---: |
-| <img src="site/assets/live/settings/settings-window-dock.webp" width="430" alt="Halo Island v0.3.1 Dock Settings"> | <img src="site/assets/live/halo/page-widgets.webp" width="430" alt="Halo Island v0.3.1 Desktop Widgets"> |
-| Fluid **Genie transitions** and outside-click dismissal for Dock flyouts, plus scrollable **Wi-Fi, Bluetooth (with unpaired scan), and Audio pickers**. | Switch seamlessly between **2×2 (Compact)**, **4×2 (Wide)**, and **4×1 (Slim Strip)** via right-click — including **Live Glowing Karaoke Lyrics**, Clock, Weather, and System tiles. |
+<p align="center"><img src="docs/brand/readme/halo/v031-tour.webp" width="880" alt="Halo Island v0.3.1 animated tour: Liquid Glass Dock, Desktop Widgets, Malaysian & World News, and Weather"></p>
 
-| Live Malaysian & World News on Today | Weather & Quick Widgets |
-| :---: | :---: |
-| <img src="site/assets/live/halo/page-today-news.webp" width="430" alt="News on Today with Malaysian & World feeds"> | <img src="site/assets/live/halo/page-widgets-weather.webp" width="430" alt="Weather widget in Halo Island"> |
-| **Astro Awani** as first-run default, plus verified presets (**Bernama**, **Malay Mail**, **Free Malaysia Today**, **Sinar Harian**, **BBC World**, **CNA**, **Al Jazeera**). | Glanceable desktop tiles and island widgets that match your active theme with zero background polling when closed. |
+### Liquid Glass Dock & Genie Flyouts
+Fluid **Genie transitions** and outside-click dismissal for Dock flyouts, plus scrollable **Wi-Fi, Bluetooth (with unpaired scan), and Audio pickers**.
+
+<p align="center"><img src="docs/brand/readme/halo/dock.webp" width="880" alt="Halo Island v0.3.1 Liquid Glass Dock & Settings"></p>
+
+### Flexible Desktop Widgets & Live Karaoke Lyrics
+Switch seamlessly between **2×2 (Compact)**, **4×2 (Wide)**, and **4×1 (Slim Strip)** via right-click — including **Live Glowing Karaoke Lyrics**, Clock, Weather, and System tiles.
+
+<p align="center"><img src="docs/brand/readme/halo/widgets.webp" width="880" alt="Halo Island v0.3.1 Desktop Widgets and Weather tile"></p>
+
+### Live Malaysian & World News on Today
+**Astro Awani** as first-run default, plus verified presets (**Bernama**, **Malay Mail**, **Free Malaysia Today**, **Sinar Harian**, **BBC World**, **CNA**, **Al Jazeera**).
+
+<p align="center"><img src="docs/brand/readme/halo/news.webp" width="880" alt="News on Today with Malaysian & World feeds"></p>
 
 Also in **v0.3.1**:
 - **1-Minute Quick Setup Wizard:** 4-step first-run onboarding with 1-click desktop profiles (*Minimal*, *Pro Setup*, *Full Dock*).
@@ -151,11 +170,15 @@ See [Themes](#themes) in Guides for details on each look.
 
 ## Native Settings Window
 
-Every option lives in a fast, native Windows Settings window that follows your system's **Dark** and **Light** mode automatically.
+Every option lives in a fast, native Windows Settings window that follows your system's **Dark** and **Light** mode automatically *(preview below adapts to your GitHub theme)*.
 
-| Dark Mode (Appearance) | Light Mode (Appearance) |
-| :---: | :---: |
-| <img src="site/assets/live/settings/settings-window-appearance.webp" width="430" alt="Settings Window Appearance Dark Mode"> | <img src="site/assets/live/settings/settings-window-appearance-light.webp" width="430" alt="Settings Window Appearance Light Mode"> |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/assets/live/settings/settings-window-appearance.webp">
+    <source media="(prefers-color-scheme: light)" srcset="site/assets/live/settings/settings-window-appearance-light.webp">
+    <img src="site/assets/live/settings/settings-window-appearance.webp" width="760" alt="Halo Island Settings Window (adapts to Dark and Light mode)">
+  </picture>
+</p>
 
 <details>
 <summary><b>View more Settings screens (General, Island, Music, Pop-ups, Tabs, Add-ons)</b></summary>
@@ -163,7 +186,7 @@ Every option lives in a fast, native Windows Settings window that follows your s
 
 | General | Island & Full-Screen |
 | :---: | :---: |
-| <img src="site/assets/live/settings/settings-window-general.webp" width="420" alt="General Settings"> | <img src="site/assets/live/settings/settings-window-island.webp" width="420" alt="Island Settings"> |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="site/assets/live/settings/settings-window-general.webp"><source media="(prefers-color-scheme: light)" srcset="site/assets/live/settings/settings-window-general-light.webp"><img src="site/assets/live/settings/settings-window-general.webp" width="420" alt="General Settings"></picture> | <img src="site/assets/live/settings/settings-window-island.webp" width="420" alt="Island Settings"> |
 | **Music & Lyrics** | **Pop-ups** |
 | <img src="site/assets/live/settings/settings-window-music.webp" width="420" alt="Music Settings"> | <img src="site/assets/live/settings/settings-window-popups.webp" width="420" alt="Pop-ups Settings"> |
 | **Tabs** | **Add-ons** |
