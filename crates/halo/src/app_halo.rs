@@ -219,6 +219,10 @@ impl App {
                     self.st.ui.pro_trouble = Some("The license couldn't be kept on this PC.".into());
                 }
             }
+            Redeemed::Conflict { active_device, code } => {
+                self.st.ui.pro_trouble = Some(format!("Active on {active_device}. Choose whether to use it on this PC."));
+                crate::services::license::prompt_conflict(active_device, Some(code), self.sink.clone());
+            }
             Redeemed::Refused(w) => self.st.ui.pro_trouble = Some(w.into()),
             Redeemed::Trouble(t) => self.st.ui.pro_trouble = Some(t),
             Redeemed::NoServer => self.st.ui.pro_trouble = Some("This version has no license server set up.".into()),

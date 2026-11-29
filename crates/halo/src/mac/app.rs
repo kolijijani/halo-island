@@ -1758,6 +1758,7 @@ impl App {
                         self.st.cmds.push(Command::SaveSettings);
                     }
                     Redeemed::Token { .. } => self.st.ui.pro_trouble = Some("The license couldn't be kept on this Mac.".into()),
+                    Redeemed::Conflict { active_device, .. } => self.st.ui.pro_trouble = Some(format!("Active on {active_device}.")),
                     Redeemed::Refused(w) => self.st.ui.pro_trouble = Some(w.into()),
                     Redeemed::Trouble(t) => self.st.ui.pro_trouble = Some(t),
                     Redeemed::NoServer => self.st.ui.pro_trouble = Some("This version has no license server set up.".into()),
@@ -1765,9 +1766,12 @@ impl App {
                 self.request_frame();
             }
             AppEvent::LicenseStanding { seat, standing } => {
-                services::license::on_standing(&mut self.st, seat, standing, &mut self.license_look);
+                if services::license::on_standing(&mut self.st, seat, standing, &mut self.license_look).is_some() {
+                    services::license::pause_conflict(&mut self.st);
+                }
                 self.request_frame();
             }
+            AppEvent::LicenseConflictChoice { .. } => {}
             AppEvent::News(got) => {
                 self.st.news.came(got, self.st.unix, halo_core::news::RETRY_FIRST_S, halo_core::news::RETRY_LAST_S);
                 self.request_frame();
@@ -2942,7 +2946,7 @@ impl App {
                 Command::OpenUrl(u) => services::open(&u),
                 Command::RedeemLicense(code) => {
                     self.start_addon_thread();
-                    let job = services::license::redeem_job(code, self.sink.clone());
+                    let job = services::license::redeem_job(code, false, self.sink.clone());
                     if self.addons.as_ref().map(|a| a.run(job)).is_none() {
                         self.st.ui.pro_redeeming = false;
                         self.st.ui.pro_trouble = Some("The license check couldn't start. Try again.".into());

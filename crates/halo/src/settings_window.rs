@@ -2372,7 +2372,7 @@ fn draw_block(ui: &mut Ui, st: &mut AppState, b: &Block, bi: usize, at: Rect, vi
 }
 
 fn draw_wizard_header(ui: &mut Ui, st: &AppState, step: u8, r: Rect, view: Rect, sf: &Surfaces) -> Option<Nav> {
-    const STEPS: [&str; 4] = ["1. Style", "2. Island & Dock", "3. Daily", "4. Cara Guna"];
+    const STEPS: [&str; 4] = ["1. Style", "2. Island & Dock", "3. Daily", "4. How to Use"];
     const SUBS: [&str; 4] = [
         "Pick a 1-click profile or theme. Changes preview live right away.",
         "Choose your island shape and bottom dock layout.",
@@ -2412,7 +2412,7 @@ fn draw_wizard_tips(ui: &mut Ui, r: Rect, sf: &Surfaces) {
         (Icon::App, "Click or scroll tabs", "Switch between Media, Weather, Focus, Prayer times and System at a glance."),
         (Icon::Tray, "Drag & drop files to Shelf", "Drop files onto the island to keep them handy across apps."),
     ];
-    ui.c.text("Cara Guna Halo Island", Rect::new(r.x + 2.0, r.y, r.w, GROUP_TITLE_H - 6.0), &TextStyle::footnote().weight(Weight::Semibold).color(palette::TEXT_DIM));
+    ui.c.text("How to Use Halo Island", Rect::new(r.x + 2.0, r.y, r.w, GROUP_TITLE_H - 6.0), &TextStyle::footnote().weight(Weight::Semibold).color(palette::TEXT_DIM));
     let card = Rect::new(r.x, r.y + GROUP_TITLE_H, r.w, 3.0 * ROW_H_SUB);
     fill_group(ui, card, sf.group);
     let px = 1.0 / ui.c.scale().max(0.5);

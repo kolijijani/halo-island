@@ -4931,7 +4931,30 @@ impl App {
             AppEvent::News(got) => self.on_news(got),
             AppEvent::License(r) => self.on_license(r),
             AppEvent::LicenseStanding { seat, standing } => {
-                services::license::on_standing(&mut self.st, seat, standing, &mut self.license_look);
+                if let Some(active_device) = services::license::on_standing(&mut self.st, seat, standing, &mut self.license_look) {
+                    services::license::prompt_conflict(active_device, None, self.sink.clone());
+                }
+                self.sync_dock();
+                self.request_frame();
+            }
+            AppEvent::LicenseConflictChoice { take_over, code } => {
+                if take_over {
+                    if let Some(code) = code {
+                        self.st.ui.pro_redeeming = true;
+                        let job = services::license::redeem_job(code, true, self.sink.clone());
+                        if !self.services.as_ref().is_some_and(|s| s.run_job(job)) {
+                            self.st.ui.pro_redeeming = false;
+                            self.st.ui.pro_trouble = Some("The license check couldn't start. Try again.".into());
+                        }
+                    } else if let Some(lic) = self.st.ui.license.as_ref().and_then(|l| l.as_ref().ok()).map(|g| g.lic.clone()) {
+                        let job = services::license::takeover_job(lic, self.sink.clone());
+                        let _ = self.services.as_ref().is_some_and(|s| s.run_job(job));
+                    }
+                } else if code.is_some() {
+                    self.st.ui.pro_trouble = Some("Kept active on the other PC.".into());
+                } else {
+                    services::license::pause_conflict(&mut self.st);
+                }
                 self.sync_dock();
                 self.request_frame();
             }
@@ -7027,7 +7050,7 @@ impl App {
                 Command::Play(s) => services::sound::play(s),
                 Command::OpenUrl(u) => shell::open(&u),
                 Command::RedeemLicense(code) => {
-                    let job = services::license::redeem_job(code, self.sink.clone());
+                    let job = services::license::redeem_job(code, false, self.sink.clone());
                     if !self.services.as_ref().is_some_and(|s| s.run_job(job)) {
                         self.st.ui.pro_redeeming = false;
                         self.st.ui.pro_trouble = Some("The license check couldn't start. Try again.".into());
