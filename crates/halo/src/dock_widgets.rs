@@ -45,6 +45,7 @@ pub const WIDGET_CATALOG: &[(&str, &str)] = &[
     ("focus", "Focus Timer"),
     ("tasks", "Tasks"),
     ("prayer", "Prayer Times"),
+    ("span", "Wide (Merge Left 2×1)"),
     ("none", "Disabled (Hidden)"),
 ];
 
@@ -68,7 +69,10 @@ pub struct WidgetLiveData {
     pub media_title: String,
     pub media_artist: String,
     pub media_playing: bool,
+    pub media_lyric_prev: String,
     pub media_lyric: String,
+    pub media_lyric_next: String,
+    pub media_lyric_frac: f32,
     pub media_progress: f32,
     pub weather_temp_c: Option<i16>,
     pub weather_desc: String,
@@ -399,16 +403,29 @@ impl DockWidgets {
         }
     }
 
+    pub fn is_wide_slot(&self, slot: usize) -> bool {
+        (slot == 0 && self.widget_at(1) == "span") || (slot == 2 && self.widget_at(3) == "span")
+    }
+
     pub fn tile_rect(&self, slot: usize) -> Rect {
+        if (slot == 1 || slot == 3) && self.widget_at(slot) == "span" {
+            return Rect::new(0.0, 0.0, 0.0, 0.0);
+        }
         let (col, row) = (slot % 2, slot / 2);
         let x = WIDGET_MARGIN + col as f32 * (WIDGET_TILE + WIDGET_GAP);
         let y = WIDGET_MARGIN + row as f32 * (WIDGET_TILE + WIDGET_GAP);
-        Rect::new(x, y, WIDGET_TILE, WIDGET_TILE)
+        let w = if self.is_wide_slot(slot) {
+            2.0 * WIDGET_TILE + WIDGET_GAP
+        } else {
+            WIDGET_TILE
+        };
+        Rect::new(x, y, w, WIDGET_TILE)
     }
 
     pub fn tile_at_point(&self, pt: Point) -> Option<usize> {
         (0..4).find(|&i| {
-            if self.widget_at(i) == "none" {
+            let k = self.widget_at(i);
+            if k == "none" || k == "span" {
                 return false;
             }
             self.tile_rect(i).contains(pt)
@@ -417,6 +434,12 @@ impl DockWidgets {
 
     pub fn slot_at_point(&self, pt: Point) -> Option<usize> {
         (0..4).find(|&i| self.tile_rect(i).contains(pt))
+    }
+
+    pub fn has_live_lyrics(&self) -> bool {
+        self.live.media_playing
+            && (!self.live.media_lyric.is_empty() || !self.live.media_title.is_empty())
+            && (0..4).any(|i| self.widget_at(i) == "media")
     }
 
     pub fn needs_frame(&self) -> bool {
@@ -529,6 +552,13 @@ impl DockWidgets {
         let live = self.live.clone();
         let pos = self.pos;
 
+        let tile_rects: [Rect; 4] = [
+            self.tile_rect(0),
+            self.tile_rect(1),
+            self.tile_rect(2),
+            self.tile_rect(3),
+        ];
+
         let Some(gfx) = self.gfx.as_mut() else { return };
         let dirty_rect = RECT { left: 0, top: 0, right: self.size_px, bottom: self.size_px };
         let Ok(mut c) = gfx.begin(dirty_rect) else { return };
@@ -537,10 +567,10 @@ impl DockWidgets {
 
         for i in 0..4 {
             let kind = &widgets[i];
-            if kind == "none" {
+            if kind == "none" || kind == "span" {
                 continue;
             }
-            let tr = Self::tile_rect_for_index(i);
+            let tr = tile_rects[i];
 
             // True Halo Island Liquid Glass / Theme card
             if look.material == halo_core::look::Material::Glass {
@@ -782,6 +812,7 @@ impl DockWidgets {
 
     fn draw_media_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
         let accent = look.accent.unwrap_or(Color::hex(0xFF375F));
+        let wide = tr.w > WIDGET_TILE + 20.0;
         let status = if live.media_title.is_empty() {
             "MUSIC"
         } else if live.media_playing {
@@ -790,39 +821,94 @@ impl DockWidgets {
             "PAUSED"
         };
         let head_st = TextStyle::new(9.5).weight(Weight::Bold).color(accent);
-        c.text(status, Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 14.0), &head_st);
 
         if live.media_title.is_empty() {
+            c.text(status, Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 14.0), &head_st);
             let empty_st = TextStyle::new(13.0).weight(Weight::Semibold).color(look.ink.with_alpha(0.75)).align(Align::Center);
             c.text("No media", Rect::new(tr.x + 12.0, tr.y + 62.0, tr.w - 24.0, 20.0), &empty_st);
             let sub_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.52)).align(Align::Center);
-            c.text("Play a song for lyrics", Rect::new(tr.x + 12.0, tr.y + 84.0, tr.w - 24.0, 16.0), &sub_st);
+            c.text("Play a song for live karaoke lyrics", Rect::new(tr.x + 12.0, tr.y + 84.0, tr.w - 24.0, 16.0), &sub_st);
             return;
         }
 
-        let title_st = TextStyle::new(13.5).weight(Weight::Bold).color(look.ink);
-        c.text(&live.media_title, Rect::new(tr.x + 14.0, tr.y + 32.0, tr.w - 28.0, 18.0), &title_st);
-        let artist_st = TextStyle::new(11.0).color(look.ink.with_alpha(0.68));
-        c.text(&live.media_artist, Rect::new(tr.x + 14.0, tr.y + 52.0, tr.w - 28.0, 15.0), &artist_st);
-
-        // Synced lyrics box
-        let lyr_box = Rect::new(tr.x + 12.0, tr.y + 74.0, tr.w - 24.0, 56.0);
         let lyr_bg = if look.light { Color::black(0.05) } else { Color::white(0.07) };
+        let track_col = if look.light { Color::black(0.12) } else { Color::white(0.14) };
+
+        if wide {
+            // 2x1 Wide Karaoke Layout: Left = track info + progress, Right = 3-line synced karaoke lyrics
+            let left_w = 136.0;
+            c.text(status, Rect::new(tr.x + 16.0, tr.y + 16.0, left_w, 14.0), &head_st);
+            let title_st = TextStyle::new(14.5).weight(Weight::Bold).color(look.ink).wrap();
+            c.text(&live.media_title, Rect::new(tr.x + 16.0, tr.y + 36.0, left_w, 42.0), &title_st);
+            let artist_st = TextStyle::new(11.5).color(look.ink.with_alpha(0.68));
+            c.text(&live.media_artist, Rect::new(tr.x + 16.0, tr.y + 82.0, left_w, 18.0), &artist_st);
+
+            let bar = Rect::new(tr.x + 16.0, tr.y + 136.0, left_w, 5.0);
+            c.fill_rrect(bar, 2.5, track_col);
+            let fill_w = (bar.w * live.media_progress.clamp(0.0, 1.0)).max(4.0);
+            c.fill_rrect(Rect::new(bar.x, bar.y, fill_w, bar.h), 2.5, accent);
+
+            // Right karaoke box
+            let lyr_box = Rect::new(tr.x + left_w + 26.0, tr.y + 14.0, tr.w - left_w - 40.0, tr.h - 28.0);
+            c.fill_rrect(lyr_box, 14.0, lyr_bg);
+            let inn = lyr_box.inset(12.0, 10.0);
+
+            if live.media_lyric.is_empty() {
+                let empty_st = TextStyle::new(11.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.50)).align(Align::Center).wrap();
+                c.text("♪ Synced lyrics will appear here", Rect::new(inn.x, inn.y + 36.0, inn.w, 40.0), &empty_st);
+            } else {
+                // Previous line (dim)
+                if !live.media_lyric_prev.is_empty() {
+                    let prev_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.38));
+                    c.text(&live.media_lyric_prev, Rect::new(inn.x, inn.y, inn.w, 20.0), &prev_st);
+                }
+                // Active karaoke line (bright + live accent progress highlight sweep)
+                let active_r = Rect::new(inn.x - 4.0, inn.y + 24.0, inn.w + 8.0, 56.0);
+                let sweep_w = (active_r.w * live.media_lyric_frac.clamp(0.0, 1.0)).max(0.0);
+                if sweep_w > 1.0 {
+                    c.fill_rrect(Rect::new(active_r.x, active_r.y, sweep_w, active_r.h), 8.0, accent.with_alpha(0.18));
+                }
+                c.fill_rrect(Rect::new(active_r.x, active_r.y + 4.0, 3.0, active_r.h - 8.0), 1.5, accent);
+                let cur_st = TextStyle::new(13.0).weight(Weight::Bold).color(look.ink).wrap();
+                c.text(&live.media_lyric, Rect::new(inn.x + 6.0, inn.y + 28.0, inn.w - 6.0, 50.0), &cur_st);
+
+                // Next line (dim preview)
+                if !live.media_lyric_next.is_empty() {
+                    let next_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.45));
+                    c.text(&live.media_lyric_next, Rect::new(inn.x, inn.bottom() - 22.0, inn.w, 20.0), &next_st);
+                }
+            }
+            return;
+        }
+
+        // 1x1 Compact Karaoke Layout
+        c.text(status, Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 14.0), &head_st);
+        let title_st = TextStyle::new(13.0).weight(Weight::Bold).color(look.ink);
+        c.text(&live.media_title, Rect::new(tr.x + 14.0, tr.y + 30.0, tr.w - 28.0, 18.0), &title_st);
+        let artist_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.65));
+        c.text(&live.media_artist, Rect::new(tr.x + 14.0, tr.y + 48.0, tr.w - 28.0, 14.0), &artist_st);
+
+        // Live karaoke lyrics box with accent sweep
+        let lyr_box = Rect::new(tr.x + 12.0, tr.y + 66.0, tr.w - 24.0, 66.0);
         c.fill_rrect(lyr_box, 10.0, lyr_bg);
-        let lyric = if live.media_lyric.is_empty() {
-            "♪ Lyrics ready when synced"
+        if live.media_lyric.is_empty() {
+            let lyr_st = TextStyle::new(10.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.48)).wrap();
+            c.text("♪ Lyrics ready when synced", lyr_box.inset(8.0, 8.0), &lyr_st);
         } else {
-            &live.media_lyric
-        };
-        let lyr_st = TextStyle::new(11.0)
-            .weight(Weight::Semibold)
-            .color(if live.media_lyric.is_empty() { look.ink.with_alpha(0.50) } else { look.ink })
-            .wrap();
-        c.text(lyric, lyr_box.inset(8.0, 6.0), &lyr_st);
+            let sweep_w = (lyr_box.w * live.media_lyric_frac.clamp(0.0, 1.0)).max(0.0);
+            if sweep_w > 1.0 {
+                c.fill_rrect(Rect::new(lyr_box.x, lyr_box.y, sweep_w, 44.0), 10.0, accent.with_alpha(0.18));
+            }
+            let lyr_st = TextStyle::new(11.5).weight(Weight::Bold).color(look.ink).wrap();
+            c.text(&live.media_lyric, Rect::new(lyr_box.x + 8.0, lyr_box.y + 5.0, lyr_box.w - 16.0, 38.0), &lyr_st);
+            if !live.media_lyric_next.is_empty() {
+                let next_st = TextStyle::new(9.5).color(look.ink.with_alpha(0.45));
+                c.text(&live.media_lyric_next, Rect::new(lyr_box.x + 8.0, lyr_box.bottom() - 18.0, lyr_box.w - 16.0, 15.0), &next_st);
+            }
+        }
 
         // Progress bar
-        let bar = Rect::new(tr.x + 14.0, tr.y + 140.0, tr.w - 28.0, 5.0);
-        let track_col = if look.light { Color::black(0.12) } else { Color::white(0.14) };
+        let bar = Rect::new(tr.x + 14.0, tr.y + 142.0, tr.w - 28.0, 5.0);
         c.fill_rrect(bar, 2.5, track_col);
         let fill_w = (bar.w * live.media_progress.clamp(0.0, 1.0)).max(4.0);
         c.fill_rrect(Rect::new(bar.x, bar.y, fill_w, bar.h), 2.5, accent);
@@ -830,20 +916,28 @@ impl DockWidgets {
 
     fn draw_weather_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
         let accent = look.accent.unwrap_or(BLUE);
+        let wide = tr.w > WIDGET_TILE + 20.0;
         let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(accent);
         let city = if live.weather_city.is_empty() { "WEATHER" } else { &live.weather_city };
-        c.text(city, Rect::new(tr.x + 14.0, tr.y + 16.0, tr.w - 28.0, 15.0), &head_st);
+        c.text(city, Rect::new(tr.x + 16.0, tr.y + 16.0, tr.w - 32.0, 15.0), &head_st);
 
         let temp_txt = live
             .weather_temp_c
             .map(|t| format!("{t}°"))
             .unwrap_or_else(|| "—°".to_string());
-        let temp_st = TextStyle::new(46.0).weight(Weight::Regular).color(look.ink);
-        c.text(&temp_txt, Rect::new(tr.x + 14.0, tr.y + 42.0, tr.w - 28.0, 52.0), &temp_st);
-
+        let temp_st = TextStyle::new(if wide { 56.0 } else { 46.0 }).weight(Weight::Regular).color(look.ink);
         let desc = if live.weather_desc.is_empty() { "Waiting for weather" } else { &live.weather_desc };
-        let desc_st = TextStyle::new(12.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.84));
-        c.text(desc, Rect::new(tr.x + 14.0, tr.y + 108.0, tr.w - 28.0, 18.0), &desc_st);
+        if wide {
+            c.text(&temp_txt, Rect::new(tr.x + 16.0, tr.y + 42.0, 130.0, 64.0), &temp_st);
+            let desc_st = TextStyle::new(16.0).weight(Weight::Semibold).color(look.ink.with_alpha(0.90)).wrap();
+            c.text(desc, Rect::new(tr.x + 154.0, tr.y + 52.0, tr.w - 170.0, 52.0), &desc_st);
+            let sub_st = TextStyle::new(11.0).color(look.ink.with_alpha(0.55));
+            c.text("Live local conditions", Rect::new(tr.x + 154.0, tr.y + 112.0, tr.w - 170.0, 18.0), &sub_st);
+        } else {
+            c.text(&temp_txt, Rect::new(tr.x + 14.0, tr.y + 42.0, tr.w - 28.0, 52.0), &temp_st);
+            let desc_st = TextStyle::new(12.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.84));
+            c.text(desc, Rect::new(tr.x + 14.0, tr.y + 108.0, tr.w - 28.0, 18.0), &desc_st);
+        }
     }
 
     fn draw_focus_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
@@ -1111,6 +1205,29 @@ impl DockWidgets {
 
             push_item(&slot_label, false, false, Box::new(|_, _| None));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            if slot == 0 || slot == 2 {
+                let is_wide = self.is_wide_slot(slot);
+                let partner = slot + 1;
+                push_item(
+                    "Wide Layout (2×1)",
+                    is_wide,
+                    true,
+                    Box::new(move |w, _| {
+                        while w.items.len() <= partner {
+                            w.items.push("none".into());
+                        }
+                        w.items[partner] = if is_wide { "none".into() } else { "span".into() };
+                        w.dirty = true;
+                        Some(WidgetsAction::SaveLayout {
+                            items: w.items.clone(),
+                            position: w.position.clone(),
+                            offset: w.offset,
+                        })
+                    }),
+                );
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
 
             let set_widget = |kind: &'static str| -> Box<dyn FnOnce(&mut DockWidgets, &MonitorInfo) -> Option<WidgetsAction>> {
                 Box::new(move |w, _| {

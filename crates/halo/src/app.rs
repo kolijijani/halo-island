@@ -2766,7 +2766,9 @@ impl App {
             || self.dock_launchpad.as_ref().is_some_and(|lp| lp.needs_frame())
             || self.dock_preview.as_ref().is_some_and(|p| p.needs_frame())
             || self.screenshot_popup.as_ref().is_some_and(|sp| sp.needs_frame())
-            || self.dock_widgets.as_ref().is_some_and(|w| w.needs_frame())
+            || self.dock_widgets.as_ref().is_some_and(|w| {
+                w.needs_frame() || (!self.locked && !self.display_off && !self.st.power.saver && w.has_live_lyrics())
+            })
             || self.dock_genie.is_some()
     }
 
@@ -3512,29 +3514,38 @@ impl App {
         let fps = self.st.game.rate.map(|r| r.fps.round().max(0.0) as u32);
         let game_name = self.st.game.app.clone().unwrap_or_default();
 
-        let (media_title, media_artist, media_playing, media_lyric, media_progress) =
+        let (media_title, media_artist, media_playing, media_lyric_prev, media_lyric, media_lyric_next, media_lyric_frac, media_progress) =
             if let Some(m) = self.st.media.as_ref() {
                 let pos = m.timeline.position_at(self.st.now);
                 let dur = m.timeline.duration_s.max(0.0);
                 let frac = if dur > 0.5 { (pos / dur) as f32 } else { 0.0 };
-                let lyric = if self.st.lyrics.track_key == m.track_key {
+                let (prev, cur, next, lfrac) = if self.st.lyrics.track_key == m.track_key {
                     self.st
                         .lyrics
                         .lyrics
                         .as_ref()
                         .and_then(|l| {
-                            let shifted = pos + self.st.settings.lyrics_offset_ms as f64 / 1000.0;
-                            l.line_index_at(shifted)
-                                .and_then(|idx| l.lines.get(idx))
-                                .map(|line| line.text.clone())
+                            let shifted = pos
+                                + halo_core::nowplaying::lyrics_lead_s(&m.app_id)
+                                + self.st.settings.lyrics_offset_ms as f64 / 1000.0;
+                            let idx = l.line_index_at(shifted)?;
+                            let prev = idx.checked_sub(1).and_then(|i| l.lines.get(i)).map(|ln| ln.text.clone()).unwrap_or_default();
+                            let cur_ln = l.lines.get(idx)?;
+                            let next_ln = l.lines.get(idx + 1);
+                            let next = next_ln.map(|ln| ln.text.clone()).unwrap_or_default();
+                            let span = next_ln.map(|n| (n.time_s - cur_ln.time_s).max(0.5)).unwrap_or(4.0);
+                            let raw = ((shifted - cur_ln.time_s) / span).clamp(0.0, 1.0) as f32;
+                            // Quantize to 5% steps so PartialEq avoids redundant repaints
+                            let q = (raw * 20.0).round() / 20.0;
+                            Some((prev, cur_ln.text.clone(), next, q))
                         })
                         .unwrap_or_default()
                 } else {
-                    String::new()
+                    (String::new(), String::new(), String::new(), 0.0)
                 };
-                (m.title.clone(), m.artist.clone(), m.is_playing(), lyric, frac.clamp(0.0, 1.0))
+                (m.title.clone(), m.artist.clone(), m.is_playing(), prev, cur, next, lfrac, frac.clamp(0.0, 1.0))
             } else {
-                (String::new(), String::new(), false, String::new(), 0.0)
+                (String::new(), String::new(), false, String::new(), String::new(), String::new(), 0.0, 0.0)
             };
 
         let (weather_temp_c, weather_desc, weather_city) =
@@ -3605,7 +3616,10 @@ impl App {
             media_title,
             media_artist,
             media_playing,
+            media_lyric_prev,
             media_lyric,
+            media_lyric_next,
+            media_lyric_frac,
             media_progress,
             weather_temp_c,
             weather_desc,
