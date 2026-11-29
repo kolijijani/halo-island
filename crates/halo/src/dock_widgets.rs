@@ -45,7 +45,6 @@ pub const WIDGET_CATALOG: &[(&str, &str)] = &[
     ("focus", "Focus Timer"),
     ("tasks", "Tasks"),
     ("prayer", "Prayer Times"),
-    ("span", "Wide (Merge Left 2×1)"),
     ("none", "Disabled (Hidden)"),
 ];
 
@@ -831,87 +830,76 @@ impl DockWidgets {
             return;
         }
 
-        let lyr_bg = if look.light { Color::black(0.05) } else { Color::white(0.07) };
         let track_col = if look.light { Color::black(0.12) } else { Color::white(0.14) };
+        let glow_col = accent.with_alpha(0.38);
 
         if wide {
-            // 2x1 Wide Karaoke Layout: Left = track info + progress, Right = 3-line synced karaoke lyrics
-            let left_w = 136.0;
+            // 2x1 Wide Karaoke Layout: Left = track info + progress, Right = 3-line glowing lyrics
+            let left_w = 132.0;
             c.text(status, Rect::new(tr.x + 16.0, tr.y + 16.0, left_w, 14.0), &head_st);
-            let title_st = TextStyle::new(14.5).weight(Weight::Bold).color(look.ink).wrap();
+            let title_st = TextStyle::new(14.0).weight(Weight::Bold).color(look.ink).wrap();
             c.text(&live.media_title, Rect::new(tr.x + 16.0, tr.y + 36.0, left_w, 42.0), &title_st);
-            let artist_st = TextStyle::new(11.5).color(look.ink.with_alpha(0.68));
+            let artist_st = TextStyle::new(11.0).color(look.ink.with_alpha(0.65));
             c.text(&live.media_artist, Rect::new(tr.x + 16.0, tr.y + 82.0, left_w, 18.0), &artist_st);
 
-            let bar = Rect::new(tr.x + 16.0, tr.y + 136.0, left_w, 5.0);
-            c.fill_rrect(bar, 2.5, track_col);
+            let bar = Rect::new(tr.x + 16.0, tr.y + 138.0, left_w, 4.0);
+            c.fill_rrect(bar, 2.0, track_col);
             let fill_w = (bar.w * live.media_progress.clamp(0.0, 1.0)).max(4.0);
-            c.fill_rrect(Rect::new(bar.x, bar.y, fill_w, bar.h), 2.5, accent);
+            c.fill_rrect(Rect::new(bar.x, bar.y, fill_w, bar.h), 2.0, accent);
 
-            // Right karaoke box
-            let lyr_box = Rect::new(tr.x + left_w + 26.0, tr.y + 14.0, tr.w - left_w - 40.0, tr.h - 28.0);
-            c.fill_rrect(lyr_box, 14.0, lyr_bg);
-            let inn = lyr_box.inset(12.0, 10.0);
-
+            // Right lyrics column (no background box, pure text + glow on active line)
+            let lx = tr.x + left_w + 28.0;
+            let lw = tr.w - left_w - 44.0;
             if live.media_lyric.is_empty() {
-                let empty_st = TextStyle::new(11.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.50)).align(Align::Center).wrap();
-                c.text("♪ Synced lyrics will appear here", Rect::new(inn.x, inn.y + 36.0, inn.w, 40.0), &empty_st);
+                let empty_st = TextStyle::new(11.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.45)).align(Align::Center).wrap();
+                c.text("♪ Synced lyrics will appear here", Rect::new(lx, tr.y + 56.0, lw, 40.0), &empty_st);
             } else {
-                // Previous line (dim)
                 if !live.media_lyric_prev.is_empty() {
-                    let prev_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.38));
-                    c.text(&live.media_lyric_prev, Rect::new(inn.x, inn.y, inn.w, 20.0), &prev_st);
+                    let prev_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.35));
+                    c.text(&live.media_lyric_prev, Rect::new(lx, tr.y + 18.0, lw, 18.0), &prev_st);
                 }
-                // Active karaoke line (bright + live accent progress highlight sweep)
-                let active_r = Rect::new(inn.x - 4.0, inn.y + 24.0, inn.w + 8.0, 56.0);
-                let sweep_w = (active_r.w * live.media_lyric_frac.clamp(0.0, 1.0)).max(0.0);
-                if sweep_w > 1.0 {
-                    c.fill_rrect(Rect::new(active_r.x, active_r.y, sweep_w, active_r.h), 8.0, accent.with_alpha(0.18));
-                }
-                c.fill_rrect(Rect::new(active_r.x, active_r.y + 4.0, 3.0, active_r.h - 8.0), 1.5, accent);
-                let cur_st = TextStyle::new(13.0).weight(Weight::Bold).color(look.ink).wrap();
-                c.text(&live.media_lyric, Rect::new(inn.x + 6.0, inn.y + 28.0, inn.w - 6.0, 50.0), &cur_st);
+                let cur_r = Rect::new(lx, tr.y + 42.0, lw, 68.0);
+                let glow_st = TextStyle::new(13.5).weight(Weight::Bold).color(glow_col).wrap();
+                c.text(&live.media_lyric, Rect::new(cur_r.x, cur_r.y + 1.0, cur_r.w, cur_r.h), &glow_st);
+                c.text(&live.media_lyric, Rect::new(cur_r.x + 1.0, cur_r.y, cur_r.w, cur_r.h), &glow_st);
+                let cur_st = TextStyle::new(13.5).weight(Weight::Bold).color(look.ink).wrap();
+                c.text(&live.media_lyric, cur_r, &cur_st);
 
-                // Next line (dim preview)
                 if !live.media_lyric_next.is_empty() {
-                    let next_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.45));
-                    c.text(&live.media_lyric_next, Rect::new(inn.x, inn.bottom() - 22.0, inn.w, 20.0), &next_st);
+                    let next_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.40));
+                    c.text(&live.media_lyric_next, Rect::new(lx, tr.bottom() - 32.0, lw, 18.0), &next_st);
                 }
             }
             return;
         }
 
-        // 1x1 Compact Karaoke Layout
+        // 1x1 Compact Karaoke Layout (clean text + glow, no background box)
         c.text(status, Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 14.0), &head_st);
         let title_st = TextStyle::new(13.0).weight(Weight::Bold).color(look.ink);
         c.text(&live.media_title, Rect::new(tr.x + 14.0, tr.y + 30.0, tr.w - 28.0, 18.0), &title_st);
-        let artist_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.65));
+        let artist_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.62));
         c.text(&live.media_artist, Rect::new(tr.x + 14.0, tr.y + 48.0, tr.w - 28.0, 14.0), &artist_st);
 
-        // Live karaoke lyrics box with accent sweep
-        let lyr_box = Rect::new(tr.x + 12.0, tr.y + 66.0, tr.w - 24.0, 66.0);
-        c.fill_rrect(lyr_box, 10.0, lyr_bg);
         if live.media_lyric.is_empty() {
-            let lyr_st = TextStyle::new(10.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.48)).wrap();
-            c.text("♪ Lyrics ready when synced", lyr_box.inset(8.0, 8.0), &lyr_st);
+            let lyr_st = TextStyle::new(10.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.45)).wrap();
+            c.text("♪ Lyrics ready when synced", Rect::new(tr.x + 14.0, tr.y + 74.0, tr.w - 28.0, 40.0), &lyr_st);
         } else {
-            let sweep_w = (lyr_box.w * live.media_lyric_frac.clamp(0.0, 1.0)).max(0.0);
-            if sweep_w > 1.0 {
-                c.fill_rrect(Rect::new(lyr_box.x, lyr_box.y, sweep_w, 44.0), 10.0, accent.with_alpha(0.18));
-            }
-            let lyr_st = TextStyle::new(11.5).weight(Weight::Bold).color(look.ink).wrap();
-            c.text(&live.media_lyric, Rect::new(lyr_box.x + 8.0, lyr_box.y + 5.0, lyr_box.w - 16.0, 38.0), &lyr_st);
+            let cur_r = Rect::new(tr.x + 14.0, tr.y + 70.0, tr.w - 28.0, 44.0);
+            let glow_st = TextStyle::new(12.0).weight(Weight::Bold).color(glow_col).wrap();
+            c.text(&live.media_lyric, Rect::new(cur_r.x, cur_r.y + 1.0, cur_r.w, cur_r.h), &glow_st);
+            let cur_st = TextStyle::new(12.0).weight(Weight::Bold).color(look.ink).wrap();
+            c.text(&live.media_lyric, cur_r, &cur_st);
             if !live.media_lyric_next.is_empty() {
-                let next_st = TextStyle::new(9.5).color(look.ink.with_alpha(0.45));
-                c.text(&live.media_lyric_next, Rect::new(lyr_box.x + 8.0, lyr_box.bottom() - 18.0, lyr_box.w - 16.0, 15.0), &next_st);
+                let next_st = TextStyle::new(9.5).color(look.ink.with_alpha(0.40));
+                c.text(&live.media_lyric_next, Rect::new(tr.x + 14.0, tr.y + 116.0, tr.w - 28.0, 16.0), &next_st);
             }
         }
 
         // Progress bar
-        let bar = Rect::new(tr.x + 14.0, tr.y + 142.0, tr.w - 28.0, 5.0);
-        c.fill_rrect(bar, 2.5, track_col);
+        let bar = Rect::new(tr.x + 14.0, tr.y + 142.0, tr.w - 28.0, 4.0);
+        c.fill_rrect(bar, 2.0, track_col);
         let fill_w = (bar.w * live.media_progress.clamp(0.0, 1.0)).max(4.0);
-        c.fill_rrect(Rect::new(bar.x, bar.y, fill_w, bar.h), 2.5, accent);
+        c.fill_rrect(Rect::new(bar.x, bar.y, fill_w, bar.h), 2.0, accent);
     }
 
     fn draw_weather_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
