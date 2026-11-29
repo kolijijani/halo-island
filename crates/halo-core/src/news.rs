@@ -17,12 +17,12 @@ use crate::datetime::days_from_civil;
 /// The feeds offered in Settings: (name, address). The first is the default.
 /// Each is a news organisation's own public feed: no key, no account.
 pub const PRESETS: [(&str, &str); 13] = [
+    ("Astro Awani", "https://www.astroawani.com/rss/latest/public"),
     ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml"),
     ("CNA", "https://www.channelnewsasia.com/api/v1/rss-outbound-feed?_format=xml"),
     ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
     ("Bernama", "https://www.bernama.com/en/rssfeed.php"),
     ("Bernama BM", "https://www.bernama.com/bm/rssfeed.php"),
-    ("Astro Awani", "https://www.astroawani.com/rss/latest/public"),
     ("Malay Mail", "https://www.malaymail.com/feed/rss/malaysia"),
     ("The Star", "https://www.thestar.com.my/rss/News"),
     ("Free Malaysia Today", "https://www.freemalaysiatoday.com/feed/"),
@@ -490,9 +490,9 @@ mod tests {
     #[test]
     fn the_setting_picks_a_preset_or_an_address() {
         assert_eq!(feed_url(""), PRESETS[0].1);
-        assert_eq!(feed_url("cna"), PRESETS[1].1);
+        assert_eq!(feed_url("cna"), PRESETS[2].1);
         assert_eq!(feed_url("https://example.org/feed.xml"), "https://example.org/feed.xml");
-        assert_eq!((preset_index(""), preset_index("Bernama"), preset_index(PRESETS[2].1), preset_index("https://example.org/f")), (Some(0), Some(3), Some(2), None));
+        assert_eq!((preset_index(""), preset_index("Bernama"), preset_index(PRESETS[2].1), preset_index("https://example.org/f")), (Some(0), Some(4), Some(2), None));
         for (_, url) in PRESETS {
             assert!(crate::net::configured(url) && url.starts_with("https://"), "{url}");
         }
