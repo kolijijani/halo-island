@@ -111,7 +111,22 @@ pub fn parse_ip_place(body: &str) -> Option<WeatherCity> {
     }
     let lat = v.get("latitude")?.as_f64().filter(|x| x.is_finite() && (-90.0..=90.0).contains(x))?;
     let lng = v.get("longitude")?.as_f64().filter(|x| x.is_finite() && (-180.0..=180.0).contains(x))?;
-    let name = [v.get("city"), v.get("country")].into_iter().flatten().filter_map(|x| x.as_str()).map(str::trim).find(|x| !x.is_empty()).unwrap_or("").to_string();
+    let city = v.get("city").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+    let country = v.get("country").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+    let in_my = country.eq_ignore_ascii_case("Malaysia") || crate::prayer::is_in_malaysia(lat, lng);
+    let name = if in_my {
+        if city.is_empty() {
+            "Malaysia".to_string()
+        } else if city.to_ascii_lowercase().contains("malaysia") {
+            city.to_string()
+        } else {
+            format!("{city}, Malaysia")
+        }
+    } else if !city.is_empty() {
+        city.to_string()
+    } else {
+        country.to_string()
+    };
     Some(WeatherCity { name, lat, lng })
 }
 
@@ -153,15 +168,19 @@ pub fn weather_words(code: u16) -> &'static str {
 
 // ---------------------------------------------------------------- clipboard
 
-/// What was copied, newest first, without repeats.
+/// What was copied, newest first, without repeats, plus pinned entries that
+/// stay at the top even as new copies roll through `items`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Clips {
     pub items: Vec<String>,
+    pub pinned: Vec<String>,
 }
 
 impl Clips {
     /// Largest item kept, in chars: a copied book stays out.
     pub const MAX_CHARS: usize = 4000;
+    /// Maximum number of pinned clipboard entries.
+    pub const MAX_PINNED: usize = 5;
 
     /// Keep `text` first; returns whether the list changed.
     pub fn push(&mut self, text: &str, cap: usize) -> bool {
@@ -176,10 +195,36 @@ impl Clips {
         true
     }
 
-    /// Items containing `q` (any case); everything for an empty `q`.
+    pub fn is_pinned(&self, text: &str) -> bool {
+        self.pinned.iter().any(|p| p == text)
+    }
+
+    /// Pin or unpin `text`. Returns `true` when `text` is now pinned.
+    pub fn toggle_pin(&mut self, text: &str) -> bool {
+        if let Some(i) = self.pinned.iter().position(|p| p == text) {
+            self.pinned.remove(i);
+            return false;
+        }
+        let t: String = text.trim().chars().take(Self::MAX_CHARS).collect();
+        if t.is_empty() {
+            return false;
+        }
+        self.pinned.insert(0, t);
+        self.pinned.truncate(Self::MAX_PINNED);
+        true
+    }
+
+    /// Items containing `q` (any case), pinned first, deduplicated; everything for an empty `q`.
     pub fn find(&self, q: &str) -> Vec<&str> {
         let q = q.trim().to_lowercase();
-        self.items.iter().filter(|i| q.is_empty() || i.to_lowercase().contains(&q)).map(String::as_str).collect()
+        let matches = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
+        let mut out: Vec<&str> = self.pinned.iter().map(String::as_str).filter(|s| matches(s)).collect();
+        for item in &self.items {
+            if matches(item) && !self.pinned.iter().any(|p| p == item) {
+                out.push(item.as_str());
+            }
+        }
+        out
     }
 }
 
@@ -372,7 +417,7 @@ mod tests {
     #[test]
     fn where_the_internet_address_says() {
         let c = parse_ip_place(r#"{"success":true,"country":"Malaysia","city":"Hulu Langat","latitude":3.1136967,"longitude":101.8141517}"#).unwrap();
-        assert_eq!(c, WeatherCity { name: "Hulu Langat".into(), lat: 3.1136967, lng: 101.8141517 });
+        assert_eq!(c, WeatherCity { name: "Hulu Langat, Malaysia".into(), lat: 3.1136967, lng: 101.8141517 });
         let c = parse_ip_place(r#"{"success":true,"country":"Malaysia","city":"","latitude":3.1,"longitude":101.8}"#).unwrap();
         assert_eq!(c.name, "Malaysia", "no city: the country");
         for bad in ["<html>", r#"{"success":false,"message":"Reserved range"}"#, r#"{"success":true,"latitude":91,"longitude":0}"#, r#"{"success":true,"latitude":"3","longitude":101}"#] {
@@ -430,5 +475,20 @@ mod tests {
         assert_eq!(widget_slots(true), Widget::ALL.len());
         assert!(Widget::ALL.iter().filter(|w| !w.pro()).count() == 2);
         assert!(newer_wins(1, 2) && !newer_wins(2, 2));
+    }
+
+    #[test]
+    fn clips_pin_stays_first_and_survives_push() {
+        let mut c = Clips::default();
+        c.push("alpha", 2);
+        c.push("beta", 2);
+        assert!(c.toggle_pin("alpha"));
+        assert!(c.is_pinned("alpha"));
+        c.push("gamma", 2);
+        c.push("delta", 2);
+        assert_eq!(c.find(""), vec!["alpha", "delta", "gamma"]);
+        assert_eq!(c.find("AL"), vec!["alpha"]);
+        assert!(!c.toggle_pin("alpha"));
+        assert_eq!(c.find(""), vec!["delta", "gamma"]);
     }
 }

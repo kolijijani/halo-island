@@ -128,6 +128,11 @@ type D3DCompileFn = unsafe extern "system" fn(
 
 /// Compile `entry` of the glass shader for `target` with System32's compiler.
 unsafe fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+    compile_hlsl(SHADER, entry, target)
+}
+
+/// Compile `entry` of `src` for `target` with System32's compiler (the dock genie's shader too).
+pub(crate) unsafe fn compile_hlsl(src: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
     let lib = LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
     let Some(f) = GetProcAddress(lib, s!("D3DCompile")) else {
         return Err(E_NOTIMPL.into());
@@ -136,7 +141,7 @@ unsafe fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
     // D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3
     let flags = (1 << 11) | (1 << 15);
     let (mut code, mut errors) = (std::ptr::null_mut(), std::ptr::null_mut());
-    let hr = f(SHADER.as_ptr() as *const c_void, SHADER.len(), s!("glass.hlsl"), std::ptr::null(), std::ptr::null(), entry, target, flags, 0, &mut code, &mut errors);
+    let hr = f(src.as_ptr() as *const c_void, src.len(), PCSTR::null(), std::ptr::null(), std::ptr::null(), entry, target, flags, 0, &mut code, &mut errors);
     if !errors.is_null() {
         let e = ID3DBlob::from_raw(errors);
         let msg = std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize());
@@ -372,10 +377,12 @@ impl GlassPass {
         let use_copy = p.use_copy && self.copy.is_some();
         let (cw, ch) = self.copy.as_ref().map_or((1, 1), |c| (c.w, c.h));
         let b = p.body;
-        let r = p.radius.min(b.h).min(b.w / 2.0).max(0.0);
+        let max_h = if p.shoulder < 0.0 { b.h / 2.0 } else { b.h };
+        let r = p.radius.min(max_h).min(b.w / 2.0).max(0.0);
+        let sh = if p.shoulder < 0.0 { -1.0 } else { p.shoulder * scale };
         let k = Consts {
             body: [b.x * scale, b.y * scale, (b.x + b.w) * scale, (b.y + b.h) * scale],
-            shape: [r * scale, p.shoulder.max(0.0) * scale, scale, if use_copy { 1.0 } else { 0.0 }],
+            shape: [r * scale, sh, scale, if use_copy { 1.0 } else { 0.0 }],
             lens: [(p.bevel * scale).max(1.0), p.mag * scale, halo_core::glass::RIM_POWER, p.frost_mix.clamp(0.0, 1.0)],
             tint_dark: [p.ground_dark.r, p.ground_dark.g, p.ground_dark.b, p.tint_dark],
             tint_light: [p.ground_light.r, p.ground_light.g, p.ground_light.b, p.tint_light],
@@ -465,6 +472,9 @@ pub struct Glass {
     snap: bool,
     /// The self-test drew the backdrop itself: no screen copy, no exclusion.
     injected: bool,
+    /// True for a secondary surface (e.g. the bottom dock) whose capture
+    /// affinity is managed separately from the island's [`window::CaptureOwner`].
+    secondary: bool,
     /// Self-test switches: lens strength (1) and whether to use the copy.
     pub lens: f32,
     pub use_copy: bool,
@@ -489,8 +499,21 @@ impl Glass {
             probe_px: 0,
             snap: false,
             injected: false,
+            secondary: false,
             lens: 1.0,
             use_copy: true,
+        }
+    }
+
+    pub fn new_secondary(app_light: bool) -> Self {
+        Self { secondary: true, ..Self::new(app_light) }
+    }
+
+    fn set_excluded(&self, hwnd: HWND, gfx: &Gfx, on: bool) -> bool {
+        if self.secondary {
+            window::exclude_pair_from_capture(hwnd, gfx.visual_hwnd(), on)
+        } else {
+            window::exclude_from_capture(hwnd, window::CaptureOwner::Glass, on)
         }
     }
 
@@ -510,7 +533,7 @@ impl Glass {
             self.stopped = None;
             self.probe_hits = 0;
             if self.excluded {
-                window::exclude_from_capture(hwnd, window::CaptureOwner::Glass, false);
+                self.set_excluded(hwnd, gfx, false);
                 self.excluded = false;
             }
             if !self.injected && self.frame.take().is_some() {
@@ -545,7 +568,7 @@ impl Glass {
             }
         }
         if !self.excluded {
-            if !window::exclude_from_capture(hwnd, window::CaptureOwner::Glass, true) {
+            if !self.set_excluded(hwnd, gfx, true) {
                 self.stop_for(hwnd, gfx, "Windows didn't leave the island out of capture".into());
                 return;
             }
@@ -561,7 +584,7 @@ impl Glass {
         self.stopped = Some(why);
         self.copy = None;
         if self.excluded {
-            window::exclude_from_capture(hwnd, window::CaptureOwner::Glass, false);
+            self.set_excluded(hwnd, gfx, false);
             self.excluded = false;
         }
         self.frame = None;
@@ -700,7 +723,7 @@ impl Glass {
             dispersion: 0.03,
             lens: self.lens,
             use_copy: self.use_copy && has_copy,
-            probe: self.copy.is_some(),
+            probe: self.copy.is_some() && shoulder >= 0.0,
             copy_origin: (origin.0 as f32, origin.1 as f32),
             probe_x: self.probe_px,
         };
@@ -712,7 +735,7 @@ impl Glass {
         self.injected = false;
         self.copy = None;
         if self.excluded {
-            window::exclude_from_capture(hwnd, window::CaptureOwner::Glass, false);
+            self.set_excluded(hwnd, gfx, false);
             self.excluded = false;
         }
         self.frame = None;

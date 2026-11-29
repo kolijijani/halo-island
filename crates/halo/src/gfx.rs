@@ -471,7 +471,7 @@ unsafe fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool
 
 /// `DCompositionCreateDevice`, looked up at run time from System32 (it is
 /// missing or a stub on some systems, and must never load from the app folder).
-unsafe fn dcomp_create_device(dxgi: &IDXGIDevice) -> Result<IDCompositionDevice> {
+pub(crate) unsafe fn dcomp_create_device(dxgi: &IDXGIDevice) -> Result<IDCompositionDevice> {
     type Create = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
     let lib = LoadLibraryExW(w!("dcomp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
     let Some(f) = GetProcAddress(lib, windows::core::s!("DCompositionCreateDevice")) else {
@@ -486,9 +486,14 @@ unsafe fn dcomp_create_device(dxgi: &IDXGIDevice) -> Result<IDCompositionDevice>
     Ok(IDCompositionDevice::from_raw(out))
 }
 
+pub type SharedD3d = (ID3D11Device, ID3D11DeviceContext, bool);
+
 impl GpuTarget {
-    unsafe fn new(d2d: &ID2D1Factory1, hwnd: HWND, w: i32, h: i32) -> Result<Self> {
-        let (d3d, ctx, warp) = create_d3d_device()?;
+    unsafe fn new(d2d: &ID2D1Factory1, hwnd: HWND, w: i32, h: i32, shared: Option<SharedD3d>) -> Result<Self> {
+        let (d3d, ctx, warp) = match shared {
+            Some(s) => s,
+            None => create_d3d_device()?,
+        };
         let dxgi: IDXGIDevice = d3d.cast()?;
         let dc = d2d.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
         let dxgi_adapter = dxgi.GetAdapter()?;
@@ -800,6 +805,13 @@ pub struct Gfx {
     glass_drawn: bool,
     /// ...and the last time it was called (the self-test reads this).
     glass_drew_last: bool,
+    /// Swapchain `Present` sync interval (`1` on the primary island surface,
+    /// `0` on secondary surfaces so two `Present` calls never serialize on vblank).
+    sync_interval: u32,
+    /// Whether `ensure_gpu` records its visual HWND in `window::VISUAL`.
+    track_island_visual: bool,
+    /// Optional shared D3D11 device/context from the primary `Gfx`.
+    shared_d3d: Option<SharedD3d>,
 }
 
 fn pick_font_family(dwrite: &IDWriteFactory) -> Vec<u16> {
@@ -943,8 +955,36 @@ impl Gfx {
                 glass_ok: 0,
                 glass_drawn: false,
                 glass_drew_last: false,
+                sync_interval: 1,
+                track_island_visual: true,
+                shared_d3d: None,
             })
         }
+    }
+
+    /// Configure as a secondary GPU surface (e.g. the bottom dock): uses
+    /// non-blocking `Present(0, 0)` since `FrameClock` already paces vblanks,
+    /// and keeps its visual HWND separate from the island's capture affinity.
+    pub fn secondary(mut self) -> Self {
+        self.sync_interval = 0;
+        self.track_island_visual = false;
+        self
+    }
+
+    pub fn d3d_handles(&self) -> Option<SharedD3d> {
+        self.gpu.as_ref().map(|g| (g.d3d.clone(), g.ctx.clone(), g.warp))
+    }
+
+    pub fn has_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    pub fn set_shared_d3d(&mut self, shared: Option<SharedD3d>) {
+        self.shared_d3d = shared;
+    }
+
+    pub fn visual_hwnd(&self) -> Option<HWND> {
+        self.visual
     }
 
     /// Never start the GPU renderer: a window that draws only when it
@@ -1065,12 +1105,12 @@ impl Gfx {
         }
         let visual = match self.visual {
             Some(v) => v,
-            None => match crate::window::create_visual_window(self.hwnd) {
+            None => match crate::window::create_owned_visual_window(self.hwnd, self.track_island_visual) {
                 Ok(v) => *self.visual.insert(v),
                 Err(e) => return self.gpu_failed(e),
             },
         };
-        let made = self.d2d.cast::<ID2D1Factory1>().and_then(|f| unsafe { GpuTarget::new(&f, visual, self.surf_w, self.surf_h) });
+        let made = self.d2d.cast::<ID2D1Factory1>().and_then(|f| unsafe { GpuTarget::new(&f, visual, self.surf_w, self.surf_h, self.shared_d3d.clone()) });
         match made {
             Ok(g) => {
                 let main = g.dc.cast::<ID2D1RenderTarget>();
@@ -1126,9 +1166,18 @@ impl Gfx {
         }
     }
 
+    /// Ensure the GPU target is initialized on first use (before `prepare_glass`
+    /// or `glass.sync` on a secondary surface).
+    pub fn ensure_gpu_ready(&mut self) {
+        if self.gpu.is_none() && self.gpu_failures == 0 {
+            self.ensure_gpu();
+        }
+    }
+
     /// The glass shader, made on first use. False on the software renderer
     /// or where it can't run (the island then draws smoked glass).
     fn ensure_glass(&mut self) -> bool {
+        self.ensure_gpu_ready();
         if self.glass.is_some() {
             return true;
         }
@@ -1236,6 +1285,20 @@ impl Gfx {
         std::mem::take(&mut self.captured)
     }
 
+    /// Take the last captured rectangle as a premultiplied-BGRA [`Image`] and drop any
+    /// transient GPU staging texture so idle VRAM stays zero.
+    pub fn take_capture_image(&mut self, width: u32, height: u32) -> Option<Image> {
+        let px = std::mem::take(&mut self.captured);
+        if let Some(g) = self.gpu.as_mut() {
+            g.staging = None;
+        }
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if width == 0 || height == 0 || px.len() != expected {
+            return None;
+        }
+        Some(ImageData::new(width, height, px))
+    }
+
     /// Start a frame; `dirty` is the part of the surface (pixels) that changes.
     /// Returns a canvas in DIPs.
     pub fn begin(&mut self, dirty: RECT) -> Result<Canvas<'_>> {
@@ -1304,7 +1367,7 @@ impl Gfx {
                 }
             }
         }
-        if self.bitmaps.len() > 48 {
+        if self.bitmaps.len() > 96 {
             let used = std::mem::take(&mut self.used_bitmaps);
             self.bitmaps.retain(|k, _| used.contains(k));
         }
@@ -1321,7 +1384,7 @@ impl Gfx {
             self.place_visual(x, y);
         }
         if let Some(g) = self.gpu.as_ref() {
-            if let Err(e) = unsafe { g.swap.Present(1, DXGI_PRESENT(0)) }.ok() {
+            if let Err(e) = unsafe { g.swap.Present(self.sync_interval, DXGI_PRESENT(0)) }.ok() {
                 self.gpu_lost("present", e.clone());
                 return Err(e);
             }
@@ -1902,14 +1965,25 @@ impl<'a> Canvas<'a> {
     /// Glass without a view of the screen: the look's ground, see-through so
     /// the screen still shows under it, a soft shadow and the rim light.
     fn smoked_glass(&mut self, p: &GlassParams) {
-        for i in 1..=3 {
-            let grow = i as f32 * p.shadow_reach / 3.0;
-            let b = p.body;
-            let shadow = Rect::new(b.x - grow, b.y, b.w + 2.0 * grow, b.h + p.shadow_drop + grow);
-            self.path(&notch_segments(shadow, p.radius + grow, p.shoulder), Some(Color::black(p.shadow_alpha / 4.0)), None);
-        }
         let ground = Color::lerp(p.ground_dark, p.ground_light, p.light_mix).with_alpha(halo_core::glass::SMOKED_OPACITY);
-        self.notch(p.body, p.radius, p.shoulder, ground, Some(Color::white((0.55 * p.rim).clamp(0.0, 1.0))));
+        let rim = Color::white((0.55 * p.rim).clamp(0.0, 1.0));
+        if p.shoulder < 0.0 {
+            for i in 1..=3 {
+                let grow = i as f32 * p.shadow_reach / 3.0;
+                let b = p.body;
+                let shadow = Rect::new(b.x - grow, b.y - grow + p.shadow_drop, b.w + 2.0 * grow, b.h + 2.0 * grow);
+                self.path(&crate::pill::shape::segments(shadow, p.radius + grow), Some(Color::black(p.shadow_alpha / 4.0)), None);
+            }
+            self.path(&crate::pill::shape::segments(p.body, p.radius), Some(ground), Some((rim, 1.0)));
+        } else {
+            for i in 1..=3 {
+                let grow = i as f32 * p.shadow_reach / 3.0;
+                let b = p.body;
+                let shadow = Rect::new(b.x - grow, b.y, b.w + 2.0 * grow, b.h + p.shadow_drop + grow);
+                self.path(&notch_segments(shadow, p.radius + grow, p.shoulder), Some(Color::black(p.shadow_alpha / 4.0)), None);
+            }
+            self.notch(p.body, p.radius, p.shoulder, ground, Some(rim));
+        }
     }
 
     /// Mask subsequent drawing to the island silhouette (anti-aliased) until
@@ -1983,12 +2057,54 @@ impl<'a> Canvas<'a> {
         self.image_as(img, r, radius, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
 
+    /// Draw an image aspect-fitted (`contain`) into `r` using high-quality cubic
+    /// interpolation on GPU (`ID2D1DeviceContext`) for razor-sharp HiDPI app icons.
+    pub fn image_hq(&mut self, img: &Image, r: Rect) {
+        if img.width == 0 || img.height == 0 || r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let Ok(bmp) = self.g.bitmap_for(img) else { return };
+        let (iw, ih) = (img.width as f32, img.height as f32);
+        let s = (r.w / iw).min(r.h / ih);
+        let (dw, dh) = (iw * s, ih * s);
+        let dst = Rect::new(r.x + (r.w - dw) * 0.5, r.y + (r.h - dh) * 0.5, dw, dh);
+        let d = rectf(dst);
+        let src = rectf(Rect::new(0.0, 0.0, iw, ih));
+        unsafe {
+            if let Ok(dc) = self.g.rt.cast::<ID2D1DeviceContext>() {
+                dc.DrawBitmap(
+                    &bmp,
+                    Some(&d),
+                    self.alpha,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    Some(&src),
+                    None,
+                );
+            } else {
+                self.g.rt.DrawBitmap(&bmp, Some(&d), self.alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src));
+            }
+        }
+    }
+
     /// Draw an image that was painted for exactly the pixels `r` covers
     /// (the Diorama theme's picture), each pixel as it is. `image` smooths
     /// between pixels, which a GPU does a hair off even at one to one;
     /// pixel art must not be smoothed at all. `r` sits on whole pixels.
     pub fn image_exact(&mut self, img: &Image, r: Rect, radius: f32) {
         self.image_as(img, r, radius, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    }
+
+    /// Draw a source rectangle of `img` (in image pixels) stretched into `dst` (in DIPs).
+    pub fn image_slice(&mut self, img: &Image, src: Rect, dst: Rect) {
+        if img.width == 0 || img.height == 0 || src.w <= 0.0 || src.h <= 0.0 || dst.w <= 0.0 || dst.h <= 0.0 {
+            return;
+        }
+        let Ok(bmp) = self.g.bitmap_for(img) else { return };
+        let d = rectf(dst);
+        let s = rectf(src);
+        unsafe {
+            self.g.rt.DrawBitmap(&bmp, Some(&d), self.alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&s));
+        }
     }
 
     fn image_as(&mut self, img: &Image, r: Rect, radius: f32, interpolation: D2D1_BITMAP_INTERPOLATION_MODE) {

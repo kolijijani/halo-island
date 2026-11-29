@@ -72,6 +72,17 @@ pub fn media_downloads_dir() -> PathBuf {
     downloads_dir().unwrap_or_else(|| env_dir("USERPROFILE").join("Downloads"))
 }
 
+/// Where screenshots saved from the preview pop-up go: `Pictures\Screenshots`
+/// (wherever the user moved Pictures to). Under `HALO_HOME` for the self-test.
+pub fn screenshots_dir() -> PathBuf {
+    if let Some(h) = home_override() {
+        return h.join("screenshots");
+    }
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_Pictures)
+        .unwrap_or_else(|| env_dir("USERPROFILE").join("Pictures"))
+        .join("Screenshots")
+}
+
 fn downloads_dir() -> Option<PathBuf> {
     known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads)
 }

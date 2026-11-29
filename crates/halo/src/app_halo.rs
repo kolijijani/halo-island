@@ -74,11 +74,15 @@ impl App {
     // ------------------------------------------------------------ clipboard
 
     pub(super) fn sync_clips(&mut self) {
-        let on = self.st.settings.clips && self.st.settings.widgets_on() && self.selftest.is_none();
+        // Keep the OS clipboard listener registered whenever not in selftest:
+        // Windows only posts `WM_CLIPBOARDUPDATE` on a copy/snip (0% idle CPU),
+        // powering both Clipboard history (when enabled) and the Screenshot Preview Pop-up.
+        let on = self.selftest.is_none();
         if on == self.clips_listening {
             return;
         }
         self.clips_listening = on;
+        crate::screenshot_popup::set_system_snip_toast_suppressed(on);
         unsafe {
             let r = if on { AddClipboardFormatListener(self.helper) } else { RemoveClipboardFormatListener(self.helper) };
             if let Err(e) = r {
@@ -89,14 +93,16 @@ impl App {
 
     /// Something was copied (`WM_CLIPBOARDUPDATE`, the helper window's).
     pub(super) fn clip_copied(&mut self) {
-        if !self.st.settings.clips || !self.st.settings.widgets_on() {
-            return;
-        }
-        if let Some(t) = crate::services::clipboard::read_text(self.helper) {
-            let cap = halo::clip_cap(self.st.settings.pro);
-            if self.st.clips.push(&t, cap) && self.expanded && self.st.page == PageKind::Widgets {
-                self.request_frame();
+        if self.st.settings.clips && self.st.settings.widgets_on() {
+            if let Some(t) = crate::services::clipboard::read_text(self.helper) {
+                let cap = halo::clip_cap(self.st.settings.pro);
+                if self.st.clips.push(&t, cap) && self.expanded && self.st.page == PageKind::Widgets {
+                    self.request_frame();
+                }
             }
+        }
+        if crate::services::clipboard::has_image() {
+            self.on_clipboard_image();
         }
     }
 
@@ -211,6 +217,12 @@ impl App {
                     self.st.cmd(crate::commands::Command::SaveSettings);
                 } else {
                     self.st.ui.pro_trouble = Some("The license couldn't be kept on this PC.".into());
+                }
+            }
+            Redeemed::Conflict { active_device, code } => {
+                self.st.ui.license_conflict = Some((active_device, Some(code)));
+                if !matches!(self.mode, crate::app::Mode::Expanded(_)) {
+                    self.st.cmds.push(crate::commands::Command::SetPage(crate::pages::PageKind::Settings));
                 }
             }
             Redeemed::Refused(w) => self.st.ui.pro_trouble = Some(w.into()),

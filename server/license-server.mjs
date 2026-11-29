@@ -463,10 +463,38 @@ function page(title, inner) {
  * The server. `opts`: { dataDir, privateKey, adminToken, secureCookie, now }.
  * Returns { admin, redeem } request handlers (tested without listening).
  */
+export function pushCfSync(licenses, cfSyncUrl, cfAdminSecret) {
+  if (!cfSyncUrl || !cfAdminSecret || !licenses.length) return;
+  const payload = licenses.map((l) => ({
+    id: l.id,
+    code_hash: l.code_sha256,
+    kind: l.kind,
+    days: l.days,
+    created_at: l.created_at,
+    revoked_at: l.revoked_at,
+    redeemed_at: l.redeemed_at,
+    expires_at: l.expires_at,
+    seat: l.seat ?? 0,
+    device_sha256: l.device_sha256 ?? null,
+  }));
+  fetch(cfSyncUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfAdminSecret}` },
+    body: JSON.stringify({ licenses: payload }),
+    signal: AbortSignal.timeout(8000),
+  })
+    .then((r) => {
+      if (!r.ok) console.warn(`[cf-sync] HTTP ${r.status}`);
+    })
+    .catch((err) => console.warn(`[cf-sync] ${err?.message ?? err}`));
+}
+
 export function createLicenseServer(opts) {
   const { dataDir, privateKey, adminToken } = opts;
   if (!adminToken || adminToken.length < 32) throw new Error('LICENSE_ADMIN_TOKEN must be set, 32 characters or more');
   const now = opts.now ?? (() => Date.now());
+  const cfSyncUrl = opts.cfSyncUrl ?? process.env.CF_SYNC_URL ?? '';
+  const cfAdminSecret = opts.cfAdminSecret ?? process.env.CF_ADMIN_SECRET ?? '';
   const store = new Store(dataDir);
   const publicKey = crypto.createPublicKey(privateKey);
   const kid = keyId(publicKey);
@@ -532,6 +560,7 @@ export function createLicenseServer(opts) {
           let codes, error;
           try {
             codes = makeKeys(store, { kind: f.kind, days: f.days, count: f.count, note: f.note, actor, sealKey }, now());
+            pushCfSync(codes.map((c) => store.byId(c.id)).filter(Boolean), cfSyncUrl, cfAdminSecret);
           } catch (e) {
             if (!(e instanceof UserError)) throw e;
             error = e.message;
@@ -547,8 +576,11 @@ export function createLicenseServer(opts) {
           return send(res, 200, page('Keys', home(s, store, [{ id: l.id, code }], null, true)), { 'Content-Type': 'text/html; charset=utf-8' });
         }
         if (url.pathname === '/revoke') {
+          const revId = String(f.id ?? '');
           try {
-            revoke(store, String(f.id ?? ''), actor, now());
+            revoke(store, revId, actor, now());
+            const l = store.byId(revId);
+            if (l) pushCfSync([l], cfSyncUrl, cfAdminSecret);
           } catch (e) {
             if (!(e instanceof UserError)) throw e;
             return send(res, 404, page('Keys', home(s, store, null, e.message)), { 'Content-Type': 'text/html; charset=utf-8' });

@@ -45,8 +45,10 @@ pub enum KeyInput {
     Down,
     Home,
     End,
-    /// Ctrl+V (paste from clipboard; the app supplies the text as chars).
+    /// Ctrl+A (select all), Ctrl+C (copy), Ctrl+X (cut).
     SelectAll,
+    Copy,
+    Cut,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +90,10 @@ pub struct Input {
     pub focused: Option<WidgetId>,
     /// Caret position (chars) inside the focused field.
     pub caret: usize,
+    /// Selection anchor (chars) when a range is selected.
+    pub sel_anchor: Option<usize>,
+    /// Text placed here by Ctrl+C / Ctrl+X for the platform layer to copy.
+    pub copy_out: Option<String>,
 }
 
 impl Input {
@@ -203,6 +209,14 @@ impl<'a, 'g> Ui<'a, 'g> {
     /// `Some(true)` = a text field wants keyboard focus, `Some(false)` = release it.
     pub fn focus_request(&self) -> Option<bool> {
         self.wants_focus
+    }
+
+    /// Move keyboard focus to a text input widget with the caret at `caret`.
+    pub fn focus(&mut self, id: WidgetId, caret: usize) {
+        self.input.focused = Some(id);
+        self.input.caret = caret;
+        self.wants_focus = Some(true);
+        self.repaint = true;
     }
 
     pub fn hovered(&self, r: Rect) -> bool {
@@ -378,6 +392,7 @@ impl<'a, 'g> Ui<'a, 'g> {
         if resp.clicked && self.input.focused != Some(id) {
             self.input.focused = Some(id);
             self.input.caret = buf.chars().count();
+            self.input.sel_anchor = None;
             self.wants_focus = Some(true);
         }
         let focused = self.input.focused == Some(id);
@@ -386,30 +401,95 @@ impl<'a, 'g> Ui<'a, 'g> {
             let keys = std::mem::take(&mut self.input.keys);
             let mut chars: Vec<char> = buf.chars().collect();
             let mut caret = self.input.caret.min(chars.len());
+            let mut sel = self.input.sel_anchor.map(|a| a.min(chars.len()));
+            let delete_sel = |chars: &mut Vec<char>, caret: &mut usize, sel: &mut Option<usize>| -> bool {
+                if let Some(a) = sel.take() {
+                    let (lo, hi) = (a.min(*caret), a.max(*caret));
+                    if lo < hi {
+                        chars.drain(lo..hi);
+                        *caret = lo;
+                        return true;
+                    }
+                }
+                false
+            };
             for k in keys {
                 match k {
                     KeyInput::Char(c) if !c.is_control() => {
+                        if delete_sel(&mut chars, &mut caret, &mut sel) {
+                            out.changed = true;
+                        }
                         if chars.len() < max_chars {
                             chars.insert(caret, c);
                             caret += 1;
                             out.changed = true;
                         }
                     }
-                    KeyInput::Backspace if caret > 0 => {
-                        caret -= 1;
-                        chars.remove(caret);
-                        out.changed = true;
+                    KeyInput::Backspace => {
+                        if delete_sel(&mut chars, &mut caret, &mut sel) {
+                            out.changed = true;
+                        } else if caret > 0 {
+                            caret -= 1;
+                            chars.remove(caret);
+                            out.changed = true;
+                        }
                     }
-                    KeyInput::Delete if caret < chars.len() => {
-                        chars.remove(caret);
-                        out.changed = true;
+                    KeyInput::Delete => {
+                        if delete_sel(&mut chars, &mut caret, &mut sel) {
+                            out.changed = true;
+                        } else if caret < chars.len() {
+                            chars.remove(caret);
+                            out.changed = true;
+                        }
                     }
-                    KeyInput::Left => caret = caret.saturating_sub(1),
-                    KeyInput::Right => caret = (caret + 1).min(chars.len()),
-                    KeyInput::Home => caret = 0,
-                    KeyInput::End | KeyInput::SelectAll => caret = chars.len(),
+                    KeyInput::Left => {
+                        sel = None;
+                        caret = caret.saturating_sub(1);
+                    }
+                    KeyInput::Right => {
+                        sel = None;
+                        caret = (caret + 1).min(chars.len());
+                    }
+                    KeyInput::Home => {
+                        sel = None;
+                        caret = 0;
+                    }
+                    KeyInput::End => {
+                        sel = None;
+                        caret = chars.len();
+                    }
+                    KeyInput::SelectAll => {
+                        if chars.is_empty() {
+                            sel = None;
+                            caret = 0;
+                        } else {
+                            sel = Some(0);
+                            caret = chars.len();
+                        }
+                        self.repaint = true;
+                    }
+                    KeyInput::Copy => {
+                        if let Some(a) = sel {
+                            let (lo, hi) = (a.min(caret), a.max(caret));
+                            if lo < hi {
+                                self.input.copy_out = Some(chars[lo..hi].iter().collect());
+                            }
+                        }
+                    }
+                    KeyInput::Cut => {
+                        if let Some(a) = sel.take() {
+                            let (lo, hi) = (a.min(caret), a.max(caret));
+                            if lo < hi {
+                                self.input.copy_out = Some(chars[lo..hi].iter().collect());
+                                chars.drain(lo..hi);
+                                caret = lo;
+                                out.changed = true;
+                            }
+                        }
+                    }
                     KeyInput::Enter => out.submitted = true,
                     KeyInput::Escape => {
+                        sel = None;
                         out.cancelled = true;
                     }
                     _ => {}
@@ -417,8 +497,10 @@ impl<'a, 'g> Ui<'a, 'g> {
             }
             *buf = chars.into_iter().collect();
             self.input.caret = caret;
+            self.input.sel_anchor = sel;
             if out.cancelled {
                 self.input.focused = None;
+                self.input.sel_anchor = None;
                 self.wants_focus = Some(false);
             }
             if out.changed || out.submitted || out.cancelled {
@@ -450,6 +532,26 @@ impl<'a, 'g> Ui<'a, 'g> {
             }
         };
         let st = TextStyle::new(crate::gfx::ts::BODY);
+        if focused {
+            if let Some(a) = self.input.sel_anchor {
+                let (lo, hi) = (a.min(self.input.caret), a.max(self.input.caret));
+                if lo < hi {
+                    let s0: String = buf.chars().take(lo).collect();
+                    let s1: String = buf.chars().take(hi).collect();
+                    let x0 = if s0.is_empty() { 0.0 } else { self.c.measure(&s0, &st, 10_000.0).0 };
+                    let x1 = self.c.measure(&s1, &st, 10_000.0).0;
+                    let sx = (inner.x + x0).min(inner.right());
+                    let ex = (inner.x + x1).min(inner.right());
+                    if ex > sx {
+                        self.c.fill_rrect(
+                            Rect::new(sx, r.center().y - 9.0, (ex - sx).max(2.0), 18.0),
+                            3.0,
+                            Color::rgba(0.44, 0.66, 1.0, 0.35),
+                        );
+                    }
+                }
+            }
+        }
         if buf.is_empty() {
             self.c.text(placeholder, inner, &st.color(palette::TEXT_FAINT));
         } else {
@@ -506,4 +608,38 @@ impl<'a, 'g> Ui<'a, 'g> {
             self.wants_focus = Some(false);
         }
     }
+}
+
+/// Modal card for a Halo Pro license active on another PC.
+/// Returns `Some(true)` for "Use Here", `Some(false)` for "Keep Other".
+pub fn draw_license_conflict(ui: &mut Ui, bounds: Rect, active_device: &str) -> Option<bool> {
+    ui.c.fill_rrect(bounds, 22.0, Color::rgba(0.04, 0.04, 0.06, 0.78));
+    let cw = (bounds.w - 36.0).min(340.0);
+    let ch = 152.0;
+    let card = Rect::from_center(bounds.center(), cw, ch);
+    ui.c.fill_rrect(card, 16.0, Color::rgba(0.09, 0.10, 0.13, 0.98));
+    ui.c.stroke_rrect(card, 16.0, Color::white(0.14), 1.0);
+    let inner = card.inset(16.0, 14.0);
+    ui.c.text(
+        "Halo Pro License",
+        Rect::new(inner.x, inner.y, inner.w, 22.0),
+        &TextStyle::new(crate::gfx::ts::HEADLINE),
+    );
+    let msg = format!("Active on \"{active_device}\". Switch Halo Pro to this PC?");
+    ui.c.text(
+        &msg,
+        Rect::new(inner.x, inner.y + 28.0, inner.w, 46.0),
+        &TextStyle::new(crate::gfx::ts::BODY).color(palette::TEXT_DIM).wrap(),
+    );
+    let by = inner.bottom() - 32.0;
+    let bw = (inner.w - 10.0) * 0.5;
+    let keep_r = Rect::new(inner.x, by, bw, 32.0);
+    let use_r = Rect::new(inner.x + bw + 10.0, by, bw, 32.0);
+    if ui.pill_button(wid("license.conflict.keep"), keep_r, "Keep Other", None, palette::SURFACE, palette::TEXT).clicked {
+        return Some(false);
+    }
+    if ui.pill_button(wid("license.conflict.use"), use_r, "Use Here", None, Color::rgba(0.35, 0.62, 1.0, 1.0), Color::white(1.0)).clicked {
+        return Some(true);
+    }
+    None
 }

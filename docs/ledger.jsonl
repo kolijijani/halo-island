@@ -208,3 +208,41 @@
 {"id": "add-sticky-scrollytelling-showcase-secti", "ev": "open", "title": "Add sticky scrollytelling showcase section to website", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795855303}
 {"id": "add-sticky-scrollytelling-showcase-secti", "ev": "doing", "owner": "ag", "branch": "ag/add-sticky-scrollytelling-showcase-secti", "who": "ag", "ts": 1795855357}
 {"id": "add-sticky-scrollytelling-showcase-secti", "ev": "done", "owner": "ag", "who": "ag", "commit": "44bc37c", "note": "Added 4-step sticky scrollytelling showcase section (Island, Media, Focus, Dock) to site/index.html", "ts": 1795855413}
+{"id": "auto-hide-dock-when-maximized-apps-open", "ev": "open", "title": "Auto-hide dock when maximized apps open", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795874268}
+{"id": "remove-icon-from-dock-when-app-closes", "ev": "open", "title": "Remove icon from dock when app closes", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795874268}
+{"id": "put-select-sound-output-next-to-sound-sl", "ev": "open", "title": "Put select sound output next to sound slider", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795874268}
+{"id": "make-screen-snip-button-functional", "ev": "open", "title": "Make screen snip button functional", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795874268}
+{"id": "safe-maximize-existing-windows-on-dock-s", "ev": "open", "title": "Safe maximize existing windows on dock start", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795874352}
+{"id": "middle-click-dock-icon-to-close-app", "ev": "open", "title": "Middle-click dock icon to close app", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795874352}
+{"id": "scroll-wheel-volume-control-on-dock-and-", "ev": "open", "title": "Scroll wheel volume control on dock and island", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795874352}
+{"id": "quick-window-switcher-peek-on-dock-hover", "ev": "open", "title": "Quick window switcher peek on dock hover", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795874352}
+{"id": "dock-recycle-bin-with-size-details-and-a", "ev": "open", "title": "Dock Recycle Bin with size details and actions", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795879694}
+{"id": "keep-hidden-tray-popup-open-on-right-cli", "ev": "open", "title": "Keep hidden tray popup open on right-click", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795879695}
+{"id": "dock-calendar-click-opens-calendar-from-", "ev": "open", "title": "Dock calendar click opens calendar from dock not island", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795879695}
+{"id": "auto-hide-island-after-dock-triggered-ex", "ev": "open", "title": "Auto-hide island after dock-triggered expand", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795879695}
+{"id": "blend-weather-background-app-system-stat", "ev": "open", "title": "Blend weather background app system status today into one pill", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795879695}
+{"id": "ensure-all-dock-items-and-buttons-are-fu", "ev": "open", "title": "Ensure all dock items and buttons are functional", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795879695}
+{"id": "blend-power-icons-shutdown-restart-sleep", "ev": "open", "title": "Blend power icons shutdown restart sleep lock with icon set", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795879695}
+{"id": "remove-auto-assigned-pinned-apps-keep-us", "ev": "open", "title": "Remove auto-assigned pinned apps keep user Windows pins", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795879695}
+{"id": "redesign-mini-handle-for-halo-island", "ev": "open", "title": "Redesign mini handle for Halo Island", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795879695}
+{"id": "fix-widget-not-appearing-on-desktop", "ev": "open", "title": "Fix widget not appearing on desktop", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795879695}
+{"id": "remove-halo-island-shelf-task-focus-sett", "ev": "open", "title": "Remove halo island shelf task focus settings icons from dock", "owner": "", "who": "ag", "ref": "", "note": "", "ts": 1795880073}
+{"id": "remove-halo-island-shelf-task-focus-sett", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Keep only Launchpad in ANCHOR_SLOTS", "ts": 1795881279}
+{"id": "remove-auto-assigned-pinned-apps-keep-us", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Read User Pinned TaskBar .lnk instead of hardcoded apps", "ts": 1795881279}
+{"id": "make-screen-snip-button-functional", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Add shell::open_system_uri for ms-screenclip:", "ts": 1795881279}
+{"id": "middle-click-dock-icon-to-close-app", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Handle WM_MBUTTONUP to post WM_CLOSE", "ts": 1795881279}
+{"id": "ensure-all-dock-items-and-buttons-are-fu", "ev": "done", "owner": "ag", "who": "ag", "commit": "3362807", "note": "Enable ms-settings/ms-availablenetworks/ms-actioncenter/RecycleBin via open_system_uri", "ts": 1795881279}
+{"id": "blend-weather-background-app-system-stat", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Unified single tray pill with subtle dividers, highlight on hover/active only", "ts": 1795881973}
+{"id": "dock-calendar-click-opens-calendar-from-", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Dock clock/date click toggles CcView::Calendar flyout", "ts": 1795881973}
+{"id": "auto-hide-island-after-dock-triggered-ex", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Add expand_from_dock with collapse grace timer", "ts": 1795881973}
+{"id": "blend-power-icons-shutdown-restart-sleep", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Use translucent circular tinted badges for power icons", "ts": 1795881973}
+{"id": "redesign-mini-handle-for-halo-island", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Slim mini handle to 28x4 DIP with 3 DIP gap", "ts": 1795881973}
+{"id": "put-select-sound-output-next-to-sound-sl", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Add Output pill next to volume slider opening ms-settings:sound", "ts": 1795881973}
+{"id": "scroll-wheel-volume-control-on-dock-and-", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Handle WM_MOUSEWHEEL on dock to adjust master volume", "ts": 1795881973}
+{"id": "quick-window-switcher-peek-on-dock-hover", "ev": "done", "owner": "ag", "who": "ag", "commit": "65d4c0f", "note": "Reduce dock hover preview delay to 180ms for snappier window peek/switcher", "ts": 1795881973}
+{"id": "auto-hide-dock-when-maximized-apps-open", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
+{"id": "safe-maximize-existing-windows-on-dock-s", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
+{"id": "remove-icon-from-dock-when-app-closes", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
+{"id": "dock-recycle-bin-with-size-details-and-a", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
+{"id": "keep-hidden-tray-popup-open-on-right-cli", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
+{"id": "fix-widget-not-appearing-on-desktop", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}

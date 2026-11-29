@@ -15,3 +15,9 @@ __pycache__/
 *.pyc
 /server/license-data
 *.pem
+
+_site.zip
+delivery/
+docs/WEBSITE-REDESIGN-PROMPT.md
+docs/prompts/
+mockups/

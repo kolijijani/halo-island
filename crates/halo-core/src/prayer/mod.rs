@@ -123,6 +123,115 @@ pub struct PlaceList {
     pub places: Vec<Place>,
 }
 
+/// True when `(lat, lng)` falls inside Malaysia (Peninsular, Sabah, Sarawak,
+/// Labuan), excluding Singapore and neighbouring Indonesian islands.
+pub fn is_in_malaysia(lat: f64, lng: f64) -> bool {
+    // Exclude Singapore island so southern Johor stays Malaysia and SG stays SG.
+    let in_singapore = (1.15..=1.472).contains(&lat) && (103.59..=104.09).contains(&lng);
+    if in_singapore {
+        return false;
+    }
+    // Peninsular Malaysia (east of Strait of Malacca, north of Singapore Strait).
+    let peninsular = (1.26..=6.80).contains(&lat)
+        && (99.60..=104.60).contains(&lng)
+        && lng >= (102.65 - (lat - 1.26) * 0.72).max(99.60);
+    // East Malaysia: Sarawak, Sabah, Labuan (north of Kalimantan border).
+    let sarawak = (0.85..=5.10).contains(&lat) && (109.50..=115.65).contains(&lng) && lat >= (0.85 + (lng - 109.50).max(0.0) * 0.42).min(3.5);
+    let sabah = (4.10..=7.40).contains(&lat) && (115.10..=119.35).contains(&lng);
+    peninsular || sarawak || sabah
+}
+
+/// Built-in Malaysian cities/JAKIM zones merged into `PlaceList` so Malaysia
+/// always resolves to a Malaysian place instead of neighbouring Indonesia/SG.
+const MALAYSIA_CITIES: &[(&str, &str, f64, f64)] = &[
+    ("my-kuala-lumpur", "Kuala Lumpur, Malaysia", 3.1390, 101.6869),
+    ("my-putrajaya", "Putrajaya, Malaysia", 2.9264, 101.6964),
+    ("my-shah-alam", "Shah Alam, Malaysia", 3.0733, 101.5185),
+    ("my-petaling-jaya", "Petaling Jaya, Malaysia", 3.1073, 101.6067),
+    ("my-subang-jaya", "Subang Jaya, Malaysia", 3.0565, 101.5851),
+    ("my-klang", "Klang, Malaysia", 3.0449, 101.4456),
+    ("my-kajang", "Kajang, Malaysia", 2.9935, 101.7874),
+    ("my-bangi", "Bangi, Malaysia", 2.9264, 101.7717),
+    ("my-puchong", "Puchong, Malaysia", 3.0327, 101.6168),
+    ("my-cheras", "Cheras, Malaysia", 3.0738, 101.7510),
+    ("my-hulu-langat", "Hulu Langat, Malaysia", 3.1137, 101.8142),
+    ("my-cyberjaya", "Cyberjaya, Malaysia", 2.9213, 101.6559),
+    ("my-sepang", "Sepang, Malaysia", 2.6914, 101.7498),
+    ("my-rawang", "Rawang, Malaysia", 3.3213, 101.5767),
+    ("my-seremban", "Seremban, Malaysia", 2.7297, 101.9381),
+    ("my-port-dickson", "Port Dickson, Malaysia", 2.5225, 101.7963),
+    ("my-melaka", "Melaka, Malaysia", 2.1896, 102.2501),
+    ("my-muar", "Muar, Malaysia", 2.0442, 102.5689),
+    ("my-batu-pahat", "Batu Pahat, Malaysia", 1.8548, 102.9325),
+    ("my-kluang", "Kluang, Malaysia", 2.0301, 103.3185),
+    ("my-segamat", "Segamat, Malaysia", 2.5148, 102.8158),
+    ("my-johor-bahru", "Johor Bahru, Malaysia", 1.4927, 103.7414),
+    ("my-pasir-gudang", "Pasir Gudang, Malaysia", 1.4703, 103.9030),
+    ("my-kulai", "Kulai, Malaysia", 1.6561, 103.6032),
+    ("my-kota-tinggi", "Kota Tinggi, Malaysia", 1.7381, 103.8999),
+    ("my-mersing", "Mersing, Malaysia", 2.4312, 103.8405),
+    ("my-ipoh", "Ipoh, Malaysia", 4.5975, 101.0901),
+    ("my-taiping", "Taiping, Malaysia", 4.8500, 100.7333),
+    ("my-teluk-intan", "Teluk Intan, Malaysia", 4.0224, 101.0213),
+    ("my-george-town", "George Town, Malaysia", 5.4141, 100.3288),
+    ("my-butterworth", "Butterworth, Malaysia", 5.3991, 100.3638),
+    ("my-alor-setar", "Alor Setar, Malaysia", 6.1248, 100.3678),
+    ("my-sungai-petani", "Sungai Petani, Malaysia", 5.6470, 100.4877),
+    ("my-langkawi", "Langkawi, Malaysia", 6.3500, 99.8000),
+    ("my-kangar", "Kangar, Malaysia", 6.4414, 100.1986),
+    ("my-kota-bharu", "Kota Bharu, Malaysia", 6.1254, 102.2381),
+    ("my-kuala-terengganu", "Kuala Terengganu, Malaysia", 5.3296, 103.1370),
+    ("my-kemaman", "Kemaman, Malaysia", 4.2333, 103.4167),
+    ("my-kuantan", "Kuantan, Malaysia", 3.8077, 103.3260),
+    ("my-temerloh", "Temerloh, Malaysia", 3.4506, 102.4176),
+    ("my-bentong", "Bentong, Malaysia", 3.5223, 101.9087),
+    ("my-kuching", "Kuching, Malaysia", 1.5533, 110.3592),
+    ("my-sibu", "Sibu, Malaysia", 2.2873, 111.8305),
+    ("my-bintulu", "Bintulu, Malaysia", 3.1667, 113.0333),
+    ("my-miri", "Miri, Malaysia", 4.3995, 113.9914),
+    ("my-kota-kinabalu", "Kota Kinabalu, Malaysia", 5.9804, 116.0735),
+    ("my-sandakan", "Sandakan, Malaysia", 5.8402, 118.1179),
+    ("my-tawau", "Tawau, Malaysia", 4.2446, 117.8912),
+    ("my-lahad-datu", "Lahad Datu, Malaysia", 5.0268, 118.3270),
+    ("my-labuan", "Labuan, Malaysia", 5.2831, 115.2308),
+];
+
+pub fn malaysia_places() -> Vec<Place> {
+    MALAYSIA_CITIES
+        .iter()
+        .map(|&(id, label, lat, lng)| Place {
+            id: id.into(),
+            label: label.into(),
+            kind: "my".into(),
+            prov: "Malaysia".into(),
+            lat,
+            lng,
+            tz: "Asia/Kuala_Lumpur".into(),
+            h0: default_h0(),
+            subuh_angle: default_subuh_angle(),
+            isya_angle: default_isya_angle(),
+            method: Method::JAKIM,
+            hanafi: false,
+            clock: None,
+            world_lines: None,
+        })
+        .collect()
+}
+
+/// Nearest built-in Malaysian city when `(lat, lng)` is inside Malaysia.
+pub fn nearest_malaysia_city(lat: f64, lng: f64) -> Option<(Place, f64)> {
+    if !is_in_malaysia(lat, lng) {
+        return None;
+    }
+    malaysia_places()
+        .into_iter()
+        .map(|p| {
+            let km = distance_km(lat, lng, p.lat, p.lng);
+            (p, km)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
 impl PlaceList {
     pub fn parse(json: &str) -> Result<PlaceList, String> {
         serde_json::from_str(json).map_err(|e| format!("place list: {e}"))
@@ -192,8 +301,18 @@ pub fn search(list: &PlaceList, world: Option<&World>, query: &str, limit: usize
 /// The place nearest a point in the add-on's list or the world's squares
 /// around it ([`world::files_near`]), and how far it is (km).
 pub fn nearest(list: &PlaceList, squares: &[&World], lat: f64, lng: f64) -> Option<(Place, f64)> {
+    let in_my = is_in_malaysia(lat, lng);
     let ours = list.nearest(lat, lng).map(|(p, km)| (p.clone(), km));
-    let theirs = squares.iter().filter_map(|w| w.nearest(lat, lng));
+    let theirs = squares
+        .iter()
+        .filter_map(|w| w.nearest(lat, lng))
+        .filter(|(p, _)| !in_my || p.prov.eq_ignore_ascii_case("Malaysia") || p.tz == "Asia/Kuala_Lumpur")
+        .map(|(mut p, km)| {
+            if in_my && !p.label.to_ascii_lowercase().contains("malaysia") {
+                p.label = format!("{}, Malaysia", p.label);
+            }
+            (p, km)
+        });
     ours.into_iter().chain(theirs).min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
@@ -202,6 +321,8 @@ pub fn nearest(list: &PlaceList, squares: &[&World], lat: f64, lng: f64) -> Opti
 pub fn find(list: &PlaceList, world_lines: Option<&str>, id: &str) -> Option<Place> {
     if id.starts_with(world::ID_PREFIX) {
         World::parse(world_lines?.to_string()).ok()?.find(id)
+    } else if id.starts_with("my-") {
+        malaysia_places().into_iter().find(|p| p.id == id)
     } else {
         list.find(id).cloned()
     }
@@ -350,7 +471,7 @@ impl Clock {
 pub fn utc_offset_min(tz: &str) -> Option<i32> {
     match tz {
         "Asia/Jakarta" | "Asia/Pontianak" => Some(7 * 60),
-        "Asia/Makassar" => Some(8 * 60),
+        "Asia/Makassar" | "Asia/Kuala_Lumpur" | "Asia/Kuching" => Some(8 * 60),
         "Asia/Jayapura" => Some(9 * 60),
         "Asia/Riyadh" => Some(3 * 60),
         _ => None,

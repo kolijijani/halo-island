@@ -128,7 +128,11 @@ pub fn create_island_window() -> Result<HWND> {
 /// for the largest page, far wider and taller than the closed island)
 /// swallowed taps meant for the windows under it. Owned by the island, so
 /// it stays just above it whenever the island is raised.
-pub fn create_visual_window(island: HWND) -> Result<HWND> {
+/// Create a `Halo.Visual` DirectComposition companion window owned by `owner`.
+/// When `track_island` is true, records the handle in `VISUAL` so screen-capture
+/// exclusion (`exclude_from_capture`) covers the island's GPU surface; secondary
+/// surfaces (such as the bottom dock) pass `false` so they never overwrite it.
+pub fn create_owned_visual_window(owner: HWND, track_island: bool) -> Result<HWND> {
     let visual = unsafe {
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -139,17 +143,25 @@ pub fn create_visual_window(island: HWND) -> Result<HWND> {
             0,
             1,
             1,
-            island,
+            owner,
             None,
             GetModuleHandleW(None)?,
             None,
         )?
     };
-    VISUAL.with(|v| v.set(visual.0 as isize));
-    // It holds the pixels: out of capture too while an owner wants the island out.
-    if CAPTURE.with(|c| c.get().1) {
+    if track_island {
+        VISUAL.with(|v| v.set(visual.0 as isize));
+        if CAPTURE.with(|c| c.get().1) {
+            unsafe {
+                let _ = SetWindowDisplayAffinity(visual, WDA_EXCLUDEFROMCAPTURE);
+            }
+        }
+    } else {
+        let mut got = 0u32;
         unsafe {
-            let _ = SetWindowDisplayAffinity(visual, WDA_EXCLUDEFROMCAPTURE);
+            if GetWindowDisplayAffinity(owner, &mut got).is_ok() && got == WDA_EXCLUDEFROMCAPTURE.0 {
+                let _ = SetWindowDisplayAffinity(visual, WDA_EXCLUDEFROMCAPTURE);
+            }
         }
     }
     Ok(visual)
@@ -223,6 +235,21 @@ fn set_capture_excluded(hwnd: HWND, on: bool) -> bool {
     // Both, even when the first refuses.
     let island = set(hwnd);
     visual().map_or(true, set) && island
+}
+
+/// Leave a secondary window and its DirectComposition visual window out of
+/// screen capture (`on`), without touching the island's [`CaptureOwner`] mask.
+pub fn exclude_pair_from_capture(hwnd: HWND, visual: Option<HWND>, on: bool) -> bool {
+    let want = if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    let set = |h: HWND| unsafe {
+        if SetWindowDisplayAffinity(h, want).is_err() {
+            return false;
+        }
+        let mut got = 0u32;
+        GetWindowDisplayAffinity(h, &mut got).is_ok() && got == want.0
+    };
+    let ok = set(hwnd);
+    visual.map_or(true, set) && ok
 }
 
 /// Windows' build number (19041 = Windows 10 version 2004, the first that can
@@ -320,6 +347,12 @@ impl MonitorInfo {
     }
     pub fn center_x(&self) -> i32 {
         (self.rect.left + self.rect.right) / 2
+    }
+    /// Bottom edge available to a floating shelf: above a docked bottom taskbar
+    /// (`work.bottom < rect.bottom`), or the physical bottom edge when the
+    /// taskbar auto-hides or sits elsewhere.
+    pub fn bottom(&self) -> i32 {
+        self.work.bottom.min(self.rect.bottom)
     }
 }
 

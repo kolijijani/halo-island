@@ -4,7 +4,7 @@
 use crate::activities::{self, Mode};
 use crate::clock;
 use crate::commands::{Command, MediaCmd, NotifyCmd, HaloCmd, PairCmd, PhoneCmd, UsageCmd};
-use crate::events::{AppEvent, AppleMusicStatus, EventSink, HaloEvent, SendHwnd, WM_APP_APPBAR, WM_APP_EVENT, WM_APP_FRAME, WM_APP_TRAY};
+use crate::events::{AppEvent, AppleMusicStatus, EventSink, HaloEvent, SendHwnd, WM_APP_APPBAR, WM_APP_DOCK_CLICK, WM_APP_EVENT, WM_APP_FRAME, WM_APP_TRAY};
 use crate::gfx::{px_rect, px_union, scale_about, union_rect, Canvas, Gfx, HitMask};
 use crate::icons::Icon;
 use crate::island::{Geom, Island, SHOULDER};
@@ -33,7 +33,7 @@ use halo_core::pairdrop::{MeetEvent, PeerEvent};
 use halo_core::phonedrop::{Event as PhoneEvent, QrMatrix};
 use halo_core::prayer::{Due, PlaceList, Prayer, PrayerMoment};
 use halo_core::mascot::Pose;
-use halo_core::settings::{IdleStyle, PrayerSound, Settings, Theme};
+use halo_core::settings::{IdleStyle, NotchTheme, PrayerSound, Settings};
 use halo_core::settings::MonitorChoice;
 use halo_core::store::{load_json, save_json_atomic, LoadOutcome, Store};
 use std::cell::{Cell, RefCell};
@@ -69,6 +69,16 @@ const TIMER_PEEK: usize = 10;
 const TIMER_UPDATE: usize = 11;
 /// Halo's drink water reminder (`app_halo`), only while it's switched on.
 pub(crate) const TIMER_WATER: usize = 12;
+/// One-shot dock hover dwell before opening live DWM window preview (260 ms).
+const TIMER_DOCK_PREVIEW_OPEN: usize = 13;
+/// One-shot grace timer after mouse leaves dock/preview so cursor can cross gap (240 ms).
+const TIMER_DOCK_PREVIEW_CLOSE: usize = 14;
+/// One-shot auto-dismiss timer for the Screenshot Preview Pop-up (8 s, paused on hover).
+const TIMER_SCREENSHOT_DISMISS: usize = 15;
+const DOCK_PREVIEW_OPEN_MS: u32 = 180;
+const DOCK_PREVIEW_CLOSE_MS: u32 = 240;
+const SCREENSHOT_DISMISS_MS: u32 = 8_000;
+const SCREENSHOT_LEAVE_MS: u32 = 3_500;
 /// Show over games: how long the readout shows over a game, the least time
 /// between two peeks for a frame-rate drop, and Alt+Shift+F's id.
 const PEEK_S: f64 = 5.0;
@@ -106,6 +116,8 @@ thread_local! {
 pub enum Deferred {
     DragOut(Vec<String>),
     Menu(POINT),
+    /// Right-click context menu on the bottom dock (`(screen_pt, tucked, target)`).
+    DockMenu(POINT, bool, crate::dock::DockMenuTarget),
     /// The header's "…": the tabs that didn't fit, at the pointer.
     TabMenu(Vec<PageKind>),
 }
@@ -168,6 +180,30 @@ fn run(selftest_dir: Option<String>) -> Result<i32> {
     if let Err(e) = settings_host::register(settings_wndproc) {
         pwarn!("settings window: class not registered ({e})");
     }
+    if let Err(e) = crate::dock::register(dock_wndproc) {
+        pwarn!("dock window: class not registered ({e})");
+    }
+    if let Err(e) = crate::dock::register_stack(dock_stack_wndproc) {
+        pwarn!("dock stack window: class not registered ({e})");
+    }
+    if let Err(e) = crate::dock::register_flyout(dock_flyout_wndproc) {
+        pwarn!("dock flyout window: class not registered ({e})");
+    }
+    if let Err(e) = crate::dock::register_launchpad(dock_launchpad_wndproc) {
+        pwarn!("dock launchpad window: class not registered ({e})");
+    }
+    if let Err(e) = crate::dock_widgets::register_widgets(dock_widgets_wndproc) {
+        pwarn!("dock widgets window: class not registered ({e})");
+    }
+    if let Err(e) = crate::dock_genie::register() {
+        pwarn!("dock genie window: class not registered ({e})");
+    }
+    if let Err(e) = crate::dock_preview::register(dock_preview_wndproc) {
+        pwarn!("dock preview window: class not registered ({e})");
+    }
+    if let Err(e) = crate::screenshot_popup::register(screenshot_popup_wndproc) {
+        pwarn!("screenshot popup window: class not registered ({e})");
+    }
     let hwnd = window::create_island_window()?;
     let helper = window::create_helper_window()?;
     pinfo!("windows created");
@@ -198,11 +234,19 @@ fn run(selftest_dir: Option<String>) -> Result<i32> {
 
     let (tx, rx) = mpsc::channel();
     let sink = EventSink::new(tx, SendHwnd::new(hwnd));
+    let is_selftest = selftest_dir.is_some();
     let mut app = App::new(hwnd, helper, sink, rx, settings, store, selftest_dir, s_out.writable(), d_out.writable())?;
     app.st.ui.license = Some(license);
     app.st.ui.license_device = services::license::device();
     APP.with(|c| *c.borrow_mut() = Some(app));
     with_app(|app| app.start());
+    // Auto-open Quick Setup once on first run for brand-new users.
+    if s_out == LoadOutcome::Missing && !is_selftest {
+        with_app(|app| {
+            let mut deferred = Vec::new();
+            app.open_settings_window(Some(crate::settings_window::Section::QuickSetup), &mut deferred);
+        });
+    }
     pinfo!("started; entering message loop");
 
     let mut msg = MSG::default();
@@ -281,7 +325,7 @@ fn note_missed(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
             FRAME_MISSED.with(|f| f.set(true));
             true
         }
-        WM_APP_EVENT | WM_MOUSELEAVE | WM_TIMER | WM_LBUTTONUP | WM_APP_TRAY | WM_APP_APPBAR => {
+        WM_APP_EVENT | WM_MOUSELEAVE | WM_TIMER | WM_LBUTTONUP | WM_APP_TRAY | WM_APP_APPBAR | WM_APP_DOCK_CLICK => {
             MISSED.with(|m| {
                 let mut v = m.borrow_mut();
                 if v.len() < 64 && !(msg != WM_TIMER && v.iter().any(|x| x.0 == msg && x.1 == wp)) {
@@ -322,7 +366,7 @@ unsafe extern "system" fn helper_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         Some(None) => DefWindowProcW(hwnd, msg, wp, lp),
         // Helper messages are re-posted to the island window, which forwards
         // tray/appbar ids back to the helper handler.
-        None if matches!(msg, WM_APP_TRAY | WM_APP_APPBAR) => {
+        None if matches!(msg, WM_APP_TRAY | WM_APP_APPBAR | WM_APP_DOCK_CLICK) => {
             let _ = note_missed(msg, wp, lp);
             LRESULT(0)
         }
@@ -334,6 +378,104 @@ unsafe extern "system" fn helper_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
 unsafe extern "system" fn settings_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let mut deferred = Vec::new();
     let res = with_app(|app| app.handle_settings_window(hwnd, msg, wp, lp, &mut deferred));
+    for d in deferred {
+        run_deferred(d);
+    }
+    match res {
+        Some(Some(r)) => r,
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// The bottom dock window's messages (`dock`).
+unsafe extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let mut deferred = Vec::new();
+    let res = with_app(|app| app.handle_dock_window(hwnd, msg, wp, lp, &mut deferred));
+    for d in deferred {
+        run_deferred(d);
+    }
+    match res {
+        Some(Some(r)) => r,
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Low-level global mouse hook procedure to detect clicks outside dock popovers.
+/// Active only while a dock popover (Control Center flyout, stack, or launchpad) is open.
+unsafe extern "system" fn dock_ll_mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let msg = wp.0 as u32;
+        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN) {
+            let info = *(lp.0 as *const MSLLHOOKSTRUCT);
+            let pt = info.pt;
+            let outside = with_app(|app| {
+                if app.has_dock_popover_open() && !app.is_screen_point_in_dock_or_popovers(pt) {
+                    Some(app.helper)
+                } else {
+                    None
+                }
+            });
+            if let Some(Some(helper_hwnd)) = outside {
+                let _ = PostMessageW(helper_hwnd, WM_APP_DOCK_CLICK, WPARAM(0), LPARAM(((pt.y as isize) << 16) | (pt.x as u16 as isize)));
+            }
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+/// The bottom dock's transient Downloads stack popover messages (`dock`).
+unsafe extern "system" fn dock_stack_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let res = with_app(|app| app.handle_dock_stack_window(hwnd, msg, wp, lp));
+    match res {
+        Some(Some(r)) => r,
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// The bottom dock's transient System Tray Control Center popover messages (`dock`).
+unsafe extern "system" fn dock_flyout_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let res = with_app(|app| app.handle_dock_flyout_window(hwnd, msg, wp, lp));
+    match res {
+        Some(Some(r)) => r,
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// The bottom dock's transient Launchpad overlay messages (`dock`).
+unsafe extern "system" fn dock_launchpad_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let mut deferred = Vec::new();
+    let res = with_app(|app| app.handle_dock_launchpad_window(hwnd, msg, wp, lp, &mut deferred));
+    for d in deferred {
+        run_deferred(d);
+    }
+    match res {
+        Some(Some(r)) => r,
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// The bottom dock's transient live DWM window preview messages (`dock_preview`).
+unsafe extern "system" fn dock_preview_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let res = with_app(|app| app.handle_dock_preview_window(hwnd, msg, wp, lp));
+    match res {
+        Some(Some(r)) => r,
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// The floating Screenshot Preview Pop-up messages (`screenshot_popup`).
+unsafe extern "system" fn screenshot_popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let res = with_app(|app| app.handle_screenshot_popup_window(hwnd, msg, wp, lp));
+    match res {
+        Some(Some(r)) => r,
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// The desktop widgets messages (`dock_widgets`).
+unsafe extern "system" fn dock_widgets_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let mut deferred = Vec::new();
+    let res = with_app(|app| app.handle_dock_widgets_window(hwnd, msg, wp, lp, &mut deferred));
     for d in deferred {
         run_deferred(d);
     }
@@ -367,6 +509,17 @@ fn run_deferred(d: Deferred) {
                     app.on_menu(cmd);
                 }
             });
+        }
+        Deferred::DockMenu(pt, tucked, target) => {
+            let Some(helper) = with_app(|app| app.helper) else { return };
+            let cmd = crate::dock::show_menu(helper, pt, tucked, &target);
+            if let Some(cmd) = cmd {
+                let mut deferred = Vec::new();
+                with_app(|app| app.on_dock_menu(cmd, &mut deferred));
+                for d in deferred {
+                    run_deferred(d);
+                }
+            }
         }
         Deferred::TabMenu(tabs) => {
             let Some(helper) = with_app(|app| {
@@ -409,6 +562,45 @@ pub struct App {
     monitor: MonitorInfo,
     /// The Settings window, while it is open.
     settings_win: Option<SettingsWindow>,
+    /// Floating bottom dock shelf, alive only while `Settings::dock_enabled` is true.
+    dock: Option<crate::dock::Dock>,
+    /// Running-apps WinEvent watcher, alive only while the bottom dock is enabled.
+    dock_apps: Option<services::dock_apps::DockAppsWatcher>,
+    /// Transient Downloads stack popover, alive only while open.
+    dock_stack: Option<crate::dock::DockStack>,
+    /// Transient System Tray Control Center flyout, alive only while open.
+    dock_flyout: Option<crate::dock::DockControlCenter>,
+    /// Transient Launchpad searchable AppsFolder overlay, alive only while open.
+    dock_launchpad: Option<crate::dock::DockLaunchpad>,
+    /// Desktop 2x2 Liquid Glass widgets pinned to wallpaper.
+    dock_widgets: Option<crate::dock_widgets::DockWidgets>,
+    /// Transient 72-slice Genie overlay, alive only during a ~340 ms minimize/restore.
+    dock_genie: Option<crate::dock_genie::DockGenie>,
+    /// Deferred `DockAppsChanged` refresh held while `dock_genie` is animating so `EnumWindows` never stalls frames.
+    dock_apps_deferred: bool,
+    /// Transient live DWM window hover preview popover, alive only while hovering a running app.
+    dock_preview: Option<crate::dock_preview::DockPreview>,
+    /// App key waiting on `TIMER_DOCK_PREVIEW_OPEN`.
+    dock_preview_pending: Option<String>,
+    /// Transient floating Screenshot Preview Pop-up, alive for ~8 s after a clipboard image capture.
+    screenshot_popup: Option<crate::screenshot_popup::ScreenshotPopup>,
+    /// Last Windows clipboard sequence number shown in `screenshot_popup` (avoids duplicates).
+    last_clip_image_seq: u32,
+    /// Clipboard image arrived while `fullscreen_hidden` (e.g. `ScreenClippingHost` still closing); flush on exit.
+    pending_clip_image: bool,
+    /// Global low-level mouse hook, active ONLY while transient dock popovers (Flyout/Stack/Launchpad) are open.
+    dock_click_hook: Option<HHOOK>,
+    /// Original `WINDOWPLACEMENT`s of windows safely maximized on dock startup so they restore on disable/exit.
+    dock_saved_placements: Vec<(HWND, WINDOWPLACEMENT)>,
+    /// True when the island was expanded by clicking an item on the dock and the pointer hasn't hovered the island yet.
+    dock_expanded: bool,
+    wifi_connected: Option<bool>,
+    wifi_ssid: String,
+    wifi_internet: Option<bool>,
+    wifi_signal: Option<u8>,
+    wifi_security: String,
+    bt_name: String,
+    bt_battery: Option<u8>,
     clock: FrameClock,
     sink: EventSink,
     rx: Receiver<AppEvent>,
@@ -543,6 +735,10 @@ pub struct App {
     caps_listens: bool,
     /// Caps Lock as followed from raw input (`halo_core::popups::CapsLock`).
     caps: halo_core::popups::CapsLock,
+    /// First microphone mute report seeds state silently (no pop-up at start).
+    mic_known: bool,
+    /// Last display brightness reported by `WM_POWERBROADCAST` (None until seeded).
+    last_brightness: Option<f32>,
     /// Windows' Animation effects are off (Settings › Accessibility ›
     /// Visual effects): pop-ups and the island's morphs land at once.
     reduce_motion: bool,
@@ -683,14 +879,14 @@ impl App {
         st.now = clock::mono();
         st.local = clock::local_now();
         st.unix = clock::unix_now();
-        st.accent = theme_accent(st.settings.theme);
+        st.accent = theme_accent(st.settings.notch_theme);
         // Notifications only where Windows lets this copy read them (the Store copy).
         // Classic is Halo's light or dark pill, as Windows apps are set.
         st.app_light = services::apps_use_light_theme();
         st.notify_can = crate::autostart::packaged();
         let mode = Mode::Idle;
         let mut island = Island::new(activities::geom(&mode, &st));
-        island.set_floating(pill::on(st.settings.theme).then_some(pill::TOP_GAP));
+        island.set_floating(pill::on(st.settings.notch_type).then_some(pill::TOP_GAP));
         let clock = FrameClock::start(SendHwnd::new(hwnd), monitor.handle);
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         // Halo Island Recorder installed: the Record tab can show (one registry read).
@@ -716,6 +912,29 @@ impl App {
             prev_foreground: HWND::default(),
             monitor,
             settings_win: None,
+            dock: None,
+            dock_apps: None,
+            dock_stack: None,
+            dock_flyout: None,
+            dock_launchpad: None,
+            dock_widgets: None,
+            dock_genie: None,
+            dock_apps_deferred: false,
+            dock_preview: None,
+            dock_preview_pending: None,
+            screenshot_popup: None,
+            last_clip_image_seq: crate::services::clipboard::sequence_number(),
+            pending_clip_image: false,
+            dock_click_hook: None,
+            dock_saved_placements: Vec::new(),
+            dock_expanded: false,
+            wifi_connected: None,
+            wifi_ssid: String::new(),
+            wifi_internet: None,
+            wifi_signal: None,
+            wifi_security: String::new(),
+            bt_name: String::new(),
+            bt_battery: None,
             clock,
             sink,
             rx,
@@ -782,6 +1001,8 @@ impl App {
             mascot_listens: false,
             caps_listens: false,
             caps: Default::default(),
+            mic_known: false,
+            last_brightness: None,
             reduce_motion: crate::settings_host::animations_off(),
             locked: false,
             display_off: false,
@@ -819,6 +1040,7 @@ impl App {
                 s.set_pro(self.st.pro_on());
             }
             self.sync_top_watch();
+            self.sync_dock();
             self.st.paired = self.services.as_ref().map(|s| paired_phones(s.pairs())).unwrap_or_default();
             self.sync_pair_offer();
             if self.st.settings.system_history_on() {
@@ -853,7 +1075,9 @@ impl App {
         self.schedule_minute_timer();
         if let Some(t) = self.selftest.as_mut() {
             t.begin(&mut self.st);
-            unsafe { SetTimer(self.hwnd, TIMER_SELFTEST, 50, None) };
+            // 16 ms (~1 frame) avoids ~62.5 ms Windows timer quantization stalls
+            // between selftest settle steps without altering any scene check.
+            unsafe { SetTimer(self.hwnd, TIMER_SELFTEST, 16, None) };
         }
         self.request_frame();
     }
@@ -861,6 +1085,23 @@ impl App {
     fn shutdown(&mut self) -> i32 {
         self.save_now();
         self.settings_win = None;
+        crate::dock::set_system_taskbar_hidden(false);
+        services::dock_apps::restore_maximized_windows(&mut self.dock_saved_placements);
+        crate::dock_genie::set_system_min_animate(true);
+        self.dock = None;
+        self.dock_apps = None;
+        self.dock_stack = None;
+        self.dock_flyout = None;
+        self.dock_launchpad = None;
+        self.dock_widgets = None;
+        self.dock_genie = None;
+        self.dock_preview = None;
+        self.dock_preview_pending = None;
+        self.screenshot_popup = None;
+        if self.selftest.is_none() {
+            crate::screenshot_popup::set_system_snip_toast_suppressed(false);
+        }
+        self.sync_dock_click_hook();
         // Stops the frame count's trace session (it would outlive Halo).
         self.frames = None;
         self.set_peek_hotkey(false);
@@ -892,6 +1133,7 @@ impl App {
     }
 
     pub fn request_frame(&mut self) {
+        self.clock.set_divisor(1);
         self.clock.set_active(true);
     }
 
@@ -1220,6 +1462,7 @@ impl App {
                 self.input.mouse = Some(p);
                 if !self.hovering {
                     self.hovering = true;
+                    self.dock_expanded = false;
                     self.collapse_due = false;
                     unsafe {
                         let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
@@ -1380,9 +1623,28 @@ impl App {
                 self.request_frame();
                 Some(LRESULT(0))
             }
+            WM_MBUTTONUP => {
+                // Collapsed zero-expand gesture: middle-click toggles play/pause.
+                let p = self.mouse_dip(lp);
+                if !self.expanded && !self.over_shadow(p) && self.st.media.as_ref().is_some_and(|m| m.can_play_pause) {
+                    if let Some(svc) = self.services.as_ref() {
+                        svc.media_cmd(MediaCmd::PlayPause);
+                    }
+                    self.request_frame();
+                }
+                Some(LRESULT(0))
+            }
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as f32 / WHEEL_DELTA as f32;
-                self.input.wheel += delta;
+                if !self.expanded && self.hovering {
+                    // Collapsed zero-expand gesture: wheel adjusts master volume
+                    // directly (triggers the Volume HUD via Core Audio callback).
+                    if let Some(svc) = self.services.as_ref() {
+                        svc.adjust_volume(delta * 0.04);
+                    }
+                } else {
+                    self.input.wheel += delta;
+                }
                 self.request_frame();
                 Some(LRESULT(0))
             }
@@ -1421,8 +1683,41 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_KEYDOWN => {
+                let vk = VIRTUAL_KEY(wp.0 as u16);
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                if self.expanded && ctrl {
+                    if vk == VK_K {
+                        self.st.ui.quick_open = !self.st.ui.quick_open;
+                        self.st.ui.quick_query.clear();
+                        self.st.ui.quick_sel = 0;
+                        if self.st.ui.quick_open {
+                            self.focus_text();
+                            self.input.focused = Some(wid("quick.input"));
+                            self.input.caret = 0;
+                        } else {
+                            self.blur_text();
+                        }
+                        self.request_frame();
+                        return Some(LRESULT(0));
+                    }
+                    if vk == VK_TAB {
+                        let next = pages::step_tab(self.st.page, &self.st, !shift);
+                        self.set_page(next);
+                        self.request_frame();
+                        return Some(LRESULT(0));
+                    }
+                    if (0x31..=0x39).contains(&vk.0) {
+                        let idx = (vk.0 - 0x31) as usize;
+                        if let Some(&p) = pages::tabs(&self.st).get(idx) {
+                            self.set_page(p);
+                            self.request_frame();
+                        }
+                        return Some(LRESULT(0));
+                    }
+                }
                 if self.text_focus {
-                    let k = match VIRTUAL_KEY(wp.0 as u16) {
+                    let k = match vk {
                         VK_BACK => Some(KeyInput::Backspace),
                         VK_DELETE => Some(KeyInput::Delete),
                         VK_RETURN => Some(KeyInput::Enter),
@@ -1433,7 +1728,10 @@ impl App {
                         VK_DOWN => Some(KeyInput::Down),
                         VK_HOME => Some(KeyInput::Home),
                         VK_END => Some(KeyInput::End),
-                        VK_V if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
+                        VK_A if ctrl => Some(KeyInput::SelectAll),
+                        VK_C if ctrl => Some(KeyInput::Copy),
+                        VK_X if ctrl => Some(KeyInput::Cut),
+                        VK_V if ctrl => {
                             if let Some(text) = services::clipboard::read_text(self.hwnd) {
                                 for c in text.chars().filter(|c| !c.is_control()) {
                                     self.input.keys.push(KeyInput::Char(c));
@@ -1469,13 +1767,14 @@ impl App {
                     // Classic follows Windows' light and dark mode.
                     self.st.app_light = self.glass.app_light;
                 }
-                if msg == WM_SETTINGCHANGE && self.st.settings.theme == Theme::Glass {
-                    self.st.accent = theme_accent(Theme::Glass);
-                } else if msg == WM_SETTINGCHANGE && !face::on(self.st.settings.theme) && self.st.settings.theme != Theme::Diorama {
+                if msg == WM_SETTINGCHANGE && self.st.settings.notch_theme == NotchTheme::Glass {
+                    self.st.accent = theme_accent(NotchTheme::Glass);
+                } else if msg == WM_SETTINGCHANGE && !face::on(self.st.settings.notch_theme) && self.st.settings.notch_theme != NotchTheme::Diorama {
                     if let Some(a) = services::system_accent() {
                         self.st.accent = a;
                     }
                 }
+                self.sync_dock_tray();
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
@@ -1495,6 +1794,9 @@ impl App {
             self.try_add_tray();
             if let Some(s) = self.services.as_ref() {
                 s.on_taskbar_created();
+            }
+            if self.dock.is_some() && self.st.settings.dock_hide_taskbar && !self.in_selftest {
+                crate::dock::set_system_taskbar_hidden(true);
             }
             // A restarted Explorer puts its taskbar at the top of the topmost band.
             self.start_raises();
@@ -1531,9 +1833,21 @@ impl App {
                 }
                 Some(LRESULT(0))
             }
+            WM_APP_DOCK_CLICK => {
+                let x = (lp.0 & 0xffff) as i16 as i32;
+                let y = ((lp.0 >> 16) & 0xffff) as i16 as i32;
+                self.on_dock_outside_click(POINT { x, y });
+                Some(LRESULT(0))
+            }
             WM_POWERBROADCAST => {
                 if let Some(on) = services::power::display_state_change(wp, lp) {
                     self.display_off = !on;
+                }
+                if let Some(level) = services::power::brightness_change(wp, lp) {
+                    if let Some(f) = self.dock_flyout.as_mut() {
+                        f.set_brightness_pct((level.clamp(0.0, 1.0) * 100.0).round() as u8);
+                    }
+                    self.on_event(AppEvent::Brightness { level });
                 }
                 let p = services::power::query();
                 self.on_event(AppEvent::Power(p));
@@ -1576,6 +1890,8 @@ impl App {
             }
             WM_QUERYENDSESSION => Some(LRESULT(1)),
             WM_ENDSESSION => {
+                crate::dock::set_system_taskbar_hidden(false);
+                services::dock_apps::restore_maximized_windows(&mut self.dock_saved_placements);
                 self.save_now();
                 // Windows ends Halo without shutdown(): stop the frame count's
                 // trace session now, or it would outlive the sign-in.
@@ -1646,6 +1962,7 @@ impl App {
             let now = self.st.now;
             let Some(w) = self.settings_win.as_mut() else { return };
             let before = w.view.section;
+            let notice_before = self.st.notice.as_ref().map(|n| n.until);
             let out = w.paint(&mut self.st, now, None, false);
             let after = w.view.section;
             if out.close {
@@ -1656,9 +1973,12 @@ impl App {
             if after != before && after == Section::Addons {
                 self.halo_account(HaloCmd::CheckPro);
             }
+            let notice_added = self.st.notice.as_ref().map(|n| n.until) != notice_before && self.st.notice.is_some();
             let ran = !self.st.cmds.is_empty();
             if ran {
                 self.run_commands(deferred);
+                self.request_frame();
+            } else if notice_added {
                 self.request_frame();
             }
             let dirty = self.settings_win.as_ref().is_some_and(|w| w.view.dirty);
@@ -1692,6 +2012,1769 @@ impl App {
     /// ticking at the display's rate until it has arrived.
     fn settings_moving(&self) -> bool {
         self.settings_win.as_ref().is_some_and(|w| w.view.moving)
+    }
+
+    fn dock_look(&self) -> &'static halo_core::look::Look {
+        match self.st.settings.dock_theme {
+            halo_core::settings::DockThemeMode::LiquidGlass => halo_core::look::glass(self.st.app_light),
+            halo_core::settings::DockThemeMode::Classic => &halo_core::look::CLASSIC,
+            halo_core::settings::DockThemeMode::FollowIsland => {
+                if self.st.settings.notch_theme == NotchTheme::Glass {
+                    halo_core::look::glass(self.st.app_light)
+                } else {
+                    pill::look(&self.st, false)
+                }
+            }
+        }
+    }
+
+    fn dock_config(&self) -> crate::dock::DockConfig {
+        let s = &self.st.settings;
+        crate::dock::DockConfig {
+            icon_size: s.dock_icon_size,
+            glass_material: s.dock_glass_material,
+            badge_mode: s.dock_badge_mode,
+            magnification: s.dock_magnification,
+            bottom_most: s.dock_bottom_most,
+            show_apps: s.dock_show_apps,
+            show_downloads: s.dock_show_downloads,
+            show_tray: s.dock_show_tray,
+        }
+    }
+
+    /// Create or destroy the bottom dock window to match `Settings::dock_enabled` + Halo Pro.
+    fn sync_dock(&mut self) {
+        if crate::dock::dock_allowed(self.st.settings.dock_enabled, self.st.pro_on(), self.in_selftest) {
+            let look = self.dock_look();
+            let cfg = self.dock_config();
+            let hide_tb = self.st.settings.dock_hide_taskbar;
+            crate::dock::set_system_taskbar_hidden(hide_tb);
+            if self.dock.is_none() {
+                if hide_tb && !self.in_selftest && self.selftest.is_none() {
+                    let self_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+                    self.dock_saved_placements =
+                        services::dock_apps::maximize_existing_windows_on_monitor(self.monitor.handle, self_pid);
+                }
+                let shared = self.gfx.d3d_handles();
+                match crate::dock::Dock::with_look(&self.monitor, look, shared) {
+                    Ok(mut d) => {
+                        d.set_config(&self.monitor, cfg);
+                        d.set_fullscreen_hidden(self.fullscreen_hidden);
+                        let mut watcher = services::dock_apps::DockAppsWatcher::start(self.sink.clone());
+                        d.set_apps(watcher.refresh_with_pinned_and_recent(
+                            &self.st.settings.dock_pinned,
+                            &mut self.st.settings.dock_recent,
+                        ));
+                        d.set_tray(self.dock_tray_state());
+                        crate::dock_genie::set_system_min_animate(false);
+                        pinfo!("dock: enabled");
+                        self.dock = Some(d);
+                        self.dock_apps = Some(watcher);
+                        self.sync_dock_autohide(true);
+                        self.request_frame();
+                    }
+                    Err(e) => pwarn!("dock: couldn't create window ({e})"),
+                }
+            } else {
+                if !hide_tb && !self.dock_saved_placements.is_empty() {
+                    services::dock_apps::restore_maximized_windows(&mut self.dock_saved_placements);
+                }
+                if let Some(d) = self.dock.as_mut() {
+                    let mut changed = d.set_config(&self.monitor, cfg);
+                    if let Some(w) = self.dock_apps.as_mut() {
+                        changed |= d.set_apps(w.refresh_with_pinned_and_recent(
+                            &self.st.settings.dock_pinned,
+                            &mut self.st.settings.dock_recent,
+                        ));
+                    }
+                    if changed {
+                        self.request_frame();
+                    }
+                }
+                if !cfg.show_downloads
+                    && self.dock_stack.as_ref().is_some_and(|s| s.mode() == crate::dock::StackMode::Downloads)
+                {
+                    self.close_dock_stack_quiet();
+                }
+                if !cfg.show_tray {
+                    self.close_dock_flyout_quiet();
+                }
+                self.sync_dock_autohide(true);
+                self.sync_dock_tray();
+            }
+        } else {
+            crate::dock::set_system_taskbar_hidden(false);
+            services::dock_apps::restore_maximized_windows(&mut self.dock_saved_placements);
+            crate::dock_genie::set_system_min_animate(true);
+            self.dock_apps = None;
+            self.dock_stack = None;
+            self.dock_flyout = None;
+            self.dock_launchpad = None;
+            self.dock_genie = None;
+            self.close_dock_preview();
+            if self.dock.take().is_some() {
+                pinfo!("dock: disabled");
+            }
+        }
+        self.sync_dock_widgets();
+    }
+
+    fn sync_dock_autohide(&mut self, allow_refit: bool) {
+        if self.in_selftest || self.selftest.is_some() || self.locked || self.display_off {
+            return;
+        }
+        let instant = self.reduce_motion || self.st.power.saver;
+        let hide_tb = self.st.settings.dock_hide_taskbar;
+        let Some(d) = self.dock.as_mut() else { return };
+        let self_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+        let has_max =
+            services::dock_apps::has_maximized_window_on_monitor(self.monitor.handle, self_pid);
+        let transitioned = d.set_auto_tuck(has_max, instant);
+        if has_max && hide_tb && (allow_refit || transitioned) {
+            crate::dock::ensure_primary_work_area_full();
+            services::dock_apps::refit_maximized_windows_on_monitor(self.monitor.handle, self_pid);
+        }
+        if transitioned {
+            self.request_frame();
+        }
+    }
+
+    fn dock_tray_state(&self) -> crate::dock::DockTrayState {
+        let dl_pill = self.st.downloads.pill();
+        let weather = self.st.weather.last.as_ref().map(|(w, _)| w);
+        crate::dock::DockTrayState {
+            hour: self.st.local.hour,
+            minute: self.st.local.minute,
+            weekday: self.st.local.weekday(),
+            day: self.st.local.day,
+            month: self.st.local.month,
+            use_24h: self.st.settings.use_24h,
+            volume_pct: (self.st.volume.level.clamp(0.0, 1.0) * 100.0).round() as u8,
+            muted: self.st.volume.muted,
+            volume_known: self.st.volume.known,
+            has_battery: self.st.power.has_battery,
+            battery_pct: self.st.power.percent,
+            charging: self.st.power.charging,
+            on_ac: self.st.power.on_ac,
+            wifi_connected: self.wifi_connected,
+            weather_temp_c: weather.map(|w| w.temp_c.round() as i16),
+            weather_code: weather.map(|w| w.code),
+            tasks_open: self.st.store.tasks.open_count().min(u16::MAX as usize) as u16,
+            shelf_count: self.st.store.shelf.items.len().min(u16::MAX as usize) as u16,
+            downloads_active: dl_pill.as_ref().map_or(0, |p| p.count.min(u16::MAX as usize) as u16),
+            download_progress: dl_pill
+                .and_then(|p| p.fraction)
+                .map(|f| (f.clamp(0.0, 1.0) * 100.0).round() as u8),
+            focus_active: self.st.pomodoro.is_active(),
+        }
+    }
+
+    /// Push passive `AppState` and island theme changes to the dock and its System Tray Capsule;
+    /// rests while locked or display is off and marks dirty only on visible change.
+    fn dock_live_state(&self) -> crate::dock::DockLive {
+        crate::dock::DockLive {
+            ssid: self.wifi_ssid.clone(),
+            internet: self.wifi_internet,
+            wifi_signal: self.wifi_signal,
+            wifi_security: self.wifi_security.clone(),
+            bt_name: self.bt_name.clone(),
+            bt_battery: self.bt_battery,
+        }
+    }
+
+    fn dock_cc_extra(&self) -> crate::dock::DockCcExtra {
+        let mut ai_rows = Vec::new();
+        for (id, r) in &self.st.usage.readings {
+            if let Some(snap) = &r.snapshot {
+                let pct = snap
+                    .windows
+                    .first()
+                    .map(|w| (w.used.clamp(0.0, 1.0) * 100.0).round() as u8)
+                    .unwrap_or(0);
+                let detail = snap
+                    .windows
+                    .first()
+                    .map(|w| w.label.clone())
+                    .or_else(|| snap.plan.clone())
+                    .unwrap_or_else(|| "Active".to_string());
+                ai_rows.push(crate::dock::DockAiRow {
+                    name: id.name().to_string(),
+                    pct,
+                    detail,
+                });
+            }
+        }
+        let sys = self.st.system.latest.as_ref();
+        let cpu_pct = sys
+            .and_then(|r| r.cpu.as_ref())
+            .map(|c| (c.load.clamp(0.0, 1.0) * 100.0).round() as u8);
+        crate::dock::DockCcExtra {
+            saver: self.st.power.saver,
+            cpu_pct: cpu_pct.unwrap_or(0),
+            cpu_known: cpu_pct.is_some(),
+            power_w: sys.and_then(|r| {
+                r.power
+                    .as_ref()
+                    .map(|p| p.total_w)
+                    .or_else(|| r.cpu.as_ref().and_then(|c| c.power_w))
+            }),
+            battery_secs: services::power::battery_life_seconds(),
+            ai_rows,
+        }
+    }
+
+    fn sync_dock_tray(&mut self) {
+        if self.locked || self.display_off {
+            return;
+        }
+        let tray = self.dock_tray_state();
+        let live = self.dock_live_state();
+        let look = self.dock_look();
+        let extra = self.dock_cc_extra();
+        let mut changed = false;
+        if let Some(d) = self.dock.as_mut() {
+            changed |= d.set_tray(tray);
+            changed |= d.set_look(look);
+        }
+        if let Some(s) = self.dock_stack.as_mut() {
+            changed |= s.set_look(look);
+        }
+        if let Some(f) = self.dock_flyout.as_mut() {
+            changed |= f.set_tray(tray);
+            changed |= f.set_live(live);
+            changed |= f.set_extra(extra);
+            changed |= f.set_look(look);
+        }
+        if let Some(lp) = self.dock_launchpad.as_mut() {
+            changed |= lp.set_look(look);
+            changed |= lp.set_pinned(self.st.settings.dock_pinned.clone());
+        }
+        if let Some(p) = self.dock_preview.as_mut() {
+            changed |= p.set_look(look);
+        }
+        if let Some(sp) = self.screenshot_popup.as_mut() {
+            changed |= sp.set_look(look);
+        }
+        if changed {
+            self.request_frame();
+        }
+    }
+
+    fn cancel_dock_preview_timers(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DOCK_PREVIEW_OPEN);
+            let _ = KillTimer(self.hwnd, TIMER_DOCK_PREVIEW_CLOSE);
+        }
+    }
+
+    fn close_dock_preview(&mut self) {
+        self.cancel_dock_preview_timers();
+        self.dock_preview_pending = None;
+        if self.dock_preview.take().is_some() {
+            if let Some(d) = self.dock.as_mut() {
+                d.set_preview_open(false);
+            }
+            self.request_frame();
+        }
+    }
+
+    fn open_dock_preview_for(&mut self, app: &services::dock_apps::RunningApp, anchor: Rect) {
+        if self.locked
+            || self.display_off
+            || self.fullscreen_hidden
+            || self.selftest.is_some()
+            || self.dock_stack.is_some()
+            || self.dock_flyout.is_some()
+            || self.dock_launchpad.is_some()
+        {
+            self.close_dock_preview();
+            return;
+        }
+        let windows = crate::dock_preview::collect_preview_windows(app, |hwnd| {
+            self.dock.as_ref().and_then(|d| d.app_thumb(hwnd))
+        });
+        if windows.is_empty() {
+            self.close_dock_preview();
+            return;
+        }
+        if let Some(p) = self.dock_preview.as_mut() {
+            if p.update_windows(&self.monitor, app, windows, anchor) {
+                self.request_frame();
+                return;
+            }
+            self.close_dock_preview();
+            return;
+        }
+        let look = self.dock_look();
+        let shared = self.gfx.d3d_handles();
+        match crate::dock_preview::DockPreview::open(&self.monitor, app, windows, anchor, look, shared) {
+            Ok(p) => {
+                self.dock_preview = Some(p);
+                if let Some(d) = self.dock.as_mut() {
+                    d.set_preview_open(true);
+                }
+                self.request_frame();
+            }
+            Err(e) => pwarn!("dock preview: couldn't open ({e})"),
+        }
+    }
+
+    fn on_dock_hover_move(&mut self) {
+        let hovered = self.dock.as_ref().and_then(|d| d.hovered_running_app());
+        let blocked = self.dock_stack.is_some()
+            || self.dock_flyout.is_some()
+            || self.dock_launchpad.is_some()
+            || self.fullscreen_hidden
+            || self.locked
+            || self.display_off;
+        if blocked {
+            self.close_dock_preview();
+            return;
+        }
+        match hovered {
+            Some((app, anchor)) => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_DOCK_PREVIEW_CLOSE);
+                }
+                if let Some(p) = self.dock_preview.as_ref() {
+                    if p.app_key != app.key {
+                        // Slide across running dock apps switches immediately with zero delay.
+                        self.dock_preview_pending = None;
+                        unsafe {
+                            let _ = KillTimer(self.hwnd, TIMER_DOCK_PREVIEW_OPEN);
+                        }
+                        self.open_dock_preview_for(&app, anchor);
+                    }
+                } else if self.dock_preview_pending.as_deref() != Some(app.key.as_str()) {
+                    self.dock_preview_pending = Some(app.key);
+                    unsafe {
+                        let _ = SetTimer(self.hwnd, TIMER_DOCK_PREVIEW_OPEN, DOCK_PREVIEW_OPEN_MS, None);
+                    }
+                }
+            }
+            None => {
+                self.dock_preview_pending = None;
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_DOCK_PREVIEW_OPEN);
+                }
+                if self.dock_preview.is_some() {
+                    unsafe {
+                        let _ = SetTimer(self.hwnd, TIMER_DOCK_PREVIEW_CLOSE, DOCK_PREVIEW_CLOSE_MS, None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_dock_hover_leave(&mut self) {
+        self.dock_preview_pending = None;
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DOCK_PREVIEW_OPEN);
+        }
+        if self.dock_preview.is_some() {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_DOCK_PREVIEW_CLOSE, DOCK_PREVIEW_CLOSE_MS, None);
+            }
+        }
+    }
+
+    fn sync_dock_preview_apps(&mut self) {
+        let Some(key) = self.dock_preview.as_ref().map(|p| p.app_key.clone()) else {
+            return;
+        };
+        let Some((app, anchor)) = self.dock.as_ref().and_then(|d| d.running_app_by_key(&key)) else {
+            self.close_dock_preview();
+            return;
+        };
+        let windows = crate::dock_preview::collect_preview_windows(&app, |hwnd| {
+            self.dock.as_ref().and_then(|d| d.app_thumb(hwnd))
+        });
+        if windows.is_empty() {
+            self.close_dock_preview();
+            return;
+        }
+        if let Some(p) = self.dock_preview.as_mut() {
+            if !p.update_windows(&self.monitor, &app, windows, anchor) {
+                self.close_dock_preview();
+            } else {
+                self.request_frame();
+            }
+        }
+    }
+
+    fn can_animate_dock_flyout(&self) -> bool {
+        self.selftest.is_none()
+            && !self.reduce_motion
+            && !self.st.power.saver
+            && !self.locked
+            && !self.display_off
+            && !self.fullscreen_hidden
+    }
+
+    fn reveal_deferred_dock_flyouts(&mut self) {
+        if let Some(s) = self.dock_stack.as_mut() {
+            s.reveal();
+        }
+        if let Some(f) = self.dock_flyout.as_mut() {
+            f.reveal();
+        }
+        if let Some(lp) = self.dock_launchpad.as_mut() {
+            lp.reveal();
+        }
+    }
+
+    fn start_flyout_open_genie(&mut self, snap: Option<(crate::gfx::Image, RECT)>, icon_rect: Rect) {
+        let Some((img, win_rc)) = snap else {
+            self.reveal_deferred_dock_flyouts();
+            return;
+        };
+        let shared = self.gfx.d3d_handles();
+        match crate::dock_genie::DockGenie::start_flyout(
+            &self.monitor,
+            img,
+            win_rc,
+            icon_rect,
+            crate::dock_genie::GenieDir::Restore,
+            shared,
+        ) {
+            Ok(g) => self.dock_genie = Some(g),
+            Err(_) => self.reveal_deferred_dock_flyouts(),
+        }
+    }
+
+    fn start_flyout_close_genie(&mut self, snap: Option<(crate::gfx::Image, RECT)>, icon_rect: Option<Rect>) {
+        let (Some((img, win_rc)), Some(ir)) = (snap, icon_rect) else {
+            return;
+        };
+        let shared = self.gfx.d3d_handles();
+        if let Ok(g) = crate::dock_genie::DockGenie::start_flyout(
+            &self.monitor,
+            img,
+            win_rc,
+            ir,
+            crate::dock_genie::GenieDir::Minimize,
+            shared,
+        ) {
+            self.dock_genie = Some(g);
+        }
+    }
+
+    fn close_dock_stack(&mut self) {
+        self.close_dock_stack_with(true);
+    }
+
+    fn close_dock_stack_quiet(&mut self) {
+        self.close_dock_stack_with(false);
+    }
+
+    fn close_dock_stack_with(&mut self, animate: bool) {
+        if let Some(mut s) = self.dock_stack.take() {
+            let mode = s.mode();
+            let was_shown = s.is_shown();
+            let icon_rect = self.dock.as_ref().map(|d| d.stack_icon_screen_rect(mode));
+            let snap = (animate && was_shown && self.can_animate_dock_flyout())
+                .then(|| {
+                    let shared = self.gfx.d3d_handles();
+                    s.capture_snapshot(clock::mono(), shared)
+                })
+                .flatten();
+            drop(s);
+            if snap.is_some() {
+                self.start_flyout_close_genie(snap, icon_rect);
+            } else if !was_shown {
+                self.dock_genie = None;
+            }
+            if let Some(d) = self.dock.as_mut() {
+                d.set_stack_open(false);
+            }
+            self.sync_dock_click_hook();
+            self.request_frame();
+        }
+    }
+
+    fn close_dock_flyout(&mut self) {
+        self.close_dock_flyout_with(true);
+    }
+
+    fn close_dock_flyout_quiet(&mut self) {
+        self.close_dock_flyout_with(false);
+    }
+
+    fn close_dock_flyout_with(&mut self, animate: bool) {
+        if let Some(mut f) = self.dock_flyout.take() {
+            let view = f.view;
+            let was_shown = f.is_shown();
+            let icon_rect = self.dock.as_ref().map(|d| d.tray_flyout_icon_screen_rect(view));
+            let snap = (animate && was_shown && self.can_animate_dock_flyout())
+                .then(|| {
+                    let shared = self.gfx.d3d_handles();
+                    f.capture_snapshot(clock::mono(), shared)
+                })
+                .flatten();
+            drop(f);
+            if snap.is_some() {
+                self.start_flyout_close_genie(snap, icon_rect);
+            } else if !was_shown {
+                self.dock_genie = None;
+            }
+            if let Some(d) = self.dock.as_mut() {
+                d.set_ctrl_open(false);
+            }
+            self.sync_dock_click_hook();
+            self.request_frame();
+        }
+    }
+
+    fn close_dock_launchpad(&mut self) {
+        self.close_dock_launchpad_with(true);
+    }
+
+    fn close_dock_launchpad_quiet(&mut self) {
+        self.close_dock_launchpad_with(false);
+    }
+
+    fn close_dock_launchpad_with(&mut self, animate: bool) {
+        if let Some(mut lp) = self.dock_launchpad.take() {
+            let was_shown = lp.is_shown();
+            let icon_rect = self.dock.as_ref().map(|d| d.launchpad_icon_screen_rect());
+            let snap = (animate && was_shown && self.can_animate_dock_flyout())
+                .then(|| {
+                    let shared = self.gfx.d3d_handles();
+                    lp.capture_snapshot(clock::mono(), shared)
+                })
+                .flatten();
+            drop(lp);
+            if snap.is_some() {
+                self.start_flyout_close_genie(snap, icon_rect);
+            } else if !was_shown {
+                self.dock_genie = None;
+            }
+            if let Some(d) = self.dock.as_mut() {
+                d.set_launchpad_open(false);
+            }
+            self.sync_dock_click_hook();
+            self.request_frame();
+        }
+    }
+
+    fn close_dock_popovers(&mut self) {
+        self.close_dock_stack();
+        self.close_dock_flyout();
+        self.close_dock_launchpad();
+        self.close_dock_preview();
+        self.sync_dock_click_hook();
+    }
+
+    fn close_dock_popovers_quiet(&mut self) {
+        self.close_dock_stack_quiet();
+        self.close_dock_flyout_quiet();
+        self.close_dock_launchpad_quiet();
+        self.close_dock_preview();
+        self.sync_dock_click_hook();
+    }
+
+    fn open_dock_control_center(&mut self, anchor_rect: Rect, view: crate::dock::CcView) {
+        if view != crate::dock::CcView::Calendar {
+            let d = services::network::query_details();
+            self.wifi_connected = Some(d.connected);
+            if let Some(s) = d.ssid {
+                self.wifi_ssid = s;
+            } else if !d.connected {
+                self.wifi_ssid.clear();
+            }
+            self.wifi_internet = Some(d.internet);
+            self.wifi_signal = d.signal_pct;
+            self.wifi_security = d.security;
+        }
+        let look = self.dock_look();
+        let tray = self.dock_tray_state();
+        let live = self.dock_live_state();
+        let shared = self.gfx.d3d_handles();
+        match crate::dock::DockControlCenter::open(&self.monitor, anchor_rect, tray, live, look, shared.clone()) {
+            Ok(mut f) => {
+                let _ = f.set_extra(self.dock_cc_extra());
+                if view != crate::dock::CcView::Main {
+                    f.set_view(view);
+                }
+                let icon_rect = self
+                    .dock
+                    .as_ref()
+                    .map(|d| d.tray_flyout_icon_screen_rect(view))
+                    .unwrap_or(anchor_rect);
+                let animate = self.can_animate_dock_flyout();
+                let snap = if animate {
+                    f.set_defer_show(true);
+                    f.sync_glass(!self.fullscreen_on, &self.sink, self.monitor.handle, shared.clone());
+                    f.capture_snapshot(clock::mono(), shared)
+                } else {
+                    None
+                };
+                self.dock_flyout = Some(f);
+                if let Some(d) = self.dock.as_mut() {
+                    d.set_ctrl_open(true);
+                }
+                if animate {
+                    self.start_flyout_open_genie(snap, icon_rect);
+                }
+                self.sync_dock_click_hook();
+                self.request_frame();
+            }
+            Err(e) => pwarn!("dock control center: couldn't open ({e})"),
+        }
+    }
+
+    pub(crate) fn has_dock_popover_open(&self) -> bool {
+        self.dock_flyout.is_some() || self.dock_stack.is_some() || self.dock_launchpad.is_some()
+    }
+
+    fn is_our_foreground_window(&self) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return false;
+        }
+        fg == self.hwnd
+            || self.dock.as_ref().is_some_and(|d| d.hwnd == fg)
+            || self.dock_flyout.as_ref().is_some_and(|f| f.hwnd == fg)
+            || self.dock_stack.as_ref().is_some_and(|s| s.hwnd == fg)
+            || self.dock_launchpad.as_ref().is_some_and(|lp| lp.hwnd == fg)
+            || self.settings_win.as_ref().is_some_and(|w| w.hwnd == fg)
+    }
+
+    pub(crate) fn is_screen_point_in_dock_or_popovers(&self, pt: POINT) -> bool {
+        let in_hwnd = |hwnd: HWND| -> bool {
+            if hwnd.is_invalid() {
+                return false;
+            }
+            let mut rc = RECT::default();
+            unsafe {
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+                } else {
+                    false
+                }
+            }
+        };
+
+        if let Some(d) = self.dock.as_ref() {
+            if in_hwnd(d.hwnd) {
+                return true;
+            }
+        }
+        if let Some(f) = self.dock_flyout.as_ref() {
+            if in_hwnd(f.hwnd) {
+                return true;
+            }
+        }
+        if let Some(s) = self.dock_stack.as_ref() {
+            if in_hwnd(s.hwnd) {
+                return true;
+            }
+        }
+        if let Some(lp) = self.dock_launchpad.as_ref() {
+            if in_hwnd(lp.hwnd) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn on_dock_outside_click(&mut self, pt: POINT) {
+        if !self.has_dock_popover_open() {
+            return;
+        }
+        if self.is_screen_point_in_dock_or_popovers(pt) {
+            return;
+        }
+        if self.dock_flyout.as_mut().is_some_and(|f| f.owns_tray_popup_point(pt)) {
+            return;
+        }
+        self.close_dock_popovers();
+    }
+
+    fn sync_dock_click_hook(&mut self) {
+        let needed = self.has_dock_popover_open();
+        if needed && self.dock_click_hook.is_none() {
+            let hook = unsafe {
+                SetWindowsHookExW(
+                    WH_MOUSE_LL,
+                    Some(dock_ll_mouse_proc),
+                    None,
+                    0,
+                )
+            };
+            match hook {
+                Ok(h) => self.dock_click_hook = Some(h),
+                Err(e) => crate::pwarn!("dock outside click hook failed: {e}"),
+            }
+        } else if !needed {
+            if let Some(h) = self.dock_click_hook.take() {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+            }
+        }
+    }
+
+    fn refresh_dock_apps(&mut self) {
+        if self.locked || self.display_off {
+            return;
+        }
+        let prev_rec = self.st.settings.dock_recent.clone();
+        let mut changed = false;
+        if let (Some(d), Some(w)) = (self.dock.as_mut(), self.dock_apps.as_mut()) {
+            let apps = w.refresh_with_pinned_and_recent(
+                &self.st.settings.dock_pinned,
+                &mut self.st.settings.dock_recent,
+            );
+            changed = d.set_apps(apps) | d.refresh_trash_stats();
+        }
+        if self.st.settings.dock_recent != prev_rec {
+            self.save_settings();
+        }
+        self.sync_dock_autohide(true);
+        if changed {
+            self.request_frame();
+        }
+        self.sync_dock_preview_apps();
+    }
+
+    fn paint_dock_genie_if_needed(&mut self, dt: f32) {
+        if self.dock_genie.is_none() {
+            return;
+        }
+        let instant = self.reduce_motion || self.st.power.saver;
+        let shared = self.gfx.d3d_handles();
+        let mut finished = false;
+        if let Some(g) = self.dock_genie.as_mut() {
+            if instant || self.fullscreen_hidden || !g.tick_and_paint(dt, shared) {
+                finished = true;
+            }
+        }
+        if finished {
+            self.dock_genie = None;
+            self.reveal_deferred_dock_flyouts();
+            if std::mem::take(&mut self.dock_apps_deferred) {
+                self.refresh_dock_apps();
+            }
+        }
+    }
+
+    fn dock_moving(&self) -> bool {
+        self.dock.as_ref().is_some_and(|d| d.needs_frame())
+            || self.dock_stack.as_ref().is_some_and(|s| s.needs_frame())
+            || self.dock_flyout.as_ref().is_some_and(|f| f.needs_frame())
+            || self.dock_launchpad.as_ref().is_some_and(|lp| lp.needs_frame())
+            || self.dock_preview.as_ref().is_some_and(|p| p.needs_frame())
+            || self.screenshot_popup.as_ref().is_some_and(|sp| sp.needs_frame())
+            || self.dock_widgets.as_ref().is_some_and(|w| {
+                w.needs_frame() || (!self.locked && !self.display_off && !self.st.power.saver && w.has_live_lyrics())
+            })
+            || self.dock_genie.is_some()
+    }
+
+    fn paint_dock_if_needed(&mut self, now: f64, dt: f32, _deferred: &mut Vec<Deferred>) {
+        let shared = self.gfx.d3d_handles();
+        let copy_on = self.selftest.is_none()
+            && !self.locked
+            && !self.display_off
+            && !self.fullscreen_on
+            && !self.fullscreen_hidden;
+        if let Some(d) = self.dock.as_mut() {
+            d.sync_glass(copy_on, &self.sink, self.monitor.handle, shared.clone());
+        }
+        if let Some(s) = self.dock_stack.as_mut() {
+            s.sync_glass(copy_on, &self.sink, self.monitor.handle, shared.clone());
+        }
+        if let Some(f) = self.dock_flyout.as_mut() {
+            f.sync_glass(copy_on, &self.sink, self.monitor.handle, shared.clone());
+        }
+        if let Some(lp) = self.dock_launchpad.as_mut() {
+            lp.sync_glass(copy_on, &self.sink, self.monitor.handle, shared.clone());
+            lp.sync_catalog();
+        }
+        if !self.dock_moving() {
+            return;
+        }
+        let instant = self.reduce_motion || self.st.power.saver;
+        if let Some(d) = self.dock.as_mut() {
+            if d.needs_frame() {
+                d.paint(now, dt, instant, shared.clone());
+            }
+        }
+        if let Some(s) = self.dock_stack.as_mut() {
+            if s.needs_frame() {
+                s.paint(now, dt, shared.clone());
+            }
+        }
+        if let Some(f) = self.dock_flyout.as_mut() {
+            if f.needs_frame() {
+                f.paint(now, dt, shared.clone());
+            }
+        }
+        if let Some(lp) = self.dock_launchpad.as_mut() {
+            if lp.needs_frame() {
+                lp.paint(now, dt, shared.clone());
+            }
+        }
+        if let Some(p) = self.dock_preview.as_mut() {
+            if p.needs_frame() {
+                p.paint(shared.clone());
+            }
+        }
+        if let Some(sp) = self.screenshot_popup.as_mut() {
+            if sp.needs_frame() {
+                sp.paint(shared.clone());
+            }
+        }
+        let look = self.dock_look();
+        let live_widgets = self.dock_widgets.is_some().then(|| self.dock_widget_live_data());
+        if let Some(w) = self.dock_widgets.as_mut() {
+            if !self.locked && !self.display_off {
+                let mut changed = w.check_periodic_tick();
+                if let Some(live) = live_widgets {
+                    changed |= w.set_live_data(live);
+                }
+                if changed || w.needs_frame() {
+                    w.paint(&self.monitor, look);
+                }
+            }
+        }
+    }
+
+    fn handle_dock_window(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, deferred: &mut Vec<Deferred>) -> Option<LRESULT> {
+        let instant = self.reduce_motion || self.st.power.saver;
+        let (res, act) = self.dock.as_mut()?.handle_message(hwnd, msg, wp, lp, instant);
+        match msg {
+            WM_MOUSEMOVE => self.on_dock_hover_move(),
+            WM_MOUSELEAVE => self.on_dock_hover_leave(),
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN => self.close_dock_preview(),
+            _ => {}
+        }
+        match act {
+            crate::dock::DockAction::None => {}
+            crate::dock::DockAction::RequestFrame => self.request_frame(),
+            crate::dock::DockAction::OpenLaunchpad => {
+                self.close_dock_stack_quiet();
+                self.close_dock_flyout_quiet();
+                if self.dock_launchpad.is_some() {
+                    self.close_dock_launchpad();
+                } else {
+                    let look = self.dock_look();
+                    let shared = self.gfx.d3d_handles();
+                    let pinned = self.st.settings.dock_pinned.clone();
+                    match crate::dock::DockLaunchpad::open(&self.monitor, pinned, look, shared.clone()) {
+                        Ok(mut lp) => {
+                            let icon_rect = self
+                                .dock
+                                .as_ref()
+                                .map(|d| d.launchpad_icon_screen_rect())
+                                .unwrap_or(Rect::new(self.monitor.rect.left as f32 + 64.0, self.monitor.rect.bottom as f32 - 58.0, 44.0, 44.0));
+                            let animate = self.can_animate_dock_flyout();
+                            let snap = if animate {
+                                lp.set_defer_show(true);
+                                lp.sync_glass(!self.fullscreen_on, &self.sink, self.monitor.handle, shared.clone());
+                                lp.capture_snapshot(clock::mono(), shared)
+                            } else {
+                                None
+                            };
+                            self.dock_launchpad = Some(lp);
+                            if let Some(d) = self.dock.as_mut() {
+                                d.set_launchpad_open(true);
+                            }
+                            if animate {
+                                self.start_flyout_open_genie(snap, icon_rect);
+                            }
+                            self.sync_dock_click_hook();
+                            self.request_frame();
+                        }
+                        Err(e) => pwarn!("dock launchpad: couldn't open ({e})"),
+                    }
+                }
+            }
+            crate::dock::DockAction::ToggleIsland => {
+                self.close_dock_popovers();
+                if self.expanded {
+                    self.collapse();
+                } else {
+                    self.expand_from_dock();
+                }
+                self.request_frame();
+            }
+            crate::dock::DockAction::OpenPage(pk) => {
+                self.close_dock_popovers();
+                self.st.page = pk;
+                self.expand_from_dock();
+                self.request_frame();
+            }
+            crate::dock::DockAction::OpenSettings => {
+                self.close_dock_popovers();
+                self.collapse();
+                self.open_settings_window(Some(Section::Dock), deferred);
+            }
+            crate::dock::DockAction::ToggleAppWindow { hwnd: target, minimized, focused, icon_rect } => {
+                if (focused && !minimized) || minimized {
+                    self.close_dock_popovers_quiet();
+                    self.dock_genie = None;
+                } else {
+                    self.close_dock_popovers();
+                }
+                if focused && !minimized {
+                    // Clicking the already-focused app minimizes it with Genie and caches its window thumbnail + rect.
+                    services::dock_apps::suppress_minimize_genie(target);
+                    let mut started_genie = false;
+                    if let Some((img, win_rc)) = crate::dock_genie::capture_window(target) {
+                        if let Some(d) = self.dock.as_mut() {
+                            d.set_app_thumb_with_rect(target, img.clone(), win_rc);
+                        }
+                        if !instant {
+                            let shared = self.gfx.d3d_handles();
+                            if let Ok(g) = crate::dock_genie::DockGenie::start(
+                                &self.monitor,
+                                img,
+                                win_rc,
+                                icon_rect,
+                                crate::dock_genie::GenieDir::Minimize,
+                                shared,
+                            ) {
+                                self.dock_genie = Some(g.with_dwm_reenable(target));
+                                started_genie = true;
+                            }
+                        }
+                        self.request_frame();
+                    }
+                    if started_genie {
+                        crate::dock_genie::minimize_window_begin_no_dwm(target);
+                    } else {
+                        crate::dock_genie::minimize_window_no_dwm(target);
+                    }
+                } else if minimized {
+                    // Clicking a minimized app restores it with a single continuous Genie (real window stays
+                    // hidden until the Genie expansion lands, then cross-dissolves seamlessly).
+                    let cached_thumb = self.dock.as_ref().and_then(|d| d.app_thumb(target));
+                    let target_rc = self
+                        .dock
+                        .as_ref()
+                        .and_then(|d| d.app_thumb_rect(target))
+                        .or_else(|| crate::dock_genie::restored_window_rect(target));
+                    if !instant {
+                        if let (Some(img), Some(win_rc)) = (cached_thumb, target_rc) {
+                            let shared = self.gfx.d3d_handles();
+                            if let Ok(g) = crate::dock_genie::DockGenie::start(
+                                &self.monitor,
+                                img,
+                                win_rc,
+                                icon_rect,
+                                crate::dock_genie::GenieDir::Restore,
+                                shared,
+                            ) {
+                                self.dock_genie = Some(g.with_restore_target(target));
+                                self.request_frame();
+                                return res;
+                            }
+                        }
+                    }
+                    crate::dock_genie::restore_window_no_dwm(target);
+                } else {
+                    services::dock_apps::focus_window(target);
+                }
+            }
+            crate::dock::DockAction::LaunchPinnedApp(spec) => {
+                self.close_dock_popovers();
+                let instant = self.reduce_motion || self.st.power.saver;
+                if let Some(d) = self.dock.as_mut() {
+                    d.trigger_launch(&spec, instant);
+                }
+                self.request_frame();
+                crate::shell::open_dock_spec(&spec);
+            }
+            crate::dock::DockAction::ToggleDownloadsStack(icon_rect) => {
+                self.close_dock_flyout_quiet();
+                self.close_dock_launchpad_quiet();
+                if self.dock_stack.as_ref().is_some_and(|s| s.mode() == crate::dock::StackMode::Downloads) {
+                    self.close_dock_stack();
+                } else {
+                    self.close_dock_stack_quiet();
+                    let look = self.dock_look();
+                    let shared = self.gfx.d3d_handles();
+                    match crate::dock::DockStack::open(&self.monitor, icon_rect, look, shared.clone()) {
+                        Ok(mut s) => {
+                            let animate = self.can_animate_dock_flyout();
+                            let snap = if animate {
+                                s.set_defer_show(true);
+                                s.sync_glass(!self.fullscreen_on, &self.sink, self.monitor.handle, shared.clone());
+                                s.capture_snapshot(clock::mono(), shared)
+                            } else {
+                                None
+                            };
+                            self.dock_stack = Some(s);
+                            if let Some(d) = self.dock.as_mut() {
+                                d.set_stack_open(true);
+                            }
+                            if animate {
+                                self.start_flyout_open_genie(snap, icon_rect);
+                            }
+                            self.sync_dock_click_hook();
+                            self.request_frame();
+                        }
+                        Err(e) => pwarn!("dock stack: couldn't open ({e})"),
+                    }
+                }
+            }
+            crate::dock::DockAction::ToggleRecycleBinStack(icon_rect) => {
+                self.close_dock_flyout_quiet();
+                self.close_dock_launchpad_quiet();
+                if self.dock_stack.as_ref().is_some_and(|s| s.mode() == crate::dock::StackMode::RecycleBin) {
+                    self.close_dock_stack();
+                } else {
+                    self.close_dock_stack_quiet();
+                    let look = self.dock_look();
+                    let shared = self.gfx.d3d_handles();
+                    match crate::dock::DockStack::open_recycle_bin(&self.monitor, icon_rect, look, shared.clone()) {
+                        Ok(mut s) => {
+                            let animate = self.can_animate_dock_flyout();
+                            let snap = if animate {
+                                s.set_defer_show(true);
+                                s.sync_glass(!self.fullscreen_on, &self.sink, self.monitor.handle, shared.clone());
+                                s.capture_snapshot(clock::mono(), shared)
+                            } else {
+                                None
+                            };
+                            self.dock_stack = Some(s);
+                            if let Some(d) = self.dock.as_mut() {
+                                d.set_stack_open(true);
+                            }
+                            if animate {
+                                self.start_flyout_open_genie(snap, icon_rect);
+                            }
+                            self.sync_dock_click_hook();
+                            self.request_frame();
+                        }
+                        Err(e) => pwarn!("recycle bin stack: couldn't open ({e})"),
+                    }
+                }
+            }
+            crate::dock::DockAction::CloseAppWindow(target_hwnd) => {
+                self.close_dock_popovers();
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        target_hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            crate::dock::DockAction::AdjustVolume(delta) => {
+                if let Some(svc) = self.services.as_ref() {
+                    svc.adjust_volume(delta);
+                }
+            }
+            crate::dock::DockAction::ToggleControlCenter(anchor_rect) => {
+                self.close_dock_stack_quiet();
+                self.close_dock_launchpad_quiet();
+                if let Some(f) = self.dock_flyout.as_mut() {
+                    if f.view == crate::dock::CcView::Main {
+                        self.close_dock_flyout();
+                    } else {
+                        f.set_view(crate::dock::CcView::Main);
+                        self.request_frame();
+                    }
+                } else {
+                    self.open_dock_control_center(anchor_rect, crate::dock::CcView::Main);
+                }
+            }
+            crate::dock::DockAction::ToggleTray(anchor_rect) => {
+                self.close_dock_stack_quiet();
+                self.close_dock_launchpad_quiet();
+                if let Some(f) = self.dock_flyout.as_mut() {
+                    if f.view == crate::dock::CcView::Tray {
+                        self.close_dock_flyout();
+                    } else {
+                        f.set_view(crate::dock::CcView::Tray);
+                        self.request_frame();
+                    }
+                } else {
+                    self.open_dock_control_center(anchor_rect, crate::dock::CcView::Tray);
+                }
+            }
+            crate::dock::DockAction::ToggleCalendar(anchor_rect) => {
+                self.close_dock_stack_quiet();
+                self.close_dock_launchpad_quiet();
+                if let Some(f) = self.dock_flyout.as_mut() {
+                    if f.view == crate::dock::CcView::Calendar {
+                        self.close_dock_flyout();
+                    } else {
+                        f.set_view(crate::dock::CcView::Calendar);
+                        self.request_frame();
+                    }
+                } else {
+                    self.open_dock_control_center(anchor_rect, crate::dock::CcView::Calendar);
+                }
+            }
+            crate::dock::DockAction::ShowMenu(pt, tucked, target) => {
+                self.close_dock_popovers();
+                deferred.push(Deferred::DockMenu(pt, tucked, target));
+            }
+            crate::dock::DockAction::DropToShelf(paths) => {
+                self.close_dock_popovers();
+                let n = self.st.store.shelf.add_paths(&paths, self.st.unix);
+                for p in &paths {
+                    self.st.cmds.push(Command::LoadThumb(p.clone()));
+                }
+                self.st.save();
+                self.st.page = PageKind::Shelf;
+                self.expand_from_dock();
+                self.sync_dock_tray();
+                self.request_frame();
+                pinfo!("dock shelf drop: {n} new item(s)");
+            }
+            crate::dock::DockAction::DropToRecycleBin(paths) => {
+                self.close_dock_popovers();
+                crate::shell::recycle_files_and_notify(&paths, Some(self.sink.clone()));
+                self.request_frame();
+            }
+            crate::dock::DockAction::OpenFilesWithApp { hwnd: target, exe, files } => {
+                self.close_dock_popovers();
+                crate::shell::open_with_exe(exe.as_deref(), &files);
+                services::dock_apps::focus_window(target);
+            }
+            crate::dock::DockAction::ReorderPinned(new_order) => {
+                if !new_order.is_empty() && self.st.settings.dock_pinned != new_order {
+                    self.st.settings.dock_pinned = new_order;
+                    self.save_settings();
+                    if let Some(w) = self.settings_win.as_mut() {
+                        w.view.dirty = true;
+                        self.paint_settings(deferred);
+                    }
+                }
+                self.request_frame();
+            }
+            crate::dock::DockAction::RemovePinnedApp(spec) => {
+                let before = self.st.settings.clone();
+                self.st.settings.dock_pinned.retain(|p| !p.eq_ignore_ascii_case(&spec));
+                if self.st.settings.dock_pinned != before.dock_pinned {
+                    self.settings_changed(&before);
+                    self.save_settings();
+                    if let Some(w) = self.settings_win.as_mut() {
+                        w.view.dirty = true;
+                        self.paint_settings(deferred);
+                    }
+                }
+                self.request_frame();
+            }
+        }
+        res
+    }
+
+    fn handle_dock_stack_window(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let (res, act) = self.dock_stack.as_mut()?.handle_message(hwnd, msg, wp, lp);
+        match act {
+            crate::dock::StackAction::None => {}
+            crate::dock::StackAction::RequestFrame => self.request_frame(),
+            crate::dock::StackAction::OpenPath(path) => {
+                self.close_dock_stack();
+                crate::shell::open(&path);
+            }
+            crate::dock::StackAction::EmptyRecycleBin => {
+                self.close_dock_stack();
+                crate::shell::empty_recycle_bin_now(self.hwnd, Some(self.sink.clone()));
+            }
+            crate::dock::StackAction::OpenRecycleBin => {
+                self.close_dock_stack();
+                crate::shell::open_system_uri("shell:RecycleBinFolder");
+            }
+            crate::dock::StackAction::Close => self.close_dock_stack(),
+        }
+        res
+    }
+
+    pub(super) fn on_clipboard_image(&mut self) {
+        if self.locked || self.display_off || self.selftest.is_some() {
+            return;
+        }
+        if self.fullscreen_hidden {
+            self.pending_clip_image = true;
+            return;
+        }
+        self.pending_clip_image = false;
+        let seq = services::clipboard::sequence_number();
+        if seq != 0 && seq == self.last_clip_image_seq {
+            return;
+        }
+        let Some(img) = services::clipboard::read_image(self.helper) else {
+            return;
+        };
+        if img.width < 16 || img.height < 16 {
+            return;
+        }
+        self.last_clip_image_seq = seq;
+        let dock_on = self.st.settings.dock_enabled && self.dock.is_some();
+        if let Some(sp) = self.screenshot_popup.as_mut() {
+            sp.replace_image(&self.monitor, dock_on, img);
+        } else {
+            let look = self.dock_look();
+            let shared = self.gfx.d3d_handles();
+            match crate::screenshot_popup::ScreenshotPopup::open(&self.monitor, dock_on, img, look, shared) {
+                Ok(sp) => self.screenshot_popup = Some(sp),
+                Err(e) => {
+                    pwarn!("screenshot popup: couldn't open ({e})");
+                    return;
+                }
+            }
+        }
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_SCREENSHOT_DISMISS, SCREENSHOT_DISMISS_MS, None);
+        }
+        self.request_frame();
+    }
+
+    fn close_screenshot_popup(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_SCREENSHOT_DISMISS);
+        }
+        if self.screenshot_popup.take().is_some() {
+            self.request_frame();
+        }
+    }
+
+    fn save_screenshot_popup(&self) -> std::result::Result<std::path::PathBuf, String> {
+        let sp = self.screenshot_popup.as_ref().ok_or_else(|| "no screenshot".to_string())?;
+        let img = sp.image();
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let name = crate::screenshot_popup::format_filename(
+            st.wYear as i32,
+            st.wMonth as u32,
+            st.wDay as u32,
+            st.wHour as u32,
+            st.wMinute as u32,
+            st.wSecond as u32,
+        );
+        let dir = paths::screenshots_dir();
+        let mut path = dir.join(&name);
+        if path.exists() {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Halo");
+            for i in 1u32..=99 {
+                let cand = dir.join(format!("{stem}-{i}.png"));
+                if !cand.exists() {
+                    path = cand;
+                    break;
+                }
+            }
+        }
+        crate::png::save_rgba(&path, img.width, img.height, &img.rgba)?;
+        Ok(path)
+    }
+
+    fn handle_screenshot_popup_window(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let (res, act) = self.screenshot_popup.as_mut()?.handle_message(hwnd, msg, wp, lp);
+        match act {
+            crate::screenshot_popup::ShotAction::None => {}
+            crate::screenshot_popup::ShotAction::RequestFrame => self.request_frame(),
+            crate::screenshot_popup::ShotAction::MouseEnter => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_SCREENSHOT_DISMISS);
+                }
+                self.request_frame();
+            }
+            crate::screenshot_popup::ShotAction::MouseLeave => {
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_SCREENSHOT_DISMISS, SCREENSHOT_LEAVE_MS, None);
+                }
+                self.request_frame();
+            }
+            crate::screenshot_popup::ShotAction::Dismiss => {
+                self.close_screenshot_popup();
+            }
+            crate::screenshot_popup::ShotAction::Save => match self.save_screenshot_popup() {
+                Ok(path) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.close_screenshot_popup();
+                    self.st.notify(Icon::Camera, palette::GREEN, "Screenshot saved", name, 3.0, None);
+                    self.request_frame();
+                }
+                Err(e) => pwarn!("screenshot save failed: {e}"),
+            },
+            crate::screenshot_popup::ShotAction::PinShelf => match self.save_screenshot_popup() {
+                Ok(path) => {
+                    let path_str = path.to_string_lossy().into_owned();
+                    let n = self.st.store.shelf.add_paths(&[path_str], self.st.unix);
+                    self.save_now();
+                    self.close_screenshot_popup();
+                    self.st.notify(
+                        Icon::Camera,
+                        palette::BLUE,
+                        if n > 0 { "Pinned to Shelf" } else { "Already on Shelf" },
+                        "Saved to Pictures\\Screenshots",
+                        3.0,
+                        Some(NoticeAction::OpenPage(PageKind::Shelf)),
+                    );
+                    self.request_frame();
+                }
+                Err(e) => pwarn!("screenshot shelf pin failed: {e}"),
+            },
+            crate::screenshot_popup::ShotAction::Open => match self.save_screenshot_popup() {
+                Ok(path) => {
+                    let path_str = path.to_string_lossy().into_owned();
+                    self.close_screenshot_popup();
+                    crate::shell::open(&path_str);
+                }
+                Err(e) => pwarn!("screenshot open failed: {e}"),
+            },
+        }
+        res
+    }
+
+    fn handle_dock_preview_window(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let (res, act) = self.dock_preview.as_mut()?.handle_message(hwnd, msg, wp, lp);
+        match act {
+            crate::dock_preview::PreviewAction::None => {}
+            crate::dock_preview::PreviewAction::RequestFrame => self.request_frame(),
+            crate::dock_preview::PreviewAction::MouseEnter => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_DOCK_PREVIEW_CLOSE);
+                }
+                self.request_frame();
+            }
+            crate::dock_preview::PreviewAction::MouseLeave => {
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_DOCK_PREVIEW_CLOSE, DOCK_PREVIEW_CLOSE_MS, None);
+                }
+                self.request_frame();
+            }
+            crate::dock_preview::PreviewAction::FocusWindow { hwnd: target, minimized, icon_rect } => {
+                self.close_dock_preview();
+                self.dock_genie = None;
+                let instant = self.reduce_motion || self.st.power.saver;
+                if minimized {
+                    let cached_thumb = self.dock.as_ref().and_then(|d| d.app_thumb(target));
+                    let target_rc = self
+                        .dock
+                        .as_ref()
+                        .and_then(|d| d.app_thumb_rect(target))
+                        .or_else(|| crate::dock_genie::restored_window_rect(target));
+                    if !instant {
+                        if let (Some(img), Some(win_rc)) = (cached_thumb, target_rc) {
+                            let shared = self.gfx.d3d_handles();
+                            if let Ok(g) = crate::dock_genie::DockGenie::start(
+                                &self.monitor,
+                                img,
+                                win_rc,
+                                icon_rect,
+                                crate::dock_genie::GenieDir::Restore,
+                                shared,
+                            ) {
+                                self.dock_genie = Some(g.with_restore_target(target));
+                                self.request_frame();
+                                return res;
+                            }
+                        }
+                    }
+                    crate::dock_genie::restore_window_no_dwm(target);
+                } else {
+                    services::dock_apps::focus_window(target);
+                }
+            }
+            crate::dock_preview::PreviewAction::CloseWindow(target) => {
+                unsafe {
+                    let _ = PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                if let (Some(d), Some(w)) = (self.dock.as_mut(), self.dock_apps.as_mut()) {
+                    let apps = w.refresh_with_pinned_and_recent(
+                        &self.st.settings.dock_pinned,
+                        &mut self.st.settings.dock_recent,
+                    );
+                    let _ = d.set_apps(apps);
+                }
+                self.sync_dock_preview_apps();
+                self.request_frame();
+            }
+            crate::dock_preview::PreviewAction::Dismiss => self.close_dock_preview(),
+        }
+        res
+    }
+
+    fn handle_dock_flyout_window(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let (res, act) = self.dock_flyout.as_mut()?.handle_message(hwnd, msg, wp, lp);
+        match act {
+            crate::dock::FlyoutAction::None => {}
+            crate::dock::FlyoutAction::RequestFrame => self.request_frame(),
+            crate::dock::FlyoutAction::SetVolume(target) => {
+                let target = target.clamp(0.0, 1.0);
+                let cur = if self.st.volume.known { self.st.volume.level } else { 0.64 };
+                let delta = target - cur;
+                self.st.volume.level = target;
+                self.st.volume.muted = target <= 0.005;
+                self.st.volume.known = true;
+                if let Some(svc) = self.services.as_ref() {
+                    if delta.abs() > 0.003 {
+                        svc.adjust_volume(delta);
+                    }
+                }
+                self.sync_dock_tray();
+                self.request_frame();
+            }
+            crate::dock::FlyoutAction::SetBrightness(pct) => {
+                services::power::set_brightness_async(pct);
+                self.request_frame();
+            }
+            crate::dock::FlyoutAction::ToggleMute => {
+                let target = if self.st.volume.muted || self.st.volume.level <= 0.01 { 0.64 } else { 0.0 };
+                let cur = if self.st.volume.known { self.st.volume.level } else { 0.64 };
+                self.st.volume.level = target;
+                self.st.volume.muted = target <= 0.005;
+                self.st.volume.known = true;
+                if let Some(svc) = self.services.as_ref() {
+                    svc.adjust_volume(target - cur);
+                }
+                self.sync_dock_tray();
+                self.request_frame();
+            }
+            crate::dock::FlyoutAction::ToggleFocus => {
+                let now = clock::mono();
+                self.st.now = now;
+                if self.st.pomodoro.is_active() {
+                    self.st.pomodoro.reset();
+                } else {
+                    self.st.pomodoro.start(now);
+                }
+                self.sync_dock_tray();
+                self.request_frame();
+            }
+            crate::dock::FlyoutAction::OpenUri(uri) => {
+                self.close_dock_flyout();
+                crate::shell::open_system_uri(uri);
+            }
+            crate::dock::FlyoutAction::OpenSystemPage => {
+                self.close_dock_flyout();
+                self.st.page = PageKind::System;
+                self.expand_from_dock();
+                self.request_frame();
+            }
+            crate::dock::FlyoutAction::OpenAiPage => {
+                self.close_dock_flyout();
+                self.st.page = PageKind::Ai;
+                self.expand_from_dock();
+                self.request_frame();
+            }
+            crate::dock::FlyoutAction::Close => self.close_dock_flyout(),
+        }
+        res
+    }
+
+    fn handle_dock_launchpad_window(
+        &mut self,
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        deferred: &mut Vec<Deferred>,
+    ) -> Option<LRESULT> {
+        let (res, act) = self.dock_launchpad.as_mut()?.handle_message(hwnd, msg, wp, lp);
+        match act {
+            crate::dock::LaunchpadAction::None => {}
+            crate::dock::LaunchpadAction::RequestFrame => self.request_frame(),
+            crate::dock::LaunchpadAction::LaunchApp(spec) => {
+                self.close_dock_launchpad();
+                let instant = self.reduce_motion || self.st.power.saver;
+                if let Some(d) = self.dock.as_mut() {
+                    d.trigger_launch(&spec, instant);
+                }
+                self.request_frame();
+                crate::shell::open_dock_spec(&spec);
+            }
+            crate::dock::LaunchpadAction::TogglePin(spec) => {
+                let before = self.st.settings.clone();
+                if self.st.settings.dock_pinned.iter().any(|p| p.eq_ignore_ascii_case(&spec)) {
+                    self.st.settings.dock_pinned.retain(|p| !p.eq_ignore_ascii_case(&spec));
+                } else {
+                    self.st.settings.dock_pinned.push(spec);
+                }
+                self.settings_changed(&before);
+                self.save_settings();
+                if let Some(lp) = self.dock_launchpad.as_mut() {
+                    lp.set_pinned(self.st.settings.dock_pinned.clone());
+                }
+                if let Some(w) = self.settings_win.as_mut() {
+                    w.view.dirty = true;
+                    self.paint_settings(deferred);
+                }
+                self.request_frame();
+            }
+            crate::dock::LaunchpadAction::OpenSettings => {
+                self.close_dock_launchpad();
+                self.collapse();
+                self.open_settings_window(Some(Section::Dock), deferred);
+            }
+            crate::dock::LaunchpadAction::Close => self.close_dock_launchpad(),
+        }
+        res
+    }
+
+    fn dock_widget_live_data(&self) -> crate::dock_widgets::WidgetLiveData {
+        let fps = self.st.game.rate.map(|r| r.fps.round().max(0.0) as u32);
+        let game_name = self.st.game.app.clone().unwrap_or_default();
+
+        let (media_title, media_artist, media_playing, media_lyric_prev, media_lyric, media_lyric_next, media_lyric_frac, media_progress) =
+            if let Some(m) = self.st.media.as_ref() {
+                let pos = m.timeline.position_at(self.st.now);
+                let dur = m.timeline.duration_s.max(0.0);
+                let frac = if dur > 0.5 { (pos / dur) as f32 } else { 0.0 };
+                let (prev, cur, next, lfrac) = if self.st.lyrics.track_key == m.track_key {
+                    self.st
+                        .lyrics
+                        .lyrics
+                        .as_ref()
+                        .and_then(|l| {
+                            let shifted = pos
+                                + halo_core::nowplaying::lyrics_lead_s(&m.app_id)
+                                + self.st.settings.lyrics_offset_ms as f64 / 1000.0;
+                            let idx = l.line_index_at(shifted)?;
+                            let prev = idx.checked_sub(1).and_then(|i| l.lines.get(i)).map(|ln| ln.text.clone()).unwrap_or_default();
+                            let cur_ln = l.lines.get(idx)?;
+                            let next_ln = l.lines.get(idx + 1);
+                            let next = next_ln.map(|ln| ln.text.clone()).unwrap_or_default();
+                            let span = next_ln.map(|n| (n.time_s - cur_ln.time_s).max(0.5)).unwrap_or(4.0);
+                            let raw = ((shifted - cur_ln.time_s) / span).clamp(0.0, 1.0) as f32;
+                            // Quantize to 5% steps so PartialEq avoids redundant repaints
+                            let q = (raw * 20.0).round() / 20.0;
+                            Some((prev, cur_ln.text.clone(), next, q))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    (String::new(), String::new(), String::new(), 0.0)
+                };
+                (m.title.clone(), m.artist.clone(), m.is_playing(), prev, cur, next, lfrac, frac.clamp(0.0, 1.0))
+            } else {
+                (String::new(), String::new(), false, String::new(), String::new(), String::new(), 0.0, 0.0)
+            };
+
+        let (weather_temp_c, weather_desc, weather_city) =
+            if let Some((w, _)) = self.st.weather.last.as_ref() {
+                (
+                    Some(w.temp_c.round() as i16),
+                    halo_core::halo::weather_words(w.code).to_string(),
+                    self.st
+                        .weather_ip
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .map(|c| c.name.clone())
+                        .unwrap_or_default(),
+                )
+            } else {
+                (None, String::new(), String::new())
+            };
+
+        let focus_active = self.st.pomodoro.is_active();
+        let focus_secs = self.st.pomodoro.remaining(self.st.now).ceil().max(0.0) as u32;
+        let focus_frac = self.st.pomodoro.progress(self.st.now);
+        let focus_phase = format!("{:?}", self.st.pomodoro.phase).to_uppercase();
+
+        let tasks_open = self.st.store.tasks.open_count();
+        let tasks_preview: Vec<String> = self
+            .st
+            .store
+            .tasks
+            .tasks
+            .iter()
+            .filter(|t| !t.done)
+            .take(3)
+            .map(|t| t.text.clone())
+            .collect();
+
+        let (prayer_name, prayer_time, prayer_in, prayer_place) =
+            if let Some(m) = self
+                .st
+                .prayer_site()
+                .and_then(|s| halo_core::prayer::next_prayer(&s, self.st.prayer_now()))
+            {
+                let name = format!("{:?}", m.prayer);
+                let rem = (m.at - self.st.prayer_now()).max(0);
+                let now_day_secs =
+                    self.st.local.hour as i64 * 3600 + self.st.local.minute as i64 * 60 + self.st.local.second as i64;
+                let target_mins = (((now_day_secs + rem).rem_euclid(86400)) / 60) as u32;
+                let time = format!("{:02}:{:02}", target_mins / 60, target_mins % 60);
+                let in_str = if rem >= 3600 {
+                    format!("in {}h {:02}m", rem / 3600, (rem % 3600) / 60)
+                } else {
+                    format!("in {}m", (rem / 60).max(1))
+                };
+                let place = self
+                    .st
+                    .prayer
+                    .place
+                    .as_ref()
+                    .map(|p| p.label.clone())
+                    .unwrap_or_default();
+                (name, time, in_str, place)
+            } else {
+                (String::new(), String::new(), String::new(), String::new())
+            };
+
+        crate::dock_widgets::WidgetLiveData {
+            fps,
+            game_name,
+            media_title,
+            media_artist,
+            media_playing,
+            media_lyric_prev,
+            media_lyric,
+            media_lyric_next,
+            media_lyric_frac,
+            media_progress,
+            weather_temp_c,
+            weather_desc,
+            weather_city,
+            focus_active,
+            focus_phase,
+            focus_secs,
+            focus_frac,
+            tasks_open,
+            tasks_preview,
+            prayer_name,
+            prayer_time,
+            prayer_in,
+            prayer_place,
+        }
+    }
+
+    fn sync_dock_widgets(&mut self) {
+        let enabled = !self.in_selftest && self.st.settings.dock_widgets;
+
+        if enabled {
+            let look = self.dock_look();
+            if self.dock_widgets.is_none() {
+                let shared = self.gfx.d3d_handles();
+                let items = self.st.settings.dock_widget_items.clone();
+                let pos = self.st.settings.dock_widget_position.clone();
+                let off = self.st.settings.dock_widget_offset;
+                match crate::dock_widgets::DockWidgets::open(&self.monitor, items, pos, off, look, shared) {
+                    Ok(w) => {
+                        pinfo!("dock widgets: opened");
+                        self.dock_widgets = Some(w);
+                        self.request_frame();
+                    }
+                    Err(e) => pwarn!("dock widgets: couldn't open ({e})"),
+                }
+            } else if let Some(w) = self.dock_widgets.as_mut() {
+                let changed = w.set_items(self.st.settings.dock_widget_items.clone())
+                    | w.set_position_and_offset(&self.monitor, self.st.settings.dock_widget_position.clone(), self.st.settings.dock_widget_offset)
+                    | w.set_look(look);
+                if changed {
+                    self.request_frame();
+                }
+            }
+        } else if self.dock_widgets.take().is_some() {
+            pinfo!("dock widgets: closed");
+            self.request_frame();
+        }
+    }
+
+    fn handle_dock_widgets_window(
+        &mut self,
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        deferred: &mut Vec<Deferred>,
+    ) -> Option<LRESULT> {
+        let (res, act) = self.dock_widgets.as_mut()?.handle_message(hwnd, msg, wp, lp, &self.monitor);
+        if let Some(act) = act {
+            match act {
+                crate::dock_widgets::WidgetsAction::SaveLayout { items, position, offset } => {
+                    let before = self.st.settings.clone();
+                    self.st.settings.dock_widget_items = items;
+                    self.st.settings.dock_widget_position = position;
+                    self.st.settings.dock_widget_offset = offset;
+                    self.settings_changed(&before);
+                    self.save_settings();
+                    if let Some(w) = self.settings_win.as_mut() {
+                        w.view.dirty = true;
+                        self.paint_settings(deferred);
+                    }
+                    self.request_frame();
+                }
+                crate::dock_widgets::WidgetsAction::OpenSettings => {
+                    self.collapse();
+                    self.open_settings_window(Some(Section::Widgets), deferred);
+                }
+            }
+        }
+        res
+    }
+
+    fn on_dock_menu(&mut self, cmd: crate::dock::DockCmd, deferred: &mut Vec<Deferred>) {
+        let instant = self.reduce_motion || self.st.power.saver;
+        match cmd {
+            crate::dock::DockCmd::ToggleTuck => {
+                if let Some(d) = self.dock.as_mut() {
+                    d.toggle_tuck(instant);
+                }
+                self.request_frame();
+            }
+            crate::dock::DockCmd::OpenSettings => {
+                self.collapse();
+                self.open_settings_window(Some(Section::Dock), deferred);
+            }
+            crate::dock::DockCmd::DisableDock => {
+                if self.st.settings.dock_enabled {
+                    let before = self.st.settings.clone();
+                    self.st.settings.dock_enabled = false;
+                    self.settings_changed(&before);
+                    self.save_settings();
+                    if let Some(w) = self.settings_win.as_mut() {
+                        w.view.dirty = true;
+                        self.paint_settings(deferred);
+                    }
+                }
+            }
+            crate::dock::DockCmd::ActivateWindow(hwnd) => {
+                services::dock_apps::focus_window(hwnd);
+            }
+            crate::dock::DockCmd::LaunchApp(spec) => {
+                let instant = self.reduce_motion || self.st.power.saver;
+                if let Some(d) = self.dock.as_mut() {
+                    d.trigger_launch(&spec, instant);
+                }
+                self.request_frame();
+                crate::shell::open_dock_spec(&spec);
+            }
+            crate::dock::DockCmd::KeepInDock(spec) => {
+                if !self.st.settings.dock_pinned.iter().any(|p| p.eq_ignore_ascii_case(&spec)) {
+                    let before = self.st.settings.clone();
+                    self.st.settings.dock_pinned.push(spec);
+                    self.settings_changed(&before);
+                    self.save_settings();
+                    if let Some(w) = self.settings_win.as_mut() {
+                        w.view.dirty = true;
+                        self.paint_settings(deferred);
+                    }
+                }
+            }
+            crate::dock::DockCmd::RemoveFromDock(spec) => {
+                let before = self.st.settings.clone();
+                self.st.settings.dock_pinned.retain(|p| !p.eq_ignore_ascii_case(&spec));
+                if self.st.settings.dock_pinned != before.dock_pinned {
+                    self.settings_changed(&before);
+                    self.save_settings();
+                    if let Some(w) = self.settings_win.as_mut() {
+                        w.view.dirty = true;
+                        self.paint_settings(deferred);
+                    }
+                }
+            }
+            crate::dock::DockCmd::ShowInExplorer(path) => {
+                crate::shell::reveal(&path);
+            }
+            crate::dock::DockCmd::QuitApp(wins, primary) => {
+                services::dock_apps::close_windows(&wins, primary);
+            }
+            crate::dock::DockCmd::OpenRecycleBin => {
+                crate::shell::open_system_uri("shell:RecycleBinFolder");
+            }
+            crate::dock::DockCmd::EmptyRecycleBin => {
+                crate::shell::empty_recycle_bin(self.helper, Some(self.sink.clone()));
+            }
+        }
     }
 
     fn handle_settings_window(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, deferred: &mut Vec<Deferred>) -> Option<LRESULT> {
@@ -1755,6 +3838,11 @@ impl App {
                 self.paint_settings(deferred);
                 Some(LRESULT(0))
             }
+            WM_CAPTURECHANGED => {
+                w.view.input.down = false;
+                w.view.input.pressed_id = None;
+                Some(LRESULT(0))
+            }
             WM_MOUSEWHEEL => {
                 let raw = ((wp.0 >> 16) & 0xffff) as u16 as i16 as i32;
                 let delta = raw as f32 / WHEEL_DELTA as f32;
@@ -1810,6 +3898,9 @@ impl App {
                         VK_RIGHT => Some(KeyInput::Right),
                         VK_HOME => Some(KeyInput::Home),
                         VK_END => Some(KeyInput::End),
+                        VK_A if ctrl => Some(KeyInput::SelectAll),
+                        VK_C if ctrl => Some(KeyInput::Copy),
+                        VK_X if ctrl => Some(KeyInput::Cut),
                         VK_V if ctrl => {
                             for c in services::clipboard::read_text(hwnd).unwrap_or_default().chars().filter(|c| !c.is_control()) {
                                 w.view.input.keys.push(KeyInput::Char(c));
@@ -1820,6 +3911,12 @@ impl App {
                     };
                     w.view.input.keys.extend(k);
                     w.view.dirty = true;
+                    self.paint_settings(deferred);
+                    if let Some(t) = self.settings_win.as_mut().and_then(|w| w.view.input.copy_out.take()) {
+                        services::clipboard::set_text(self.helper, &t);
+                    }
+                } else if ctrl && wp.0 == b'F' as usize {
+                    w.view.focus_search();
                     self.paint_settings(deferred);
                 } else if wp.0 == VK_ESCAPE.0 as usize || (ctrl && wp.0 == b'W' as usize) {
                     self.close_settings_window();
@@ -1903,7 +4000,13 @@ impl App {
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_COLLAPSE);
                 }
-                if self.free_to_collapse() {
+                let dock_auto_close = self.dock_expanded
+                    && !self.hovering
+                    && !self.text_focus
+                    && !self.drag_hover
+                    && !self.menu_open
+                    && !self.phone_holds();
+                if self.free_to_collapse() || dock_auto_close {
                     self.collapse();
                 }
             }
@@ -1919,6 +4022,13 @@ impl App {
             TIMER_MINUTE => {
                 self.schedule_minute_timer();
                 self.close_idle_phone();
+                if !self.locked && !self.display_off && !self.st.power.saver {
+                    if let Some(w) = self.dock_widgets.as_mut() {
+                        w.sample_telemetry();
+                        w.mark_dirty();
+                        self.request_frame();
+                    }
+                }
                 // Settings › Halo Pro counts a trial down: a new minute, a new
                 // line, on the minute the island already keeps.
                 if let Some(w) = self.settings_win.as_mut().filter(|w| w.view.section == Section::HaloPro) {
@@ -1940,6 +4050,36 @@ impl App {
                 self.try_add_tray();
             }
             TIMER_WATER => self.water_due(),
+            TIMER_DOCK_PREVIEW_OPEN => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_DOCK_PREVIEW_OPEN);
+                }
+                let pending = self.dock_preview_pending.take();
+                if let (Some(key), Some((app, anchor))) =
+                    (pending, self.dock.as_ref().and_then(|d| d.hovered_running_app()))
+                {
+                    if app.key == key {
+                        self.open_dock_preview_for(&app, anchor);
+                    }
+                }
+            }
+            TIMER_DOCK_PREVIEW_CLOSE => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_DOCK_PREVIEW_CLOSE);
+                }
+                let mut pt = POINT::default();
+                let keep = unsafe { GetCursorPos(&mut pt).is_ok() }
+                    && self
+                        .dock_preview
+                        .as_ref()
+                        .is_some_and(|p| p.contains_screen_point_or_bridge(pt));
+                if !keep {
+                    self.close_dock_preview();
+                }
+            }
+            TIMER_SCREENSHOT_DISMISS => {
+                self.close_screenshot_popup();
+            }
             TIMER_UPDATE => {
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_UPDATE);
@@ -2221,11 +4361,17 @@ impl App {
         self.sync_halo();
         // Caps Lock's pop-up: the keyboard's raw input only while it is on.
         self.sync_raw_input();
+        if before.hud_mic != self.st.settings.hud_mic {
+            self.mic_known = false;
+            if let Some(svc) = self.services.as_ref() {
+                svc.set_mic_watch(self.st.settings.hud_mic);
+            }
+        }
         // Show over games and Hide in full-screen apps follow each other.
         self.st.settings.pair_game_stats(before);
         let now = &self.st.settings;
-        if before.theme != now.theme {
-            self.st.accent = theme_accent(now.theme);
+        if before.notch_theme != now.notch_theme {
+            self.st.accent = theme_accent(now.notch_theme);
         }
         if before.hide_in_fullscreen != now.hide_in_fullscreen {
             // Apply at once: show the island over the full-screen app, or hide it.
@@ -2234,6 +4380,30 @@ impl App {
         if before.step_aside != self.st.settings.step_aside && self.selftest.is_none() {
             // Step aside starts or stops watching the top of the screen.
             self.sync_top_watch();
+        }
+        if (before.dock_enabled != self.st.settings.dock_enabled
+            || before.dock_theme != self.st.settings.dock_theme
+            || before.dock_glass_material != self.st.settings.dock_glass_material
+            || before.dock_badge_mode != self.st.settings.dock_badge_mode
+            || before.dock_icon_size != self.st.settings.dock_icon_size
+            || before.dock_magnification != self.st.settings.dock_magnification
+            || before.dock_hide_taskbar != self.st.settings.dock_hide_taskbar
+            || before.dock_bottom_most != self.st.settings.dock_bottom_most
+            || before.dock_show_apps != self.st.settings.dock_show_apps
+            || before.dock_show_downloads != self.st.settings.dock_show_downloads
+            || before.dock_show_tray != self.st.settings.dock_show_tray
+            || before.dock_pinned != self.st.settings.dock_pinned
+            || before.dock_widgets != self.st.settings.dock_widgets
+            || before.dock_widget_items != self.st.settings.dock_widget_items
+            || before.dock_widget_position != self.st.settings.dock_widget_position
+            || before.dock_widget_offset != self.st.settings.dock_widget_offset
+            || (before.pro || self.st.studio_pro() == Some(true)) != self.st.pro_on()
+            || before.notch_theme != self.st.settings.notch_theme
+            || before.notch_type != self.st.settings.notch_type
+            || before.custom_look != self.st.settings.custom_look)
+            && !self.in_selftest
+        {
+            self.sync_dock();
         }
         let now = &self.st.settings;
         if !before.lyrics && now.lyrics {
@@ -2309,9 +4479,23 @@ impl App {
             }
             self.peek_game(if self.st.settings.game_peek { "peeks picked" } else { "picked to stay" });
         }
-        // The AI tab's heads-up notices: its worker reads every few minutes only while they're on.
-        if before.usage.notices != self.st.settings.usage.notices {
+        // The AI tab's heads-up notices: its worker reads every few minutes only while they're on,
+        // and carries the near threshold and 24-hour clock format.
+        if before.usage.notices != self.st.settings.usage.notices
+            || before.usage.near_pct != self.st.settings.usage.near_pct
+            || before.use_24h != self.st.settings.use_24h
+        {
             self.set_usage_watch();
+        }
+        // Apply "Open where you left off" / "Opens on" immediately while collapsed, and keep the
+        // active page valid if the user hid its tab.
+        if !self.expanded
+            && !self.st.settings.remember_page
+            && (before.remember_page || before.start_page != self.st.settings.start_page)
+        {
+            self.st.page = self.resolved_start_page();
+        } else if self.st.page != PageKind::Settings && !pages::tabs(&self.st).contains(&self.st.page) {
+            self.st.page = self.resolved_start_page();
         }
         // The display the island hangs on, or its width when open (the
         // Settings window has both).
@@ -2396,7 +4580,20 @@ impl App {
         let unseen = matches!(ev, AppEvent::Download { line: halo_core::ytdlp::Line::Progress { .. }, .. }) && (self.locked || self.display_off);
         match ev {
             AppEvent::Backdrop => {
-                if self.glass.on_backdrop(self.hwnd, &mut self.gfx) {
+                let mut redraw = self.glass.on_backdrop(self.hwnd, &mut self.gfx);
+                if let Some(d) = self.dock.as_mut() {
+                    redraw |= d.on_backdrop();
+                }
+                if let Some(s) = self.dock_stack.as_mut() {
+                    redraw |= s.on_backdrop();
+                }
+                if let Some(f) = self.dock_flyout.as_mut() {
+                    redraw |= f.on_backdrop();
+                }
+                if let Some(lp) = self.dock_launchpad.as_mut() {
+                    redraw |= lp.on_backdrop();
+                }
+                if redraw {
                     self.request_frame();
                 }
             }
@@ -2476,13 +4673,34 @@ impl App {
             AppEvent::Volume { level, muted } => {
                 let first = !self.st.volume.known;
                 self.st.volume = crate::state::VolumeState { level, muted, known: true };
+                self.sync_dock_tray();
                 if !first && self.st.settings.hud_volume {
                     self.st.show_hud(HudKind::Volume { level, muted }, 1.6);
+                }
+            }
+            AppEvent::Mic { muted } => {
+                let first = !self.mic_known;
+                self.mic_known = true;
+                if !first && self.st.settings.hud_mic && !self.locked && !self.display_off {
+                    self.st.offer_popup(HudKind::Mic { muted });
+                }
+            }
+            AppEvent::Brightness { level } => {
+                let prev = self.last_brightness.replace(level);
+                let pct = (level.clamp(0.0, 1.0) * 100.0).round() as u8;
+                if let Some(f) = self.dock_flyout.as_mut() {
+                    if f.set_brightness_pct(pct) {
+                        self.request_frame();
+                    }
+                }
+                if prev.is_some_and(|p| (p - level).abs() > 0.004) && self.st.settings.hud_brightness && !self.locked && !self.display_off {
+                    self.st.show_hud(HudKind::Brightness { level }, 1.6);
                 }
             }
             AppEvent::Power(p) => {
                 let old = self.st.power;
                 self.st.power = p;
+                self.sync_dock_tray();
                 if self.st.settings.hud_power && p.has_battery {
                     if p.on_ac != old.on_ac {
                         self.st.show_hud(HudKind::Charging { percent: p.percent, plugged: p.on_ac }, 2.2);
@@ -2492,13 +4710,36 @@ impl App {
                 }
             }
             AppEvent::Bluetooth { name, connected, battery, audio } => {
+                if connected {
+                    self.bt_name = name.clone();
+                    self.bt_battery = battery;
+                } else if self.bt_name == name {
+                    self.bt_name.clear();
+                    self.bt_battery = None;
+                }
+                self.sync_dock_tray();
                 if self.st.settings.hud_bluetooth {
                     self.st.offer_popup(HudKind::Bluetooth { name, connected, battery, audio });
                 }
             }
+            AppEvent::BluetoothSeed { name, battery } => {
+                if self.bt_name.is_empty() {
+                    self.bt_name = name;
+                    self.bt_battery = battery;
+                    self.sync_dock_tray();
+                }
+            }
             AppEvent::Wifi(w) => {
-                // Nobody can see it: old news by the time they're back.
-                if self.st.settings.hud_wifi && !self.locked && !self.display_off {
+                let first = self.wifi_connected.is_none();
+                self.wifi_connected = Some(w.connected);
+                let d = services::network::query_details();
+                self.wifi_ssid = d.ssid.or_else(|| w.ssid.clone()).unwrap_or_default();
+                self.wifi_internet = Some(w.internet);
+                self.wifi_signal = d.signal_pct;
+                self.wifi_security = d.security;
+                self.sync_dock_tray();
+                // Nobody can see it: old news by the time they're back; initial seed stays silent.
+                if !first && self.st.settings.hud_wifi && !self.locked && !self.display_off {
                     self.st.offer_popup(HudKind::Wifi { connected: w.connected, ssid: w.ssid, internet: w.internet });
                 }
             }
@@ -2506,18 +4747,84 @@ impl App {
                 self.fullscreen_on = on;
                 // The readout and its peeks first, then whether the island shows.
                 self.sync_game();
+                self.sync_dock_autohide(true);
             }
             AppEvent::Foreground => {
+                // Switching to another app closes transient dock popovers unless a tray icon's context menu is active.
+                if !self.is_our_foreground_window()
+                    && !self.dock_flyout.as_ref().is_some_and(|f| f.suppress_foreground_close())
+                {
+                    self.close_dock_popovers();
+                }
                 // All monitors: the island goes where the active window is.
                 if self.st.settings.monitor == MonitorChoice::All {
                     self.refresh_monitor();
                 }
+                self.sync_dock_autohide(true);
                 self.start_raises();
+            }
+            AppEvent::DockAppsChanged => {
+                if self.dock_genie.is_some() {
+                    self.dock_apps_deferred = true;
+                } else {
+                    self.refresh_dock_apps();
+                }
+            }
+            AppEvent::DockWindowMinimizing { hwnd: raw_hwnd, capture } => {
+                let instant = self.reduce_motion || self.st.power.saver;
+                if !self.locked && !self.display_off && !self.fullscreen_hidden && self.dock.is_some() {
+                    let target = HWND(raw_hwnd as *mut _);
+                    let mut icon_rect = self.dock.as_ref().and_then(|d| d.icon_screen_rect_for_hwnd(target));
+                    if icon_rect.is_none() {
+                        if let (Some(d), Some(w)) = (self.dock.as_mut(), self.dock_apps.as_mut()) {
+                            let apps = w.refresh_with_pinned_and_recent(
+                                &self.st.settings.dock_pinned,
+                                &mut self.st.settings.dock_recent,
+                            );
+                            d.set_apps(apps);
+                            icon_rect = d.icon_screen_rect_for_hwnd(target);
+                        }
+                    }
+                    if let Some(icon_rect) = icon_rect {
+                        let cap = capture
+                            .map(|(img, r)| (img, RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] }))
+                            .or_else(|| {
+                                let img = self.dock.as_ref().and_then(|d| d.app_thumb(target))?;
+                                let rc = self
+                                    .dock
+                                    .as_ref()
+                                    .and_then(|d| d.app_thumb_rect(target))
+                                    .or_else(|| crate::dock_genie::restored_window_rect(target))?;
+                                Some((img, rc))
+                            });
+                        if let Some((img, win_rc)) = cap {
+                            if let Some(d) = self.dock.as_mut() {
+                                d.set_app_thumb_with_rect(target, img.clone(), win_rc);
+                            }
+                            if !instant {
+                                self.dock_genie = None;
+                                let shared = self.gfx.d3d_handles();
+                                if let Ok(g) = crate::dock_genie::DockGenie::start(
+                                    &self.monitor,
+                                    img,
+                                    win_rc,
+                                    icon_rect,
+                                    crate::dock_genie::GenieDir::Minimize,
+                                    shared,
+                                ) {
+                                    self.dock_genie = Some(g);
+                                }
+                            }
+                            self.request_frame();
+                        }
+                    }
+                }
             }
             AppEvent::TopWindows(places) => {
                 // The self-test puts its own window under the island.
                 if self.selftest.is_none() {
                     self.top_windows = places;
+                    self.sync_dock_autohide(false);
                     self.request_frame();
                 }
             }
@@ -2647,15 +4954,48 @@ impl App {
             AppEvent::News(got) => self.on_news(got),
             AppEvent::License(r) => self.on_license(r),
             AppEvent::LicenseStanding { seat, standing } => {
-                services::license::on_standing(&mut self.st, seat, standing, &mut self.license_look);
+                if let Some(active_device) = services::license::on_standing(&mut self.st, seat, standing, &mut self.license_look) {
+                    self.st.ui.license_conflict = Some((active_device, None));
+                    if !matches!(self.mode, Mode::Expanded(_)) {
+                        self.st.cmds.push(Command::SetPage(pages::PageKind::Settings));
+                    }
+                }
+                self.sync_dock();
+                self.request_frame();
+            }
+            AppEvent::LicenseConflictChoice { take_over, code } => {
+                if take_over {
+                    if let Some(code) = code {
+                        self.st.ui.pro_redeeming = true;
+                        let job = services::license::redeem_job(code, true, self.sink.clone());
+                        if !self.services.as_ref().is_some_and(|s| s.run_job(job)) {
+                            self.st.ui.pro_redeeming = false;
+                            self.st.ui.pro_trouble = Some("The license check couldn't start. Try again.".into());
+                        }
+                    } else if let Some(lic) = self.st.ui.license.as_ref().and_then(|l| l.as_ref().ok()).map(|g| g.lic.clone()) {
+                        let job = services::license::takeover_job(lic, self.sink.clone());
+                        let _ = self.services.as_ref().is_some_and(|s| s.run_job(job));
+                    }
+                } else if code.is_some() {
+                    self.st.ui.pro_trouble = Some("Kept active on the other PC.".into());
+                } else {
+                    services::license::pause_conflict(&mut self.st);
+                }
+                self.sync_dock();
                 self.request_frame();
             }
             AppEvent::Stocks(ev) => self.st.stocks.apply(ev, self.st.unix),
             AppEvent::Notify(ev) => self.on_notify(ev),
             AppEvent::Usage(ev) => self.on_usage(ev),
             AppEvent::AdzanEnded => self.adzan_ended(),
-            AppEvent::Download { id, line } => self.download_line(id, line),
-            AppEvent::DownloadEnded { id, ok } => self.download_ended(id, ok),
+            AppEvent::Download { id, line } => {
+                self.download_line(id, line);
+                self.sync_dock_tray();
+            }
+            AppEvent::DownloadEnded { id, ok } => {
+                self.download_ended(id, ok);
+                self.sync_dock_tray();
+            }
             AppEvent::Log(s) => pinfo!("{s}"),
         }
         if let Some(before) = media_before {
@@ -2707,6 +5047,12 @@ impl App {
         }
     }
 
+    fn resolved_start_page(&self) -> PageKind {
+        let tabs = pages::tabs(&self.st);
+        let p = PageKind::from_key(&self.st.settings.start_page);
+        if tabs.contains(&p) { p } else { pages::first_tab(&self.st) }
+    }
+
     fn expand(&mut self) {
         if !self.expanded {
             self.expanded = true;
@@ -2720,7 +5066,9 @@ impl App {
             if self.st.rec_live() && self.st.record_on() {
                 self.st.page = PageKind::Record;
             } else if self.st.page == PageKind::Record && !self.st.record_on() {
-                self.st.page = pages::first_tab(&self.st);
+                self.st.page = self.resolved_start_page();
+            } else if self.st.page != PageKind::Settings && !pages::tabs(&self.st).contains(&self.st.page) {
+                self.st.page = self.resolved_start_page();
             }
             if self.st.page == PageKind::Notifications {
                 self.notify_cmd(NotifyCmd::Check);
@@ -2729,6 +5077,19 @@ impl App {
             }
         }
         self.request_frame();
+    }
+
+    /// Expand Halo Island when triggered from the bottom dock, and arm auto-hide
+    /// so it collapses back automatically if the pointer never moves onto the island.
+    fn expand_from_dock(&mut self) {
+        self.expand();
+        if self.expanded && !self.hovering && !self.text_focus && !self.drag_hover && !self.menu_open && !self.phone_holds() {
+            self.dock_expanded = true;
+            const DOCK_EXPAND_GRACE_MS: u32 = 2500;
+            unsafe {
+                SetTimer(self.hwnd, TIMER_COLLAPSE, DOCK_EXPAND_GRACE_MS.max(self.st.settings.collapse_delay_ms), None);
+            }
+        }
     }
 
     /// (Re)start the hover dwell from `p`.
@@ -2747,6 +5108,7 @@ impl App {
     }
 
     fn collapse(&mut self) {
+        self.dock_expanded = false;
         if self.expanded {
             self.expanded = false;
             if self.text_focus {
@@ -2757,8 +5119,16 @@ impl App {
             self.st.halo_account.reveal = false;
             self.st.halo_account.day = halo_account::DayPick::Today;
             self.st.halo_account.scroll = 0.0;
-            // Settings closes with the island: it opens again on the page it was opened from.
-            if self.st.page == PageKind::Settings {
+            self.st.ui.tab_more_open = false;
+            self.st.ui.power_menu_open = false;
+            self.st.ui.power_confirm = None;
+            self.st.ui.tab_drag = None;
+            // When "Open where you left off" is off, reset to the configured start page for the
+            // next open; otherwise close Settings back to the page it was opened from.
+            if !self.st.settings.remember_page {
+                self.st.ui.before_settings = None;
+                self.st.page = self.resolved_start_page();
+            } else if self.st.page == PageKind::Settings {
                 self.st.page = self.st.ui.before_settings.take().filter(|p| pages::tabs(&self.st).contains(p)).unwrap_or_else(|| pages::first_tab(&self.st));
             }
             self.st.update.sheet = false;
@@ -2913,6 +5283,12 @@ impl App {
                 }
                 self.gfx.set_shown(!hide);
             }
+            if let Some(d) = self.dock.as_mut() {
+                d.set_fullscreen_hidden(hide);
+            }
+            if hide {
+                self.close_dock_preview();
+            }
             self.fs_slide = slide.then_some((now, hide));
             self.request_frame();
             if hide {
@@ -2923,6 +5299,8 @@ impl App {
                 }
                 self.hovering = false;
                 self.input.mouse = None;
+            } else if std::mem::take(&mut self.pending_clip_image) {
+                self.on_clipboard_image();
             }
             let why = if self.fullscreen_on && !self.st.settings.hide_in_fullscreen && self.st.game.active { " (show over games)" } else { "" };
             pinfo!("fullscreen app {}: island {}{why}", if self.fullscreen_on { "in front" } else { "gone" }, if hide { "hidden" } else { "shown" });
@@ -3254,6 +5632,27 @@ impl App {
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+        if let Some(d) = self.dock.as_ref() {
+            d.raise_topmost();
+        }
+        if let Some(g) = self.dock_genie.as_ref() {
+            g.raise_topmost();
+        }
+        if let Some(lp) = self.dock_launchpad.as_ref() {
+            unsafe {
+                let _ = SetWindowPos(lp.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        if let Some(f) = self.dock_flyout.as_ref() {
+            unsafe {
+                let _ = SetWindowPos(f.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        if let Some(s) = self.dock_stack.as_ref() {
+            unsafe {
+                let _ = SetWindowPos(s.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
     }
 
     fn set_noactivate(&self, on: bool) {
@@ -3308,6 +5707,12 @@ impl App {
             self.monitor = m;
             self.set_dpi(m.dpi);
             self.layout_surface();
+        }
+        if let Some(d) = self.dock.as_mut() {
+            d.set_monitor(&self.monitor, services::apps_use_light_theme());
+        }
+        if let Some(w) = self.dock_widgets.as_mut() {
+            w.on_monitor_changed(&self.monitor);
         }
         // The refresh rate may have changed too (60 <-> 144 Hz).
         self.clock.set_monitor(m.handle);
@@ -3429,7 +5834,7 @@ impl App {
     fn geom_for(&self, m: &Mode) -> Geom {
         let mut g = activities::geom(m, &self.st);
         // The theme builder's corners, at rest (Halo Pro, Classic).
-        let custom = self.st.settings.custom_look.filter(|_| self.st.settings.pro && self.st.settings.theme == Theme::Classic);
+        let custom = self.st.settings.custom_look.filter(|_| self.st.settings.pro && self.st.settings.notch_theme == NotchTheme::Classic);
         if let (Some(c), Mode::Idle | Mode::Activity(_)) = (custom, m) {
             g.r = c.radius.clamp(2.0, g.h / 2.0);
         }
@@ -3439,7 +5844,7 @@ impl App {
             _ => false,
         };
         if liftable && self.hovering && !self.expanded {
-            if pill::on(self.st.settings.theme) {
+            if pill::on(self.st.settings.notch_type) {
                 // Floating, it swells evenly about its middle and stays a capsule.
                 pill::motion::hover_lift(g)
             } else {
@@ -3531,6 +5936,7 @@ impl App {
         self.st.now = clock::mono();
         self.st.local = clock::local_shown();
         self.st.unix = clock::unix_now();
+        self.sync_dock_tray();
     }
 
     fn tick(&mut self) {
@@ -3597,6 +6003,20 @@ impl App {
                 }
                 self.gfx.set_shown(false);
             }
+            if let Some(d) = self.dock.as_mut() {
+                d.set_fullscreen_hidden(true);
+                d.sync_glass(false, &self.sink, self.monitor.handle, None);
+            }
+            if let Some(s) = self.dock_stack.as_mut() {
+                s.sync_glass(false, &self.sink, self.monitor.handle, None);
+            }
+            if let Some(f) = self.dock_flyout.as_mut() {
+                f.sync_glass(false, &self.sink, self.monitor.handle, None);
+            }
+            if let Some(lp) = self.dock_launchpad.as_mut() {
+                lp.sync_glass(false, &self.sink, self.monitor.handle, None);
+            }
+            self.close_dock_preview();
             // Nothing is drawn, but timers, chimes and commands keep working.
             // Glass stops copying the screen: nobody sees the island.
             let off = RECT::default();
@@ -3675,7 +6095,7 @@ impl App {
             self.mode = target;
             retarget = true;
             if let Mode::Expanded(p) = target {
-                self.st.ui.entrance = pages::entrance::start(p, now, self.reduce_motion || self.st.power.saver);
+                self.st.ui.entrance = pages::entrance::start(p, now, self.reduce_motion || self.st.power.saver || self.in_selftest);
             }
             if target == Mode::Expanded(PageKind::Downloads) {
                 self.downloads_page_shown();
@@ -3709,6 +6129,9 @@ impl App {
             dt = dt.min(period);
         }
         let dt = dt.clamp(0.0, 0.05) as f32;
+        if !self.locked && !self.display_off {
+            self.paint_dock_genie_if_needed(dt);
+        }
         self.set_sysmon(self.mode == Mode::Expanded(PageKind::System));
         self.set_stocks_watch();
         self.set_usage_watch();
@@ -3774,7 +6197,7 @@ impl App {
         // Glass: copy the screen under the window while the GPU draws (the
         // self-test brings its own backdrop), then draw this frame's glass
         // before the frame starts. The look follows the glass, light or dark.
-        let glass_theme = self.st.settings.theme == Theme::Glass;
+        let glass_theme = self.st.settings.notch_theme == NotchTheme::Glass;
         let window_px = RECT { left: self.surface.x, top: self.surface.y, right: self.surface.x + sw, bottom: self.surface.y + sh };
         // Only while someone can see it: not while hidden, locked or the display
         // is off. Not over a full-screen app either: copying a game's screen
@@ -3792,7 +6215,8 @@ impl App {
         let mut glass_moving = false;
         let glass = if glass_theme && !hidden_idle {
             let small = !matches!(mode, Mode::Expanded(_));
-            let (light, p, moving) = self.glass.frame(body, geom.r, SHOULDER, small, now, dt, scale, &mut self.gfx);
+            let shoulder = if floating { -1.0 } else { SHOULDER };
+            let (light, p, moving) = self.glass.frame(body, geom.r, shoulder, small, now, dt, scale, &mut self.gfx);
             glass_moving = moving;
             self.gfx.set_look(halo_core::look::glass(light));
             self.gfx.prepare_glass(&p, canvas_px);
@@ -3829,7 +6253,10 @@ impl App {
                     // band at the top edge) takes the mouse too.
                     canvas.fill_rect(r, Color::black(1.0 / 255.0));
                 }
-                if let Some(p) = glass.as_ref() {
+                let bare_aside = mode == Mode::Aside && !morphing;
+                if bare_aside {
+                    // Mini handle draws its own sleek 120x4 capsule (matching the tucked dock handle).
+                } else if let Some(p) = glass.as_ref() {
                     canvas.glass(p, canvas_r);
                 } else {
                     let island_color = if hidden_idle { Color::black(1.0 / 255.0) } else { palette::ISLAND };
@@ -3892,6 +6319,15 @@ impl App {
                 } else {
                     draw_content(&mut canvas, &mut self.input, &mut hits, &mut self.st, mode, lay, body, transition, now)
                 };
+                if let Some((active_device, pending_code)) = self.st.ui.license_conflict.clone() {
+                    if self.settings_win.is_none() && matches!(self.mode, Mode::Expanded(_)) {
+                        let mut ui = Ui::new(&mut canvas, &mut self.input, &mut hits, now);
+                        if let Some(take_over) = crate::ui::draw_license_conflict(&mut ui, body, &active_device) {
+                            self.st.ui.license_conflict = None;
+                            self.sink.send(AppEvent::LicenseConflictChoice { take_over, code: pending_code });
+                        }
+                    }
+                }
                 wheel_left = self.input.wheel;
                 if morphing {
                     canvas.pop_shape_mask();
@@ -3930,6 +6366,9 @@ impl App {
                     self.page_switch_t = now;
                 }
             }
+        }
+        if let Some(t) = self.input.copy_out.take() {
+            services::clipboard::set_text(self.helper, &t);
         }
         self.input.end_frame();
 
@@ -3970,12 +6409,15 @@ impl App {
         }
         self.run_commands(deferred);
         self.paint_settings_if_dirty(deferred);
+        let ambient_ok = !self.locked && !self.display_off;
+        if ambient_ok {
+            self.paint_dock_if_needed(anim_t, dt, deferred);
+        }
 
         // Decide whether to keep the frame clock running. Real motion runs
         // at the display's full refresh rate; ambient motion runs on every
         // n-th refresh (the equalizer near 60 fps, a drifting progress bar
         // near 30) and pauses while the session is locked or the display off.
-        let ambient_ok = !self.locked && !self.display_off;
         let eq_live = ambient_ok && activities::is_live(&self.mode, &self.st);
         let drift_live = ambient_ok && ui_live;
         self.glass_moving = glass_moving;
@@ -3988,7 +6430,8 @@ impl App {
             || self.outgoing.is_some()
             || self.page_anim.is_some()
             || self.fs_slide.is_some()
-            || self.settings_moving();
+            || self.settings_moving()
+            || (ambient_ok && self.dock_moving());
         // The display mode's rate, not the measured period: a divisor that
         // flips between 1 and 2 would be the uneven cadence it exists to avoid.
         let hz = self.clock.nominal_hz();
@@ -4113,7 +6556,7 @@ impl App {
         // locked or the display is off, so they rest then (the lock and
         // display events ask for a frame, which picks them up again).
         let singing = self.mode == Mode::Activity(activities::Activity::Media);
-        let watched = visible && !((pill::on(self.st.settings.theme) || singing) && (self.locked || self.display_off));
+        let watched = visible && !((pill::on(self.st.settings.notch_type) || singing) && (self.locked || self.display_off));
         if let Some(t) = activities::next_wake(&self.mode, &self.st).filter(|_| watched) {
             consider(t);
         }
@@ -4375,9 +6818,11 @@ impl App {
                 services::weather::fetch(lat, lng, self.sink.clone());
             }
         }
-        // Windows can't say: the Weather widget asks the internet address
-        // instead, while its tab is open.
-        if !matches!(found, Located::At(..)) && self.mode == Mode::Expanded(PageKind::Widgets) && !self.in_selftest && self.st.settings.widgets.contains(&halo_core::halo::Widget::Weather) && self.st.weather_place().is_none() {
+        // Windows can't say (or only had a coarse IP fix): fall back to
+        // ipwho.is when Weather or Desktop Widgets need a place.
+        let need_ip = (self.mode == Mode::Expanded(PageKind::Widgets) && self.st.settings.widgets.contains(&halo_core::halo::Widget::Weather))
+            || self.st.settings.dock_widgets;
+        if !matches!(found, Located::At(..)) && need_ip && !self.in_selftest && self.st.weather_place().is_none() {
             self.weather_by_ip();
         }
         match found {
@@ -4506,6 +6951,9 @@ impl App {
     }
 
     fn set_page(&mut self, p: PageKind) {
+        self.st.ui.quick_open = false;
+        self.st.ui.quick_query.clear();
+        self.st.ui.quick_sel = 0;
         if p != self.st.page {
             self.st.page = p;
             self.st.ui.addon_about = None;
@@ -4559,6 +7007,9 @@ impl App {
                 Command::RevealPath(p) => shell::reveal(&p),
                 Command::DragOut(paths) => deferred.push(Deferred::DragOut(paths)),
                 Command::TabMenu(tabs) => deferred.push(Deferred::TabMenu(tabs)),
+                Command::LicenseConflictChoice { take_over, code } => {
+                    self.sink.send(AppEvent::LicenseConflictChoice { take_over, code });
+                }
                 Command::LoadThumb(p) => {
                     if !self.st.shelf_thumbs.contains_key(&p) {
                         self.st.shelf_thumbs.insert(p.clone(), None);
@@ -4597,9 +7048,15 @@ impl App {
                 }
                 Command::ClipBack(t) => {
                     crate::services::clipboard::set_text(self.helper, &t);
+                    self.st.toast("Copied");
                     self.st.notify(Icon::Clipboard, palette::BLUE, "Copied again", "", 2.0, None);
                 }
                 Command::PreviewAdzan => self.preview_adzan(),
+                Command::PreviewHud(kind) => {
+                    let secs = AppState::popup_secs(&kind);
+                    self.st.show_hud(kind, secs);
+                    self.request_frame();
+                }
                 Command::OpenSettings => self.show_settings(deferred),
                 Command::ShowWhatsNew => self.open_sheet(crate::pages::settings::Sheet::WhatsNew),
                 Command::SaveStore => unsafe {
@@ -4628,10 +7085,13 @@ impl App {
                     }
                 }
                 Command::Collapse => self.collapse(),
+                Command::Power(action) => {
+                    services::power::execute(action);
+                }
                 Command::Play(s) => services::sound::play(s),
                 Command::OpenUrl(u) => shell::open(&u),
                 Command::RedeemLicense(code) => {
-                    let job = services::license::redeem_job(code, self.sink.clone());
+                    let job = services::license::redeem_job(code, false, self.sink.clone());
                     if !self.services.as_ref().is_some_and(|s| s.run_job(job)) {
                         self.st.ui.pro_redeeming = false;
                         self.st.ui.pro_trouble = Some("The license check couldn't start. Try again.".into());
@@ -4640,6 +7100,7 @@ impl App {
                 Command::ForgetLicense => {
                     services::license::forget();
                     self.st.ui.license = Some(Err(None));
+                    self.sync_dock();
                 }
                 Command::Update => self.update_now(),
                 Command::CheckForUpdates => self.check_for_updates(),
@@ -4891,6 +7352,22 @@ impl App {
                 self.st.chime();
                 self.maybe_schedule_collapse();
             }
+            PhoneEvent::Clip { from, text } => {
+                crate::services::clipboard::set_text(self.helper, &text);
+                if self.st.settings.clips {
+                    let cap = if self.st.settings.pro { 50 } else { 5 };
+                    self.st.clips.push(&text, cap);
+                }
+                pd.outcome = Some((format!("Copied text from {from}"), true, until));
+                pinfo!("phone drop: text copied from {from}");
+                let preview: String = text.lines().next().unwrap_or("").chars().take(48).collect();
+                if self.expanded {
+                    self.st.toast(format!("Copied from {from}"));
+                } else {
+                    self.st.notify(Icon::Clipboard, palette::BLUE, format!("Copied from {from}"), preview, 4.0, None);
+                }
+                self.st.chime();
+            }
             PhoneEvent::Failed { from, reason, detail, .. } => {
                 pd.transfer = None;
                 pd.outcome = Some((format!("Nothing kept from {from}. {reason}."), false, until));
@@ -5030,6 +7507,21 @@ impl App {
                     }
                     self.st.chime();
                     self.maybe_schedule_collapse();
+                }
+                PeerEvent::Clip { text } => {
+                    crate::services::clipboard::set_text(self.helper, &text);
+                    if self.st.settings.clips {
+                        let cap = if self.st.settings.pro { 50 } else { 5 };
+                        self.st.clips.push(&text, cap);
+                    }
+                    pinfo!("pair drop: text copied from a paired phone");
+                    let preview: String = text.lines().next().unwrap_or("").chars().take(48).collect();
+                    if self.expanded {
+                        self.st.toast(format!("Copied from {phone}"));
+                    } else {
+                        self.st.notify(Icon::Clipboard, palette::BLUE, format!("Copied from {phone}"), preview, 4.0, None);
+                    }
+                    self.st.chime();
                 }
                 PeerEvent::Failed { reason, detail } => {
                     pwarn!("pair drop: a send from a paired phone failed: {reason} {detail}");
@@ -5350,12 +7842,12 @@ impl App {
 
 /// Halo's orange in his theme, Diorama's own (which its day and night looks
 /// paint as theirs), Windows' accent colour otherwise.
-fn theme_accent(theme: Theme) -> Color {
+fn theme_accent(theme: NotchTheme) -> Color {
     if face::on(theme) {
         face::ORANGE
-    } else if theme == Theme::Diorama {
+    } else if theme == NotchTheme::Diorama {
         halo_core::look::DIORAMA_ACCENT
-    } else if theme == Theme::Glass {
+    } else if theme == NotchTheme::Glass {
         services::system_accent_base().unwrap_or(palette::BLUE)
     } else {
         services::system_accent().unwrap_or(palette::BLUE)
@@ -5366,13 +7858,13 @@ fn theme_accent(theme: Theme) -> Color {
 /// Returns (repaint, anim, focus, live) as requested by the drawing code.
 #[allow(clippy::too_many_arguments)]
 /// How far below the top edge the island floats: Halo's mini handle at
-/// `HANDLE_GAP` over a maximized window, the Pill theme at its gap, or
+/// `HANDLE_GAP` over a maximized window, the Pill type at its gap, or
 /// hanging from the edge.
 fn island_gap(st: &AppState, mode: Mode) -> Option<f32> {
     if mode == Mode::Aside {
         Some(activities::HANDLE_GAP)
     } else {
-        pill::on(st.settings.theme).then_some(pill::TOP_GAP)
+        pill::on(st.settings.notch_type).then_some(pill::TOP_GAP)
     }
 }
 

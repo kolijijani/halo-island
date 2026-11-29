@@ -50,6 +50,95 @@ impl Theme {
     pub fn free(self) -> bool {
         matches!(self, Theme::Classic | Theme::Halo)
     }
+
+    /// Split a legacy coupled theme into independent shape (`NotchType`) and style (`NotchTheme`).
+    pub fn split(self) -> (NotchType, NotchTheme) {
+        match self {
+            Theme::Classic => (NotchType::Notch, NotchTheme::Classic),
+            Theme::Halo => (NotchType::Notch, NotchTheme::Halo),
+            Theme::Glass => (NotchType::Notch, NotchTheme::Glass),
+            Theme::Pill => (NotchType::Pill, NotchTheme::Classic),
+            Theme::Diorama => (NotchType::Pill, NotchTheme::Diorama),
+        }
+    }
+}
+
+/// The island's shape/placement: attached to the top edge or floating as a capsule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotchType {
+    /// Hangs from the top edge with concave shoulders.
+    #[default]
+    Notch,
+    /// Floats below the top edge as a rounded capsule / card.
+    Pill,
+}
+
+impl NotchType {
+    pub fn free(self) -> bool {
+        matches!(self, NotchType::Notch)
+    }
+}
+
+/// The island's visual style/material, independent of [`NotchType`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotchTheme {
+    #[default]
+    Classic,
+    Halo,
+    Glass,
+    Diorama,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockThemeMode {
+    #[default]
+    FollowIsland,
+    LiquidGlass,
+    Classic,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockBadgeMode {
+    /// Full macOS-style red count pill (or 99+).
+    #[default]
+    Count,
+    /// Subtle macOS minimalist red notification dot without numbers.
+    Dot,
+    /// Hide notification badges completely.
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockGlassMaterial {
+    /// Adaptive blur and specular response matching system / wallpaper.
+    #[default]
+    Dynamic,
+    /// Deep dark-smoked obsidian glass (higher contrast on bright backgrounds).
+    SmokedDark,
+    /// Luminous frosted crystal glass (clean crisp bright refraction).
+    CrystalLight,
+    /// Ultra-frosted high-diffuse matte finish.
+    FrostedMatte,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockIconSize {
+    Compact,
+    #[default]
+    Default,
+    Large,
+}
+
+impl NotchTheme {
+    pub fn free(self) -> bool {
+        matches!(self, NotchTheme::Classic | NotchTheme::Halo)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,13 +158,29 @@ pub enum MonitorChoice {
 }
 
 /// Bumped when defaults change in a way existing files should pick up.
-pub const SETTINGS_VERSION: u32 = 7;
+pub const SETTINGS_VERSION: u32 = 8;
 
 /// The Games page's refresh rates (`Settings::game_hz`), 0 = Auto.
 pub const GAME_HZ: [u16; 8] = [0, 60, 75, 120, 144, 165, 240, 360];
 
 fn version_zero() -> u32 {
     0
+}
+
+pub fn default_dock_pinned() -> Vec<String> {
+    Vec::new()
+}
+
+pub fn default_dock_widget_items() -> Vec<String> {
+    vec!["clock".into(), "date".into(), "battery".into(), "system".into()]
+}
+
+pub fn default_dock_widget_position() -> String {
+    "top-right".into()
+}
+
+fn bool_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -85,6 +190,8 @@ pub struct Settings {
     #[serde(default = "version_zero")]
     pub settings_version: u32,
     pub theme: Theme,
+    pub notch_type: NotchType,
+    pub notch_theme: NotchTheme,
     pub idle_style: IdleStyle,
     pub use_24h: bool,
     /// Halo Mascot: the idle clock gives way to Halo's eyes while nothing
@@ -104,6 +211,49 @@ pub struct Settings {
     /// off for good in 0.2.6 (an invisible strip read as the island
     /// vanishing); Halo's handle stays visible, so it's back and on.
     pub step_aside: bool,
+    /// Floating bottom dock shelf (Windows only; off by default so idle cost is zero).
+    pub dock_enabled: bool,
+    pub dock_theme: DockThemeMode,
+    #[serde(default)]
+    pub dock_glass_material: DockGlassMaterial,
+    #[serde(default)]
+    pub dock_badge_mode: DockBadgeMode,
+    pub dock_icon_size: DockIconSize,
+    /// Parabolic hover magnification on dock icons.
+    #[serde(default = "bool_true")]
+    pub dock_magnification: bool,
+    /// Hide the Windows system taskbar while the bottom dock is active, restoring it on disable/exit.
+    #[serde(default = "bool_true")]
+    pub dock_hide_taskbar: bool,
+    /// Anchor the dock flush to the physical bottom edge of the monitor.
+    #[serde(default = "bool_true")]
+    pub dock_bottom_most: bool,
+    /// Show running/minimized Windows apps in the dock.
+    #[serde(default = "bool_true")]
+    pub dock_show_apps: bool,
+    /// Show the Downloads stack fan-out popover slot in the dock.
+    #[serde(default = "bool_true")]
+    pub dock_show_downloads: bool,
+    /// Show the System Tray & Control Center capsule on the right side of the dock.
+    #[serde(default = "bool_true")]
+    pub dock_show_tray: bool,
+    /// Pinned app specs (`shell:AppsFolder\...`, `.lnk`, or `.exe`) shown in the dock even when not running.
+    #[serde(default = "default_dock_pinned")]
+    pub dock_pinned: Vec<String>,
+    /// Up to 3 recently run unpinned app specs shown after the pinned section.
+    #[serde(default)]
+    pub dock_recent: Vec<String>,
+    /// Desktop widgets enabled on wallpaper (2x2 Liquid Glass tiles).
+    pub dock_widgets: bool,
+    /// Desktop widgets items in 4 slots: "clock", "digital_clock", "date", "battery", "system", "none".
+    #[serde(default = "default_dock_widget_items")]
+    pub dock_widget_items: Vec<String>,
+    /// Desktop widgets anchor position: "top-right", "top-left", "bottom-right", "bottom-left", "custom".
+    #[serde(default = "default_dock_widget_position")]
+    pub dock_widget_position: String,
+    /// Custom widget offset (X, Y) in screen coordinates when dragged freely.
+    #[serde(default)]
+    pub dock_widget_offset: Option<(i32, i32)>,
     pub monitor: MonitorChoice,
     /// Where the island sits along the top edge once dragged there: its
     /// centre as a share of the monitor's width (0 the left edge, 1 the
@@ -123,6 +273,10 @@ pub struct Settings {
     pub hud_caps: bool,
     /// Wi-Fi joined, left or another network: a pop-up.
     pub hud_wifi: bool,
+    /// Screen brightness changed: a pop-up (Windows power-setting notification).
+    pub hud_brightness: bool,
+    /// Microphone muted or unmuted: a pop-up (Core Audio capture endpoint callback).
+    pub hud_mic: bool,
     pub sounds: bool,
     /// Page shown first when expanding ("media", "widgets", "today", "shelf", "tasks", "focus", "ai").
     pub start_page: String,
@@ -133,6 +287,9 @@ pub struct Settings {
     /// while its key is here. Keys this version doesn't know are kept, so a
     /// newer Studio's choices survive a save.
     pub hidden_tabs: Vec<String>,
+    /// Custom tab order in the header's row, by page key (e.g. `["media", "prayer", ...]`).
+    /// Empty = default order. Any visible tab not listed keeps its default order after these.
+    pub tab_order: Vec<String>,
     pub pomodoro: PomodoroConfig,
     /// Halo (once signed in): show sums and senders on the island straight
     /// away. Off: they wait for a click on Show, so a shared screen shows none.
@@ -161,10 +318,11 @@ pub struct Settings {
     pub game_peek: bool,
     /// What the readout over games shows beside the GPU's load (the Games
     /// page's switches): the frame rate, the GPU's temperature, the CPU's
-    /// load. All on by default.
+    /// load and the CPU's temperature. All on by default.
     pub game_fps: bool,
     pub game_temp: bool,
     pub game_cpu: bool,
+    pub game_cpu_temp: bool,
     /// The game screen's refresh rate in Hz, one of [`GAME_HZ`]: the top of
     /// the Games page's frame-rate chart and ring. 0 = Auto, the nearest
     /// common rate above the minute's peak.
@@ -352,6 +510,8 @@ impl Default for Settings {
         Self {
             settings_version: SETTINGS_VERSION,
             theme: Theme::Classic,
+            notch_type: NotchType::Notch,
+            notch_theme: NotchTheme::Classic,
             idle_style: IdleStyle::Clock,
             use_24h: true,
             mascot: true,
@@ -360,6 +520,23 @@ impl Default for Settings {
             expanded_width: 620.0,
             hide_in_fullscreen: true,
             step_aside: true,
+            dock_enabled: false,
+            dock_theme: DockThemeMode::FollowIsland,
+            dock_glass_material: DockGlassMaterial::Dynamic,
+            dock_badge_mode: DockBadgeMode::Count,
+            dock_icon_size: DockIconSize::Default,
+            dock_magnification: true,
+            dock_hide_taskbar: true,
+            dock_bottom_most: true,
+            dock_show_apps: true,
+            dock_show_downloads: true,
+            dock_show_tray: true,
+            dock_pinned: default_dock_pinned(),
+            dock_recent: Vec::new(),
+            dock_widgets: false,
+            dock_widget_items: default_dock_widget_items(),
+            dock_widget_position: default_dock_widget_position(),
+            dock_widget_offset: None,
             monitor: MonitorChoice::Primary,
             island_x: None,
             show_media_activity: true,
@@ -371,10 +548,13 @@ impl Default for Settings {
             hud_bluetooth: true,
             hud_caps: true,
             hud_wifi: true,
+            hud_brightness: true,
+            hud_mic: true,
             sounds: true,
             start_page: "media".into(),
             remember_page: true,
             hidden_tabs: Vec::new(),
+            tab_order: Vec::new(),
             pomodoro: PomodoroConfig::default(),
             halo_show_amounts: false,
             system_history: true,
@@ -386,6 +566,7 @@ impl Default for Settings {
             game_fps: true,
             game_temp: true,
             game_cpu: true,
+            game_cpu_temp: true,
             game_hz: 0,
             usage: UsageSettings::default(),
             record: RecordSettings::default(),
@@ -503,12 +684,25 @@ impl Settings {
     /// tray or a hand-edited file without Pro, the island keeps Classic.
     /// Returns whether one had to stop.
     pub fn theme_gate(&mut self) -> bool {
-        let kept = self.theme.free() || self.pro;
-        let was = self.theme;
-        if !kept {
-            self.theme = Theme::Classic;
+        let was = (self.theme, self.notch_type, self.notch_theme);
+        if !self.pro {
+            if !self.theme.free() {
+                self.theme = Theme::Classic;
+            }
+            if !self.notch_type.free() {
+                self.notch_type = NotchType::Notch;
+            }
+            if !self.notch_theme.free() {
+                self.notch_theme = NotchTheme::Classic;
+            }
         }
-        was != self.theme
+        was != (self.theme, self.notch_type, self.notch_theme)
+    }
+
+    /// Apply a legacy coupled [`Theme`] to both `notch_type` and `notch_theme`.
+    pub fn set_legacy_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        (self.notch_type, self.notch_theme) = theme.split();
     }
 
     /// Clamp values a user may have hand-edited into nonsense.
@@ -547,6 +741,14 @@ impl Settings {
         // water reminder or clipboard list was on keeps them, Widgets on.
         if self.settings_version < 7 && (self.water_every_min > 0 || self.clips) && self.addon_unset(crate::addons::WIDGETS.id) {
             self.set_addon(crate::addons::WIDGETS.id, true);
+        }
+        // v8: separate coupled `theme` into independent `notch_type` and `notch_theme`.
+        if self.settings_version < 8
+            && self.notch_type == NotchType::Notch
+            && self.notch_theme == NotchTheme::Classic
+            && self.theme != Theme::Classic
+        {
+            (self.notch_type, self.notch_theme) = self.theme.split();
         }
         self.settings_version = self.settings_version.max(SETTINGS_VERSION);
         // Halo Island brings Step aside back as the mini handle over
@@ -710,6 +912,29 @@ mod tests {
     }
 
     #[test]
+    fn migrates_legacy_theme_into_independent_type_and_theme() {
+        let cases = [
+            ("classic", NotchType::Notch, NotchTheme::Classic),
+            ("halo", NotchType::Notch, NotchTheme::Halo),
+            ("glass", NotchType::Notch, NotchTheme::Glass),
+            ("pill", NotchType::Pill, NotchTheme::Classic),
+            ("diorama", NotchType::Pill, NotchTheme::Diorama),
+        ];
+        for (legacy, want_ty, want_th) in cases {
+            let mut s: Settings = serde_json::from_str(&format!(r#"{{"settings_version":7,"theme":"{legacy}"}}"#)).unwrap();
+            s.licensed = true;
+            let s = s.sanitized();
+            assert_eq!((s.notch_type, s.notch_theme), (want_ty, want_th), "{legacy}");
+            assert_eq!(s.settings_version, SETTINGS_VERSION);
+        }
+        // Independent type x theme survives round-trip without overwriting each other.
+        let mut s: Settings = serde_json::from_str(r#"{"settings_version":8,"notch_type":"pill","notch_theme":"glass"}"#).unwrap();
+        s.licensed = true;
+        let s = s.sanitized();
+        assert_eq!((s.notch_type, s.notch_theme), (NotchType::Pill, NotchTheme::Glass));
+    }
+
+    #[test]
     fn sanitize_clamps() {
         let s = Settings { expanded_width: 5000.0, hover_delay_ms: 99999, ..Default::default() }.sanitized();
         assert_eq!(s.expanded_width, 900.0);
@@ -836,7 +1061,7 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"game_stats":true,"game_peek":true}"#).unwrap();
         assert!(s.game_peek);
         // Older files show all three, on Auto; a rate not offered goes back to Auto.
-        assert!(s.game_fps && s.game_temp && s.game_cpu && s.game_hz == 0);
+        assert!(s.game_fps && s.game_temp && s.game_cpu && s.game_cpu_temp && s.game_hz == 0);
         let s: Settings = serde_json::from_str(r#"{"game_hz":144}"#).unwrap();
         assert_eq!(s.sanitized().game_hz, 144);
         let s: Settings = serde_json::from_str(r#"{"game_hz":59}"#).unwrap();

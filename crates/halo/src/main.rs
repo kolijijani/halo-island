@@ -31,6 +31,15 @@ mod clock;
 #[cfg(any(windows, target_os = "macos"))]
 mod commands;
 #[cfg(windows)]
+mod dock;
+#[cfg(windows)]
+pub mod dock_widgets;
+#[cfg(windows)]
+mod dock_genie;
+mod dock_genie_gpu;
+#[cfg(windows)]
+mod dock_preview;
+#[cfg(windows)]
 mod dragdrop;
 #[cfg(windows)]
 mod events;
@@ -54,6 +63,8 @@ mod pill;
 mod paths;
 #[cfg(any(windows, target_os = "macos"))]
 mod png;
+#[cfg(windows)]
+mod screenshot_popup;
 #[cfg(windows)]
 mod selftest;
 #[cfg(windows)]

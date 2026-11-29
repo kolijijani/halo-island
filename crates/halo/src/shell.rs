@@ -59,6 +59,64 @@ pub fn open(target: &str) {
     });
 }
 
+/// Open a built-in Windows shell/settings URI (`ms-screenclip:`, `ms-settings:*`, etc.).
+pub fn open_system_uri(uri: &str) {
+    if !is_safe_windows_uri(uri) {
+        crate::pwarn!("open_system_uri refused: {}", for_log(uri));
+        return;
+    }
+    let target = uri.to_string();
+    run("open_system_uri", move || {
+        let t = HSTRING::from(target.as_str());
+        let r = unsafe { ShellExecuteW(None, w!("open"), &t, None, None, SW_SHOWNORMAL) };
+        if (r.0 as isize) <= 32 {
+            crate::pwarn!("open_system_uri failed ({}): {}", r.0 as isize, for_log(&target));
+        }
+    });
+}
+
+/// Open dropped `files` with a running desktop app (`exe`), or fall back to each
+/// file's default handler if `exe` is unavailable or inside `WindowsApps`.
+pub fn open_with_exe(exe: Option<&str>, files: &[String]) {
+    let clean: Vec<String> = files
+        .iter()
+        .filter(|f| matches!(classify(f), Ok(Target::Path)))
+        .cloned()
+        .collect();
+    if clean.is_empty() {
+        return;
+    }
+    let exe = exe
+        .filter(|e| matches!(classify(e), Ok(Target::Path)) && !e.to_ascii_lowercase().contains(r"\windowsapps\"))
+        .map(str::to_string);
+    let Some(exe) = exe else {
+        for f in &clean {
+            open(f);
+        }
+        return;
+    };
+    run("open_with", move || {
+        if std::fs::metadata(&exe).is_err() {
+            return;
+        }
+        let args = clean
+            .iter()
+            .filter(|f| std::fs::metadata(f).is_ok())
+            .map(|f| format!("\"{f}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if args.is_empty() {
+            return;
+        }
+        let exe_h = HSTRING::from(exe.as_str());
+        let args_h = HSTRING::from(args.as_str());
+        let r = unsafe { ShellExecuteW(None, w!("open"), &exe_h, &args_h, None, SW_SHOWNORMAL) };
+        if (r.0 as isize) <= 32 {
+            crate::pwarn!("open_with failed ({}): {}", r.0 as isize, for_log(&exe));
+        }
+    });
+}
+
 /// Open one of Halo Island Recorder's action links (asynchronously). Only
 /// the shape `halo_core::recorder` builds reaches the shell.
 pub fn open_recorder_link(link: &str) {
@@ -115,6 +173,201 @@ pub fn open_app(app_id: &str) {
             crate::pwarn!("open app failed ({}): {}", r.0 as isize, for_log(&args));
         }
     });
+}
+
+/// Launch a dock app specification (`shell:AppsFolder\<AUMID>`, `.lnk`, or `.exe` path) asynchronously.
+pub fn open_dock_spec(spec: &str) {
+    const APPS_PREFIX: &str = "shell:AppsFolder\\";
+    let s = spec.trim();
+    if s.len() > APPS_PREFIX.len()
+        && s.is_char_boundary(APPS_PREFIX.len())
+        && s[..APPS_PREFIX.len()].eq_ignore_ascii_case(APPS_PREFIX)
+    {
+        open_app(&s[APPS_PREFIX.len()..]);
+    } else {
+        open(s);
+    }
+}
+
+/// Move `files` to the Windows Recycle Bin asynchronously (undoable, respects Explorer confirmation settings),
+/// then notify `sink` (`DockAppsChanged`) so the dock's Recycle Bin stats refresh.
+pub fn recycle_files_and_notify(files: &[String], sink: Option<crate::events::EventSink>) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FO_DELETE, SHFILEOPSTRUCTW};
+    let mut from: Vec<u16> = Vec::new();
+    for f in files {
+        let trimmed = f.trim();
+        if !trimmed.is_empty() {
+            from.extend(trimmed.encode_utf16());
+            from.push(0);
+        }
+    }
+    if from.is_empty() {
+        return;
+    }
+    from.push(0);
+    run("recycle", move || {
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(from.as_ptr()),
+            fFlags: FOF_ALLOWUNDO.0 as u16,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SHFileOperationW(&mut op);
+        }
+        if let Some(s) = sink {
+            s.send(crate::events::AppEvent::DockAppsChanged);
+        }
+    });
+}
+
+/// Move `files` to the Windows Recycle Bin asynchronously (undoable, respects Explorer confirmation settings).
+pub fn recycle_files(files: &[String]) {
+    recycle_files_and_notify(files, None);
+}
+
+/// Empty the Windows Recycle Bin (`SHEmptyRecycleBinW`) on a worker thread and refresh dock stats.
+pub fn empty_recycle_bin(owner: windows::Win32::Foundation::HWND, sink: Option<crate::events::EventSink>) {
+    empty_recycle_bin_with_flags(owner, 0, sink);
+}
+
+/// Immediately empty the Windows Recycle Bin without confirmation popup (used by the Recycle Bin stack's "Clear All").
+pub fn empty_recycle_bin_now(owner: windows::Win32::Foundation::HWND, sink: Option<crate::events::EventSink>) {
+    use windows::Win32::UI::Shell::{SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND};
+    empty_recycle_bin_with_flags(owner, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND, sink);
+}
+
+fn empty_recycle_bin_with_flags(
+    owner: windows::Win32::Foundation::HWND,
+    flags: u32,
+    sink: Option<crate::events::EventSink>,
+) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
+    let owner_raw = owner.0 as isize;
+    run("empty_recycle_bin", move || {
+        unsafe {
+            let hwnd = windows::Win32::Foundation::HWND(owner_raw as *mut _);
+            let _ = SHEmptyRecycleBinW(hwnd, PCWSTR::null(), flags);
+        }
+        if let Some(s) = sink {
+            s.send(crate::events::AppEvent::DockAppsChanged);
+        }
+    });
+}
+
+/// Lightweight entry describing an item currently inside the Windows Recycle Bin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecycleBinEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// Enumerate up to `limit` items currently in the Windows Recycle Bin using Shell COM
+/// (`FOLDERID_RecycleBinFolder`). Called lazily only when the user opens the Recycle Bin stack.
+pub fn scan_recycle_bin_items(limit: usize) -> Vec<RecycleBinEntry> {
+    use windows::core::{GUID, Interface};
+    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::SystemServices::SFGAO_FOLDER;
+    use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_RecycleBinFolder, IEnumShellItems, IShellItem, IShellItem2,
+        KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN_NORMALDISPLAY,
+    };
+
+    if cfg!(test) || limit == 0 {
+        return Vec::new();
+    }
+    const PKEY_SIZE: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac),
+        pid: 12,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(folder): windows::core::Result<IShellItem> =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+        else {
+            return out;
+        };
+        let Ok(enumerator): windows::core::Result<IEnumShellItems> =
+            folder.BindToHandler(None, &BHID_EnumItems)
+        else {
+            return out;
+        };
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        while out.len() < limit {
+            let mut fetched = 0u32;
+            if enumerator.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            if let Some(item) = batch[0].take() {
+                let name = item
+                    .GetDisplayName(SIGDN_NORMALDISPLAY)
+                    .ok()
+                    .map(|pw| {
+                        let s = pw.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pw.0 as *const _));
+                        s
+                    })
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    continue;
+                }
+                let is_dir = item
+                    .GetAttributes(SFGAO_FOLDER)
+                    .map(|a| (a.0 & SFGAO_FOLDER.0) != 0)
+                    .unwrap_or(false);
+                let size = if is_dir {
+                    0
+                } else {
+                    item.cast::<IShellItem2>()
+                        .ok()
+                        .and_then(|i2| i2.GetUInt64(&PKEY_SIZE).ok())
+                        .unwrap_or(0)
+                };
+                out.push(RecycleBinEntry { name, is_dir, size });
+            }
+        }
+    }
+    out
+}
+
+/// Query total item count and total byte size across all Recycle Bins (`SHQueryRecycleBinW`).
+pub fn query_recycle_bin_stats() -> (u64, u64) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.is_ok() {
+        (info.i64NumItems.max(0) as u64, info.i64Size.max(0) as u64)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Format byte size cleanly (`0 B`, `420 KB`, `12.4 MB`, `1.85 GB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.0} KB", (b / KB).max(1.0))
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else if b < TB {
+        format!("{:.2} GB", b / GB)
+    } else {
+        format!("{:.2} TB", b / TB)
+    }
 }
 
 /// Open the Claude app through its own link, `claude://` (asynchronously):
@@ -268,6 +521,22 @@ fn classify(s: &str) -> Result<Target, &'static str> {
         return Err("unsupported scheme");
     }
     Err("not an absolute path or web URL")
+}
+
+/// Safe built-in Windows shell/settings URIs (`ms-screenclip:`, `ms-settings:*`, etc.).
+fn is_safe_windows_uri(s: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "ms-screenclip:",
+        "ms-settings:",
+        "ms-availablenetworks:",
+        "ms-actioncenter:",
+        "ms-clock:",
+        "outlookcal:",
+        "shell:recyclebinfolder",
+    ];
+    let lower = s.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+        && !s.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}'))
 }
 
 /// The part of an http(s) URL after `scheme://`: needs a host, and no

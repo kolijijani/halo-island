@@ -11,7 +11,7 @@ pub const KEY_SHA256: &str = "ca7c4d170fc8ce338cfc526a260d6ed7997e7ffc6aac1b2688
 
 /// The license server's redeem API (`server/license-server.mjs`), public
 /// through Tailscale Funnel. `HALO_LICENSE_URL` overrides it for tests.
-pub const LICENSE_URL: &str = "https://render-node.tail4b5fea.ts.net:10000";
+pub const LICENSE_URL: &str = "https://halo-license.koliji95.workers.dev";
 
 /// The key as people type it: spaces dropped, letters upper-cased, so
 /// "halo-2026-koliji-9f4c-77b1 " still counts.
@@ -138,17 +138,23 @@ fn check_with(keys: &str, token: &str, device: &str, now: i64, revoked: bool, ve
     Ok(t.grant)
 }
 
-/// How often the app asks `/api/status` while a license is on: once a day,
-/// so a seat taken by another PC (or revoked) drops here within a day.
-pub const STATUS_EVERY_S: i64 = 86_400;
+/// How often the app asks `/api/status` while a license is on: every 5 min
+/// (matches the Worker's 10-min alive window) so a second PC knows whether
+/// this one is still online. Paused when locked, display off, or battery saver.
+pub const STATUS_EVERY_S: i64 = 300;
 /// After a look that couldn't be made (offline, server down): an hour.
 pub const STATUS_RETRY_S: i64 = 3600;
 
 /// What `/api/status` said about this install's license.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Standing {
     /// Still this install's: Pro stays on.
     Stands,
+    /// Still this install's, with a fresh token (e.g. after taking over from
+    /// an offline device).
+    StandsRefreshed(String),
+    /// Another device is currently online with this license; prompt the user.
+    Conflict { active_device: String },
     /// Gone: another PC took the seat or an admin revoked it (`Revoked`), or
     /// its days are over (`Expired`). Pro goes off here.
     Ends(Refusal),
@@ -163,7 +169,13 @@ pub enum Standing {
 pub fn standing(http: u16, body: &str) -> Standing {
     let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     match (http, v["state"].as_str()) {
-        (200, Some("active")) => Standing::Stands,
+        (200, Some("active")) => match v["token"].as_str().filter(|t| !t.is_empty()) {
+            Some(token) => Standing::StandsRefreshed(token.to_string()),
+            None => Standing::Stands,
+        },
+        (200, Some("conflict")) => Standing::Conflict {
+            active_device: v["active_device"].as_str().unwrap_or("another PC").to_string(),
+        },
         (200, Some("expired")) => Standing::Ends(Refusal::Expired),
         (200, Some("revoked" | "unused" | "lapsed")) => Standing::Ends(Refusal::Revoked),
         _ => Standing::Unknown,
@@ -335,6 +347,9 @@ mod tests {
     #[test]
     fn the_servers_status_reads_fail_safe() {
         assert_eq!(standing(200, r#"{"state":"active"}"#), Standing::Stands);
+        assert_eq!(standing(200, r#"{"state":"active","token":"HL1.abc.def"}"#), Standing::StandsRefreshed("HL1.abc.def".into()));
+        assert_eq!(standing(200, r#"{"state":"conflict","active_device":"OFFICE-PC"}"#), Standing::Conflict { active_device: "OFFICE-PC".into() });
+        assert_eq!(standing(200, r#"{"state":"conflict"}"#), Standing::Conflict { active_device: "another PC".into() });
         assert_eq!(standing(200, r#"{"state":"revoked"}"#), Standing::Ends(Refusal::Revoked), "another PC took the seat");
         assert_eq!(standing(200, r#"{"state":"expired"}"#), Standing::Ends(Refusal::Expired));
         assert_eq!(standing(200, r#"{"state":"unused"}"#), Standing::Ends(Refusal::Revoked));

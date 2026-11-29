@@ -17,6 +17,7 @@ pub const WM_APP_EVENT: u32 = WM_APP + 1;
 pub const WM_APP_FRAME: u32 = WM_APP + 2;
 pub const WM_APP_TRAY: u32 = WM_APP + 3;
 pub const WM_APP_APPBAR: u32 = WM_APP + 4;
+pub const WM_APP_DOCK_CLICK: u32 = WM_APP + 5;
 
 /// An HWND that can cross threads (only used for PostMessage).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,8 +119,14 @@ pub enum AppEvent {
     AppleMusic(AppleMusicStatus),
     /// Master volume changed (0..=1).
     Volume { level: f32, muted: bool },
+    /// Default microphone mute state changed (`services::audio`).
+    Mic { muted: bool },
+    /// Screen brightness changed (0..=1; `services::power`).
+    Brightness { level: f32 },
     Power(PowerState),
     Bluetooth { name: String, connected: bool, battery: Option<u8>, audio: bool },
+    /// Initial already-connected Bluetooth audio device discovered silently at startup.
+    BluetoothSeed { name: String, battery: Option<u8> },
     /// Wi-Fi joined, left or another network (`services::network`).
     Wifi(halo_core::popups::Wifi),
     /// A full-screen app took over (or left) the island's monitor. `true` is
@@ -129,6 +136,11 @@ pub enum AppEvent {
     /// Another window came to the foreground on a monitor that isn't
     /// full-screen. It may have made itself topmost and now cover the island.
     Foreground,
+    /// Running top-level windows changed (`services::dock_apps`, only active while Bottom Dock is on).
+    DockAppsChanged,
+    /// A top-level window was minimized natively (e.g. titlebar `_` button or `Win+Down`).
+    /// Carries an optional pre-captured `(Image, [left, top, right, bottom])` taken before it went iconic.
+    DockWindowMinimizing { hwnd: isize, capture: Option<(Image, [i32; 4])> },
     /// Step aside: the app windows at the top edge of the island's monitor
     /// changed (a browser maximized or restored, a window snapped or dragged
     /// to the top). Screen pixels (left, top, right, bottom), each clipped
@@ -160,9 +172,11 @@ pub enum AppEvent {
     Cities { file: String, got: Result<halo_core::prayer::World, halo_core::net::Failure> },
     /// A Halo Pro code redeemed, or why not (`services::license`).
     License(crate::services::license::Redeemed),
-    /// The daily `/api/status` look: whether the license on `seat` still
+    /// The status look: whether the license on `seat` still
     /// holds this install's seat (`services::license::standing_job`).
     LicenseStanding { seat: Option<u32>, standing: halo_core::license::Standing },
+    /// User's choice on the license conflict prompt (`services::license::prompt_conflict`).
+    LicenseConflictChoice { take_over: bool, code: Option<String> },
     /// The Today page's news (`services::news`).
     News(Result<halo_core::news::News, halo_core::net::Failure>),
     /// The Weather widget's reading (`services::weather`).
