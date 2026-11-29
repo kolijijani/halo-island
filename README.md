@@ -2,9 +2,9 @@
 
 <h1 align="center">50 downloads</h1>
 
-<p align="center">of Halo Island for Windows, from GitHub since 14 Nov 2026<br>Latest release, 0.3.0: <b>7</b> · Last 7 days: <b>27</b> · <b>0</b> stars on GitHub</p>
+<p align="center">of Halo Island for Windows, from GitHub since 14 Nov 2026<br>Latest release, 0.3.0: <b>7</b> · Last 7 days: <b>24</b> · <b>0</b> stars on GitHub</p>
 
-<p align="center"><img src="downloads.svg" width="820" alt="Bar chart of downloads per release: 0.3.0 7, 0.2.55 9, 0.2.54 14, 0.2.53 6, 0.2.52 3, 0.2.51 3, 0.2.50 3, 0.2.40 5; and per day, for the last 15 days"></p>
+<p align="center"><img src="downloads.svg" width="820" alt="Bar chart of downloads per release: 0.3.0 7, 0.2.55 9, 0.2.54 14, 0.2.53 6, 0.2.52 3, 0.2.51 3, 0.2.50 3, 0.2.40 5; and per day, for the last 16 days"></p>
 
 ## Per release
 
@@ -24,7 +24,8 @@
 
 | Day | Downloads |
 | --- | --: |
-| Today | 4 |
+| Today | 0 |
+| 28 Nov 2026 | 4 |
 | 27 Nov 2026 | 7 |
 | 26 Nov 2026 | 1 |
 | 25 Nov 2026 | 4 |
@@ -56,4 +57,4 @@
 
 </details>
 
-<sub>Updated 28 Nov 2026, 21:54 UTC by [Download stats](https://github.com/kolijijani/halo-island/actions/workflows/metrics.yml), every hour · Data: [downloads](data/downloads.csv), [CI downloads](data/ci-downloads.csv), [stars](data/repo.csv), [summary.json](summary.json)</sub>
+<sub>Updated 29 Nov 2026, 03:19 UTC by [Download stats](https://github.com/kolijijani/halo-island/actions/workflows/metrics.yml), every hour · Data: [downloads](data/downloads.csv), [CI downloads](data/ci-downloads.csv), [stars](data/repo.csv), [summary.json](summary.json)</sub>
