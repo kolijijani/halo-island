@@ -117,7 +117,7 @@ async function handleRedeem(env, body, now) {
     return json(400, { error: 'malformed' });
   }
 
-  const hash = await sha256Hex(code);
+  const hash = await sha256Hex('halo-license/1 code\n' + code);
   const l = await env.DB.prepare('SELECT * FROM licenses WHERE code_hash = ?').bind(hash).first();
   if (!l) return json(404, { error: 'unknown_code' });
 
