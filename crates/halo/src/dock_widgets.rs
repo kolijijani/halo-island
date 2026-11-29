@@ -403,11 +403,16 @@ impl DockWidgets {
     }
 
     pub fn is_wide_slot(&self, slot: usize) -> bool {
-        (slot == 0 && self.widget_at(1) == "span") || (slot == 2 && self.widget_at(3) == "span")
+        (slot == 0 && matches!(self.widget_at(1), "span" | "strip"))
+            || (slot == 2 && matches!(self.widget_at(3), "span" | "strip"))
+    }
+
+    pub fn is_strip_slot(&self, slot: usize) -> bool {
+        (slot == 0 && self.widget_at(1) == "strip") || (slot == 2 && self.widget_at(3) == "strip")
     }
 
     pub fn tile_rect(&self, slot: usize) -> Rect {
-        if (slot == 1 || slot == 3) && self.widget_at(slot) == "span" {
+        if (slot == 1 || slot == 3) && matches!(self.widget_at(slot), "span" | "strip") {
             return Rect::new(0.0, 0.0, 0.0, 0.0);
         }
         let (col, row) = (slot % 2, slot / 2);
@@ -418,13 +423,18 @@ impl DockWidgets {
         } else {
             WIDGET_TILE
         };
-        Rect::new(x, y, w, WIDGET_TILE)
+        let h = if self.is_strip_slot(slot) {
+            WIDGET_TILE * 0.5 - 4.0
+        } else {
+            WIDGET_TILE
+        };
+        Rect::new(x, y, w, h)
     }
 
     pub fn tile_at_point(&self, pt: Point) -> Option<usize> {
         (0..4).find(|&i| {
             let k = self.widget_at(i);
-            if k == "none" || k == "span" {
+            if k == "none" || k == "span" || k == "strip" {
                 return false;
             }
             self.tile_rect(i).contains(pt)
@@ -566,7 +576,7 @@ impl DockWidgets {
 
         for i in 0..4 {
             let kind = &widgets[i];
-            if kind == "none" || kind == "span" {
+            if kind == "none" || kind == "span" || kind == "strip" {
                 continue;
             }
             let tr = tile_rects[i];
@@ -832,6 +842,24 @@ impl DockWidgets {
 
         let track_col = if look.light { Color::black(0.12) } else { Color::white(0.14) };
         let glow_col = accent.with_alpha(0.38);
+        let strip = tr.h < WIDGET_TILE - 20.0;
+
+        if strip {
+            // 4x1 Slim Karaoke Strip
+            let title_st = TextStyle::new(11.5).weight(Weight::Bold).color(accent);
+            c.text(&format!("♪ {}", live.media_title), Rect::new(tr.x + 16.0, tr.y + 12.0, 110.0, 18.0), &title_st);
+            let lyr = if live.media_lyric.is_empty() { &live.media_artist } else { &live.media_lyric };
+            let lr = Rect::new(tr.x + 132.0, tr.y + 10.0, tr.w - 148.0, 44.0);
+            let glow_st = TextStyle::new(13.0).weight(Weight::Bold).color(glow_col).wrap();
+            c.text(lyr, Rect::new(lr.x, lr.y + 1.0, lr.w, lr.h), &glow_st);
+            let cur_st = TextStyle::new(13.0).weight(Weight::Bold).color(look.ink).wrap();
+            c.text(lyr, lr, &cur_st);
+            let bar = Rect::new(tr.x + 16.0, tr.bottom() - 12.0, tr.w - 32.0, 3.0);
+            c.fill_rrect(bar, 1.5, track_col);
+            let fill_w = (bar.w * live.media_progress.clamp(0.0, 1.0)).max(4.0);
+            c.fill_rrect(Rect::new(bar.x, bar.y, fill_w, bar.h), 1.5, accent);
+            return;
+        }
 
         if wide {
             // 2x1 Wide Karaoke Layout: Left = track info + progress, Right = 3-line glowing lyrics
@@ -913,8 +941,16 @@ impl DockWidgets {
             .weather_temp_c
             .map(|t| format!("{t}°"))
             .unwrap_or_else(|| "—°".to_string());
-        let temp_st = TextStyle::new(if wide { 56.0 } else { 46.0 }).weight(Weight::Regular).color(look.ink);
+        let strip = tr.h < WIDGET_TILE - 20.0;
         let desc = if live.weather_desc.is_empty() { "Waiting for weather" } else { &live.weather_desc };
+        if strip {
+            let temp_st = TextStyle::new(30.0).weight(Weight::Regular).color(look.ink);
+            c.text(&temp_txt, Rect::new(tr.x + 16.0, tr.y + 32.0, 80.0, 36.0), &temp_st);
+            let desc_st = TextStyle::new(13.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.88));
+            c.text(desc, Rect::new(tr.x + 104.0, tr.y + 38.0, tr.w - 120.0, 24.0), &desc_st);
+            return;
+        }
+        let temp_st = TextStyle::new(if wide { 56.0 } else { 46.0 }).weight(Weight::Regular).color(look.ink);
         if wide {
             c.text(&temp_txt, Rect::new(tr.x + 16.0, tr.y + 42.0, 130.0, 64.0), &temp_st);
             let desc_st = TextStyle::new(16.0).weight(Weight::Semibold).color(look.ink.with_alpha(0.90)).wrap();
@@ -1195,25 +1231,27 @@ impl DockWidgets {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
             if slot == 0 || slot == 2 {
-                let is_wide = self.is_wide_slot(slot);
-                let partner = slot + 1;
-                push_item(
-                    "Wide Layout (2×1)",
-                    is_wide,
-                    true,
+                let is_strip = self.is_strip_slot(slot);
+                let is_wide = self.is_wide_slot(slot) && !is_strip;
+                let is_compact = !self.is_wide_slot(slot);
+                let set_size = |val: &'static str| -> Box<dyn FnOnce(&mut DockWidgets, &MonitorInfo) -> Option<WidgetsAction>> {
+                    let partner = slot + 1;
                     Box::new(move |w, _| {
                         while w.items.len() <= partner {
                             w.items.push("none".into());
                         }
-                        w.items[partner] = if is_wide { "none".into() } else { "span".into() };
+                        w.items[partner] = val.into();
                         w.dirty = true;
                         Some(WidgetsAction::SaveLayout {
                             items: w.items.clone(),
                             position: w.position.clone(),
                             offset: w.offset,
                         })
-                    }),
-                );
+                    })
+                };
+                push_item("Size: 2×2 (Compact)", is_compact, true, set_size("none"));
+                push_item("Size: 4×2 (Wide)", is_wide, true, set_size("span"));
+                push_item("Size: 4×1 (Slim Strip)", is_strip, true, set_size("strip"));
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             }
 
