@@ -357,6 +357,8 @@ pub struct PageUiState {
     /// a redemption or Deactivate, never polled (Settings › Halo Pro).
     pub license: Option<Result<halo_core::license::Grant, Option<halo_core::license::Refusal>>>,
     pub license_device: Option<String>,
+    /// In-app license conflict prompt: `(active_device, pending_code)`.
+    pub license_conflict: Option<(String, Option<String>)>,
     /// The Widgets tab's clipboard search (Halo Pro).
     pub clip_query: String,
     /// The Weather widget's city picker: what's typed (None: closed), and

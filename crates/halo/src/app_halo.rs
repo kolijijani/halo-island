@@ -220,8 +220,10 @@ impl App {
                 }
             }
             Redeemed::Conflict { active_device, code } => {
-                self.st.ui.pro_trouble = Some(format!("Active on {active_device}. Choose whether to use it on this PC."));
-                crate::services::license::prompt_conflict(active_device, Some(code), self.sink.clone());
+                self.st.ui.license_conflict = Some((active_device, Some(code)));
+                if !matches!(self.mode, crate::app::Mode::Expanded(_)) {
+                    self.st.cmds.push(crate::commands::Command::SetPage(crate::pages::PageKind::Settings));
+                }
             }
             Redeemed::Refused(w) => self.st.ui.pro_trouble = Some(w.into()),
             Redeemed::Trouble(t) => self.st.ui.pro_trouble = Some(t),

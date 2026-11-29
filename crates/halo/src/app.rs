@@ -1728,6 +1728,9 @@ impl App {
                         VK_DOWN => Some(KeyInput::Down),
                         VK_HOME => Some(KeyInput::Home),
                         VK_END => Some(KeyInput::End),
+                        VK_A if ctrl => Some(KeyInput::SelectAll),
+                        VK_C if ctrl => Some(KeyInput::Copy),
+                        VK_X if ctrl => Some(KeyInput::Cut),
                         VK_V if ctrl => {
                             if let Some(text) = services::clipboard::read_text(self.hwnd) {
                                 for c in text.chars().filter(|c| !c.is_control()) {
@@ -3881,6 +3884,9 @@ impl App {
                         VK_RIGHT => Some(KeyInput::Right),
                         VK_HOME => Some(KeyInput::Home),
                         VK_END => Some(KeyInput::End),
+                        VK_A if ctrl => Some(KeyInput::SelectAll),
+                        VK_C if ctrl => Some(KeyInput::Copy),
+                        VK_X if ctrl => Some(KeyInput::Cut),
                         VK_V if ctrl => {
                             for c in services::clipboard::read_text(hwnd).unwrap_or_default().chars().filter(|c| !c.is_control()) {
                                 w.view.input.keys.push(KeyInput::Char(c));
@@ -3892,6 +3898,9 @@ impl App {
                     w.view.input.keys.extend(k);
                     w.view.dirty = true;
                     self.paint_settings(deferred);
+                    if let Some(t) = self.settings_win.as_mut().and_then(|w| w.view.input.copy_out.take()) {
+                        services::clipboard::set_text(self.helper, &t);
+                    }
                 } else if ctrl && wp.0 == b'F' as usize {
                     w.view.focus_search();
                     self.paint_settings(deferred);
@@ -4932,7 +4941,10 @@ impl App {
             AppEvent::License(r) => self.on_license(r),
             AppEvent::LicenseStanding { seat, standing } => {
                 if let Some(active_device) = services::license::on_standing(&mut self.st, seat, standing, &mut self.license_look) {
-                    services::license::prompt_conflict(active_device, None, self.sink.clone());
+                    self.st.ui.license_conflict = Some((active_device, None));
+                    if !matches!(self.mode, Mode::Expanded(_)) {
+                        self.st.cmds.push(Command::SetPage(pages::PageKind::Settings));
+                    }
                 }
                 self.sync_dock();
                 self.request_frame();
@@ -6293,6 +6305,41 @@ impl App {
                 } else {
                     draw_content(&mut canvas, &mut self.input, &mut hits, &mut self.st, mode, lay, body, transition, now)
                 };
+                if let Some((active_device, pending_code)) = self.st.ui.license_conflict.clone() {
+                    if matches!(self.mode, Mode::Expanded(_)) {
+                        let mut ui = Ui::new(&mut canvas, &mut self.input, &mut hits, now);
+                        ui.c.fill_rrect(body, 22.0, Color::rgba(0.04, 0.04, 0.06, 0.78));
+                        let cw = (body.w - 36.0).min(340.0);
+                        let ch = 152.0;
+                        let card = Rect::from_center(body.center(), cw, ch);
+                        ui.c.fill_rrect(card, 16.0, Color::rgba(0.09, 0.10, 0.13, 0.98));
+                        ui.c.stroke_rrect(card, 16.0, Color::white(0.14), 1.0);
+                        let inner = card.inset(16.0, 14.0);
+                        ui.c.text(
+                            "Halo Pro License",
+                            Rect::new(inner.x, inner.y, inner.w, 22.0),
+                            &crate::gfx::TextStyle::new(crate::gfx::ts::HEADLINE),
+                        );
+                        let msg = format!("Active on \"{active_device}\". Switch Halo Pro to this PC?");
+                        ui.c.text(
+                            &msg,
+                            Rect::new(inner.x, inner.y + 28.0, inner.w, 46.0),
+                            &crate::gfx::TextStyle::new(crate::gfx::ts::BODY).color(palette::TEXT_DIM).wrap(),
+                        );
+                        let by = inner.bottom() - 32.0;
+                        let bw = (inner.w - 10.0) * 0.5;
+                        let keep_r = Rect::new(inner.x, by, bw, 32.0);
+                        let use_r = Rect::new(inner.x + bw + 10.0, by, bw, 32.0);
+                        if ui.pill_button(wid("license.conflict.keep"), keep_r, "Keep Other", None, palette::SURFACE, palette::TEXT).clicked {
+                            self.st.ui.license_conflict = None;
+                            self.sink.send(AppEvent::LicenseConflictChoice { take_over: false, code: pending_code.clone() });
+                        }
+                        if ui.pill_button(wid("license.conflict.use"), use_r, "Use Here", None, Color::rgba(0.35, 0.62, 1.0, 1.0), Color::white(1.0)).clicked {
+                            self.st.ui.license_conflict = None;
+                            self.sink.send(AppEvent::LicenseConflictChoice { take_over: true, code: pending_code });
+                        }
+                    }
+                }
                 wheel_left = self.input.wheel;
                 if morphing {
                     canvas.pop_shape_mask();
@@ -6331,6 +6378,9 @@ impl App {
                     self.page_switch_t = now;
                 }
             }
+        }
+        if let Some(t) = self.input.copy_out.take() {
+            services::clipboard::set_text(self.helper, &t);
         }
         self.input.end_frame();
 
