@@ -240,8 +240,9 @@ fn run(selftest_dir: Option<String>) -> Result<i32> {
     app.st.ui.license_device = services::license::device();
     APP.with(|c| *c.borrow_mut() = Some(app));
     with_app(|app| app.start());
-    // Auto-open Quick Setup once on first run for brand-new users.
-    if s_out == LoadOutcome::Missing && !is_selftest {
+    // Auto-open Quick Setup once on first run for brand-new users (skipped when
+    // HALO_HOME isolates a smoke or weight run).
+    if s_out == LoadOutcome::Missing && !is_selftest && !paths::has_home_override() {
         with_app(|app| {
             let mut deferred = Vec::new();
             app.open_settings_window(Some(crate::settings_window::Section::QuickSetup), &mut deferred);

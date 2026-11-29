@@ -3449,20 +3449,20 @@ mod tests {
     #[test]
     fn the_news_source_steps_through_the_presets_and_starts_over() {
         let mut st = state();
-        assert_eq!(row(Section::General, &st, Key::NewsFeed).map(|i| i.ctl), Some(Ctl::Stepper("BBC World".into())));
+        assert_eq!(row(Section::General, &st, Key::NewsFeed).map(|i| i.ctl), Some(Ctl::Stepper("Astro Awani".into())));
         st.news.asked();
         apply(&mut st, Key::NewsFeed, Act::Step(1));
-        assert_eq!(st.settings.news_feed, "CNA");
+        assert_eq!(st.settings.news_feed, "BBC World");
         assert!(st.cmds.contains(&Command::SaveSettings));
         assert!(!st.news.asking, "another source starts over");
         apply(&mut st, Key::NewsFeed, Act::Step(-1));
         apply(&mut st, Key::NewsFeed, Act::Step(-1));
-        assert_eq!(st.settings.news_feed, "Bernama", "wraps around");
+        assert_eq!(st.settings.news_feed, "Sinar Harian", "wraps around");
         // An address of its own (typed into settings.json) shows as such, and a step goes to the first preset.
         st.settings.news_feed = "https://example.org/feed.xml".into();
         assert_eq!(row(Section::General, &st, Key::NewsFeed).map(|i| i.ctl), Some(Ctl::Stepper("Your own feed".into())));
         apply(&mut st, Key::NewsFeed, Act::Step(-1));
-        assert_eq!(st.settings.news_feed, "BBC World");
+        assert_eq!(st.settings.news_feed, "Astro Awani");
     }
 
     /// Add fills every slot the copy promises, each one saved and shown on

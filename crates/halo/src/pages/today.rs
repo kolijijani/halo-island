@@ -392,7 +392,7 @@ mod tests {
         let mut st = state();
         st.unix = 1_794_564_000;
         assert_eq!(empty_line(&st).as_deref(), Some("Getting the news…"));
-        assert_eq!(feed_name(&st.settings.news_feed), "BBC World");
+        assert_eq!(feed_name(&st.settings.news_feed), "Astro Awani");
         let (first, last) = (halo_core::news::RETRY_FIRST_S, halo_core::news::RETRY_LAST_S);
         st.news.came(Err(Failure::Offline), st.unix, first, last);
         assert!(empty_line(&st).unwrap().starts_with("No internet"));

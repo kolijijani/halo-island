@@ -11,6 +11,10 @@ fn home_override() -> Option<PathBuf> {
     std::env::var_os("HALO_HOME").map(PathBuf::from)
 }
 
+pub fn has_home_override() -> bool {
+    home_override().is_some()
+}
+
 fn env_dir(var: &str) -> PathBuf {
     std::env::var_os(var)
         .map(PathBuf::from)

@@ -3555,14 +3555,14 @@ impl SelfTest {
         if w <= 0 || h <= 0 || px.len() != (w as usize) * (h as usize) * 4 {
             checks.push(check("pixels", false, format!("{w}x{h} frame with {} bytes", px.len())));
         } else if scene.rests_aside() {
-            // Halo's mini handle: drawn (so Halo still shows it runs), small.
-            let seen = px.chunks_exact(4).filter(|p| p[3] > 200).count();
-            checks.push(check("aside-handle-drawn", seen > 0, format!("{seen} opaque pixels")));
+            // Halo's mini handle: drawn (120x4 capsule at unthemed 0.42..0.48 alpha), small.
+            let seen = px.chunks_exact(4).filter(|p| p[3] > 80).count();
+            checks.push(check("aside-handle-drawn", seen > 0, format!("{seen} handle pixels")));
             let (mode, aside) = app.selftest_mode();
             checks.push(check(
                 "aside-handle",
-                mode == Mode::Aside && aside && (body.w - 34.0).abs() < 0.5 && (body.h - 8.0).abs() < 0.5,
-                format!("{mode:?} (stepped aside: {aside}), body {:.1}x{:.1} DIP, want Halo's 34x8 handle", body.w, body.h),
+                mode == Mode::Aside && aside && (body.w - crate::activities::HANDLE_W).abs() < 0.5 && (body.h - 8.0).abs() < 0.5,
+                format!("{mode:?} (stepped aside: {aside}), body {:.1}x{:.1} DIP, want Halo's {:.0}x8 handle", body.w, body.h, crate::activities::HANDLE_W),
             ));
         } else {
             let cx = ((body.x + body.w / 2.0) * scale).floor() as i32;
