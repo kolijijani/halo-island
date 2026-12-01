@@ -49,7 +49,7 @@ const DEVICE_RE = /^[0-9a-f]{64}$/;
 const LIC_RE = /^[0-9a-f]{32}$/;
 
 const SECURITY_HEADERS = [
-  ['Content-Security-Policy', "default-src 'none'; style-src 'self'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"],
+  ['Content-Security-Policy', "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self'; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"],
   ['Referrer-Policy', 'no-referrer'],
   ['X-Content-Type-Options', 'nosniff'],
   ['Cache-Control', 'no-store'],
@@ -201,12 +201,34 @@ export function stateOf(l, now) {
   return 'active';
 }
 
+function syncLicenseToD1(l) {
+  const acct = process.env.CF_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT_ID;
+  const tok = process.env.CF_API_TOKEN || process.env.CLOUDFLARE_API_TOKEN;
+  const db = process.env.CF_D1_ID;
+  if (!acct || !tok || !db) return;
+  const known = JSON.stringify(Array.isArray(l.known_devices) ? l.known_devices : []);
+  fetch(`https://api.cloudflare.com/client/v4/accounts/${acct}/d1/database/${db}/query`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sql: 'INSERT INTO licenses (id, code_hash, kind, days, created_at, revoked_at, redeemed_at, expires_at, seat, device_sha256, device_name, last_seen_at, known_devices) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET revoked_at = excluded.revoked_at',
+      params: [
+        l.id, l.code_sha256, l.kind, l.days ?? null, l.created_at,
+        l.revoked_at ?? null, l.redeemed_at ?? null, l.expires_at ?? null,
+        Number(l.seat ?? 0), l.device_sha256 ?? null, l.device_name ?? null,
+        l.last_seen_at ?? null, known,
+      ],
+    }),
+  }).catch((err) => console.error('D1 sync failed:', err?.message || err));
+}
+
 /** Make `count` keys. Returns the codes; with `sealKey`, each is kept sealed so the portal can show it again. */
 export function makeKeys(store, { kind, days, count, note, actor, sealKey }, now = Date.now()) {
   if (!['pro', 'trial'].includes(kind)) throw new UserError('Pick Pro or trial Pro.');
   const d = days === '' || days == null ? null : Number(days);
   if (kind === 'trial' && d == null) throw new UserError('A trial needs a length in days.');
   if (d != null && (!Number.isInteger(d) || d < 1 || d > LIMITS.maxDays)) throw new UserError(`Days: a whole number from 1 to ${LIMITS.maxDays}.`);
+
   const n = Number(count);
   if (!Number.isInteger(n) || n < 1 || n > LIMITS.keysPerBatch) throw new UserError(`How many: 1 to ${LIMITS.keysPerBatch}.`);
   const cleanNote = String(note ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, LIMITS.noteMax);
@@ -230,6 +252,7 @@ export function makeKeys(store, { kind, days, count, note, actor, sealKey }, now
       revoked_at: null,
     };
     store.data.licenses.push(l);
+    syncLicenseToD1(l);
     codes.push({ id: l.id, code });
   }
   store.save();
@@ -243,8 +266,17 @@ export function revoke(store, id, actor, now = Date.now()) {
   if (!l.revoked_at) {
     l.revoked_at = now;
     store.save();
+    syncLicenseToD1(l);
   }
   store.audit({ action: 'revoke', actor, id });
+}
+
+export function updateNote(store, id, note, actor) {
+  const l = store.byId(id);
+  if (!l) throw new UserError('No such license.');
+  l.note = String(note ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, LIMITS.noteMax);
+  store.save();
+  store.audit({ action: 'edit_note', actor, id });
 }
 
 /**
@@ -362,108 +394,297 @@ function cookies(req) {
 }
 
 // Admin assets are versioned in their URLs and cached for a year: bump
-// ASSET_V whenever CSS or the fonts change. Pages stay no-store (codes).
-const ASSET_V = 4;
+// ASSET_V whenever CSS, JS or the fonts change. Pages stay no-store (codes).
+const ASSET_V = 5;
 const CACHE_LONG = 'public, max-age=31536000, immutable';
 const FONTS = ['outfit-400.woff2', 'outfit-600.woff2'];
 
-// Black and white, following the OS: black on white by day, white on black
-// at night, greys between. Only badges and the two action buttons keep
-// colour: the Diorama looks' (crates/halo-core/src/look.rs), day and night.
-// Outfit, as Halo writes.
+const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="4.7" y="4.7" width="90.6" height="90.6" rx="20.27" fill="#0C0D10"/><rect x="33.01" y="34.9" width="15.1" height="30.2" rx="7.55" fill="#F2F3F5"/><rect x="51.89" y="34.9" width="15.1" height="30.2" rx="7.55" fill="#F2F3F5"/></svg>`;
+const MANIFEST = JSON.stringify({
+  name: 'Halo Pro keys',
+  short_name: 'Halo Keys',
+  start_url: '/',
+  display: 'standalone',
+  background_color: '#0C0D10',
+  theme_color: '#0C0D10',
+  icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' }],
+});
+
+// Anti-slop Halo Diorama day/night palette with PC Web + Mobile PWA layout.
 const CSS = `@font-face{font-family:Outfit;font-weight:400;font-display:swap;src:url(/fonts/outfit-400.woff2?v=${ASSET_V}) format("woff2")}
 @font-face{font-family:Outfit;font-weight:600;font-display:swap;src:url(/fonts/outfit-600.woff2?v=${ASSET_V}) format("woff2")}
-:root{color-scheme:light dark;--page:#FFFFFF;--pane:#FFFFFF;--field:#FFFFFF;--hover:#F4F4F4;--ink:#000000;--muted:#5C5C5C;--line:#D9D9D9;
---accent:#000000;--accent-ink:#FFFFFF;--tile:#0B0D12;--eyes:#F2F5FA;
---primary:#4C58A8;--primary-ink:#FFFFFF;--unused:#3B4274;--green:#4A6A30;--red:#B0392D;--yellow:#86600E;--orange:#9E5418;--mono:ui-monospace,"Cascadia Mono",Menlo,Consolas,monospace}
-@media (prefers-color-scheme:dark){:root{--page:#000000;--pane:#000000;--field:#0D0D0D;--hover:#161616;--ink:#FFFFFF;--muted:#A3A3A3;--line:#333333;
---accent:#FFFFFF;--accent-ink:#000000;--tile:#F2F5FA;--eyes:#0B0D12;
---primary:#E9AE3A;--primary-ink:#1B1D40;--unused:#7AB0FF;--green:#5FD068;--red:#FF6A5E;--yellow:#FFD76A;--orange:#F2B550}}
+:root{color-scheme:light dark;--bg:#F5F5F3;--surface:#FFFFFF;--surface-2:#EFEFED;--hover:#F8F8F6;--ink:#111214;--muted:#64676E;--border:#E2E3DF;--border-strong:#C9CBC5;
+--tile:#111214;--eyes:#FFFFFF;--primary:#4C58A8;--primary-ink:#FFFFFF;
+--green:#2B6E3F;--blue:#3B4C99;--amber:#8F6408;--orange:#A34E14;--red:#B4322A;
+--shadow-sm:0 1px 2px rgba(17,18,20,.04);--shadow-md:0 4px 12px rgba(17,18,20,.06);
+--mono:ui-monospace,"Cascadia Mono",Menlo,Consolas,monospace}
+@media (prefers-color-scheme:dark){:root:not([data-mode="light"]){--bg:#0C0D10;--surface:#14161B;--surface-2:#1B1E25;--hover:#191C23;--ink:#F2F3F5;--muted:#8B909B;--border:#242730;--border-strong:#373B47;
+--tile:#F2F3F5;--eyes:#0C0D10;--primary:#E9AE3A;--primary-ink:#14161F;
+--green:#58C773;--blue:#78A9FF;--amber:#F0C65A;--orange:#E89B4B;--red:#F2685E;
+--shadow-sm:0 1px 2px rgba(0,0,0,.25);--shadow-md:0 6px 18px rgba(0,0,0,.35)}}
+:root[data-mode="dark"]{color-scheme:dark;--bg:#0C0D10;--surface:#14161B;--surface-2:#1B1E25;--hover:#191C23;--ink:#F2F3F5;--muted:#8B909B;--border:#242730;--border-strong:#373B47;
+--tile:#F2F3F5;--eyes:#0C0D10;--primary:#E9AE3A;--primary-ink:#14161F;
+--green:#58C773;--blue:#78A9FF;--amber:#F0C65A;--orange:#E89B4B;--red:#F2685E;
+--shadow-sm:0 1px 2px rgba(0,0,0,.25);--shadow-md:0 6px 18px rgba(0,0,0,.35)}
+:root[data-mode="light"]{color-scheme:light}
 *{box-sizing:border-box}
-body{margin:0;font:400 15px/22px Outfit,system-ui,sans-serif;color:var(--ink);background:var(--page)}
-h1{font-size:28px;line-height:34px;font-weight:600;margin:0}
-h2{font-size:18px;line-height:24px;font-weight:600;margin:0 0 16px}
-p{margin:0}a{color:var(--ink)}
+html,body{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--ink);font:400 14.5px/21px Outfit,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
 code,.mono,textarea{font-family:var(--mono)}
-:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button,input,select,textarea{font:inherit;color:inherit}
+a{color:inherit;text-decoration:none}
+:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.hidden{display:none!important}
 .muted{color:var(--muted)}
-.bar{background:var(--pane);border-bottom:1px solid var(--line)}
-.bar-in{max-width:1200px;margin:0 auto;padding:0 24px;height:56px;display:flex;align-items:center;gap:24px}
-.brand{display:flex;align-items:center;gap:12px;font-weight:600;color:var(--ink);text-decoration:none}
-.mark{width:28px;height:28px;display:block}.mark rect{fill:var(--eyes)}.mark .tile{fill:var(--tile)}
-.tabs{display:flex;gap:24px;align-self:stretch;flex:1}
-.tabs a{display:flex;align-items:center;color:var(--muted);text-decoration:none;font-weight:600;border-bottom:2px solid transparent;margin-bottom:-1px}
-.tabs a:hover{color:var(--ink)}.tabs a[aria-current]{color:var(--ink);border-bottom-color:var(--accent)}
-.link-btn{background:none;border:0;padding:8px 0;font:600 15px/22px Outfit,system-ui,sans-serif;color:var(--muted);cursor:pointer}.link-btn:hover{color:var(--ink)}
-main{max-width:1200px;margin:0 auto;padding:32px 24px 48px;display:grid;grid-template-columns:minmax(0,1fr);gap:24px}
-.head{display:grid;gap:4px}
-.card{background:var(--pane);border:1px solid var(--line);border-radius:20px;padding:24px}
-.flush{padding:0;overflow-x:auto}
-.error{background:var(--hover);color:var(--ink);border:1px solid var(--ink);border-radius:10px;padding:12px 16px;font-weight:600}
-.card>.error{margin-bottom:16px}
-label{display:grid;gap:4px;font-size:12px;line-height:16px;font-weight:600;letter-spacing:.02em;color:var(--muted)}
-input,select{font:400 15px/22px Outfit,system-ui,sans-serif;color:var(--ink);background:var(--field);border:1px solid var(--line);border-radius:10px;height:40px;padding:0 12px;width:100%}
-button{font:600 15px/22px Outfit,system-ui,sans-serif;border-radius:10px;cursor:pointer}
-.primary{height:40px;padding:0 20px;border:0;background:var(--primary);color:var(--primary-ink)}
-.danger{height:32px;padding:0 12px;border:0;background:var(--red);color:var(--pane);font-size:13px}
-.make{display:grid;grid-template-columns:1fr 1fr 1fr 2fr auto;gap:12px;align-items:end}
-.make+p{margin-top:12px;font-size:14px}
-.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px}
-.stat{background:var(--pane);border:1px solid var(--line);border-radius:20px;padding:16px;display:grid;gap:8px;justify-items:start}
-.stat b{font-size:28px;line-height:34px;font-weight:600;font-variant-numeric:tabular-nums}
-.badge{display:inline-block;border-radius:999px;padding:2px 10px;font-size:12px;line-height:16px;font-weight:600;letter-spacing:.02em;color:var(--c,var(--muted));background:color-mix(in srgb,var(--c,var(--muted)) 14%,transparent)}
-.s-active,.a-create,.a-redeem,.a-reissue{--c:var(--green)}.s-unused{--c:var(--unused)}.s-expired{--c:var(--yellow)}
-.s-revoked,.a-login_failed,.a-login_blocked{--c:var(--red)}.a-revoke{--c:var(--orange)}.a-view_key{--c:var(--yellow)}.a-seat_move{--c:var(--unused)}
-table{border-collapse:separate;border-spacing:0;width:100%;font-size:14px;line-height:20px;font-variant-numeric:tabular-nums}
-th{position:sticky;top:0;background:var(--pane);text-align:left;font-size:12px;line-height:16px;font-weight:600;letter-spacing:.02em;color:var(--muted);padding:12px 10px;border-bottom:1px solid var(--line)}
-th:first-child{border-top-left-radius:20px}th:last-child{border-top-right-radius:20px}
-td{padding:10px;border-bottom:1px solid var(--line);vertical-align:middle;white-space:nowrap}
-.wrap{white-space:normal;overflow-wrap:anywhere}
-tr:last-child td{border-bottom:0}
-tbody tr:hover td,tr:has(details[open]) td{background:var(--hover)}
-td code{font-size:13px}
-.note{max-width:150px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.empty{padding:32px 24px;text-align:center}
-details summary{list-style:none;display:inline-flex;align-items:center;height:32px;padding:0 12px;border:1px solid var(--line);border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
-details summary::-webkit-details-marker{display:none}
-.acts{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;align-items:flex-start}.acts details form{justify-items:end;text-align:right}.danger{white-space:nowrap}.acts form{margin:0}
-.ghost{height:32px;padding:0 12px;border:1px solid var(--line);background:none;color:var(--ink);font-size:13px;white-space:nowrap}.ghost:hover{border-color:var(--ink)}
-details[open] summary{border-color:var(--red);color:var(--red)}
-details form{display:grid;gap:4px;justify-items:start;margin-top:8px;font-size:12px}
-.once{border-left:4px solid var(--ink)}
-.once h2{display:flex;gap:8px;align-items:center;margin-bottom:4px}.once h2 svg{width:20px;height:20px;color:var(--ink);flex:none}
-.once ul{list-style:none;margin:16px 0 0;padding:0;display:grid;gap:8px}
-.once li{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}
-.once code{font-size:22px;line-height:30px;user-select:all;overflow-wrap:anywhere}
-.once label{margin-top:16px}
-textarea{font-size:14px;line-height:20px;color:var(--ink);background:var(--field);border:1px solid var(--line);border-radius:10px;padding:12px;width:100%;resize:vertical}
-.login{min-height:100vh;display:grid;place-items:center;padding:24px}
-.login .card{width:min(360px,100%);display:grid;gap:16px;justify-items:center;text-align:center}
-.login .mark{width:56px;height:56px}.login form{display:grid;gap:12px;width:100%;text-align:left}.login .primary{width:100%}.login .error{width:100%;text-align:left}
-@media (max-width:640px){
-.bar-in{padding:0 16px;gap:16px}.brand span{display:none}
-main{padding:24px 16px 40px}
-.make{grid-template-columns:1fr}.stats{grid-template-columns:1fr 1fr}
-table,tbody,tr,td{display:block}thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
-tr{padding:12px 16px;border-bottom:1px solid var(--line)}tr:last-child{border-bottom:0}
-td{display:flex;justify-content:space-between;gap:16px;padding:4px 0;border:0;background:none!important}
-td[data-label]::before{content:attr(data-label);flex:none;color:var(--muted);font-size:12px;font-weight:600;letter-spacing:.02em}
-.note,.wrap{max-width:none;white-space:normal;text-align:right}.once code{font-size:18px;line-height:26px}td:empty{display:none}
+.topbar{position:sticky;top:0;z-index:50;background:color-mix(in srgb,var(--bg) 90%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
+.topbar-in{max-width:1100px;margin:0 auto;padding:0 24px;height:58px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:16px}
+.brand{display:inline-flex;align-items:center;gap:10px;font-weight:600;font-size:15px;justify-self:start}
+.mark{width:26px;height:26px;display:block;flex:none}.mark .tile{fill:var(--tile)}.mark rect:not(.tile){fill:var(--eyes)}
+.seg-nav{display:inline-flex;padding:3px;border-radius:999px;background:var(--surface-2);border:1px solid var(--border)}
+.seg-nav a{color:var(--muted);padding:6px 16px;border-radius:999px;font-size:13.5px;font-weight:600;transition:background .12s,color .12s}
+.seg-nav a:hover{color:var(--ink)}.seg-nav a[aria-current]{background:var(--surface);color:var(--ink);box-shadow:var(--shadow-sm)}
+.top-right{display:flex;align-items:center;gap:8px;justify-self:end}.top-right form{margin:0}
+.icon-btn{width:34px;height:34px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);display:grid;place-items:center;cursor:pointer}
+.icon-btn:hover{color:var(--ink);border-color:var(--border-strong)}
+.text-btn{height:34px;padding:0 13px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.text-btn:hover{color:var(--ink);border-color:var(--border-strong)}
+.shell{max-width:1100px;margin:0 auto;padding:0 24px 64px}
+.head-row{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;padding:24px 0 18px;flex-wrap:wrap}
+.head-row h1{margin:0;font-size:26px;line-height:32px;font-weight:600;letter-spacing:-.02em}
+.sub{color:var(--muted);font-size:13.5px;margin-top:4px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.dot-tag{display:inline-flex;align-items:center;gap:6px;font-size:12.5px}
+.dot-tag i{width:6px;height:6px;border-radius:50%;background:var(--green);display:inline-block}
+.dot-tag.warn i{background:var(--red)}.dot-tag.idle i{background:var(--muted)}
+.head-acts{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.head-acts form{margin:0}
+.btn-primary{height:38px;padding:0 16px;border:0;border-radius:999px;background:var(--primary);color:var(--primary-ink);font-size:13.5px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.btn-primary:hover{filter:brightness(1.06)}
+.btn-ghost{height:30px;padding:0 11px;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--ink);font-size:12.5px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.btn-ghost:hover{border-color:var(--border-strong);background:var(--surface-2)}
+.btn-danger{height:28px;padding:0 11px;border:0;border-radius:999px;background:var(--red);color:#fff;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
+.error{background:color-mix(in srgb,var(--red) 11%,transparent);color:var(--red);border:1px solid color-mix(in srgb,var(--red) 36%,transparent);border-radius:10px;padding:10px 14px;font-size:13.5px;font-weight:600;margin:0 0 16px}
+.secret-box{background:var(--surface);border:1px solid var(--border-strong);border-left:3px solid var(--primary);border-radius:12px;padding:16px 18px;margin-bottom:18px;box-shadow:var(--shadow-sm)}
+.secret-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.secret-head h2{margin:0;font-size:15.5px;display:flex;align-items:center;gap:7px}.secret-head svg{width:17px;height:17px;color:var(--primary)}
+.secret-list{display:grid;gap:8px;margin-top:12px}
+.secret-item{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 12px;border-radius:8px;background:var(--surface-2)}
+.secret-item code{font-size:17px;font-weight:600;letter-spacing:.04em;user-select:all;overflow-wrap:anywhere}
+.copy-acts{display:flex;gap:6px;flex-wrap:wrap}
+.drawer{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:20px;margin-bottom:18px;box-shadow:var(--shadow-sm)}
+.drawer-grid{display:grid;grid-template-columns:130px 110px 90px 1fr auto;gap:10px;align-items:end}
+label.fld{display:grid;gap:5px;font-size:12px;font-weight:600;color:var(--muted)}
+.inp,textarea{width:100%;height:38px;padding:0 11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--ink);font-size:14px}
+textarea{height:auto;padding:10px;resize:vertical}
+.inp:focus,textarea:focus{border-color:var(--primary);outline:none}
+.day-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;align-items:center}
+.chip{height:26px;padding:0 10px;border-radius:999px;border:1px solid var(--border);background:var(--surface-2);color:var(--muted);font-size:12px;font-weight:600;cursor:pointer}
+.chip:hover{color:var(--ink);border-color:var(--border-strong)}
+.policy{margin:10px 0 0;font-size:12.5px;color:var(--muted);line-height:1.5}
+.controls{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+.search-bar{display:flex;align-items:center;gap:8px;flex:1 1 280px;max-width:480px}
+.search-wrap{position:relative;flex:1}
+.search-icon{position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--muted);pointer-events:none;width:15px;height:15px}
+.search-inp{width:100%;height:38px;padding:0 34px 0 36px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--ink);font-size:13.5px;box-shadow:var(--shadow-sm)}
+.search-inp:focus{border-color:var(--border-strong);outline:none}
+.search-clr{position:absolute;right:8px;top:50%;transform:translateY(-50%);border:0;background:var(--surface-2);color:var(--muted);width:20px;height:20px;border-radius:50%;cursor:pointer;display:grid;place-items:center;font-size:13px;line-height:1}
+.sort-sel{height:38px;padding:0 12px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--ink);font-size:13px;box-shadow:var(--shadow-sm);cursor:pointer}
+.pills{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.pill{height:32px;padding:0 11px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:12.5px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.pill:hover{color:var(--ink);border-color:var(--border-strong)}
+.pill.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.pill b{opacity:.75;font-size:11.5px}.pill.on b{opacity:1}
+.badge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:600;color:var(--c,var(--muted));background:color-mix(in srgb,var(--c,var(--muted)) 13%,transparent);white-space:nowrap}
+.badge::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.s-active,.a-create,.a-redeem,.a-reissue{--c:var(--green)}.s-unused,.a-seat_move,.a-edit_note{--c:var(--blue)}
+.s-expired,.a-view_key{--c:var(--amber)}.s-lapsed,.a-login,.a-logout{--c:var(--muted)}
+.s-revoked,.a-login_failed,.a-login_blocked{--c:var(--red)}.a-revoke{--c:var(--orange)}
+.list{display:grid;gap:8px}
+.row-card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:13px 16px;display:grid;grid-template-columns:36px 116px 96px minmax(0,1.3fr) 165px auto;gap:14px;align-items:center;box-shadow:var(--shadow-sm);transition:border-color .12s}
+.row-card:hover{border-color:var(--border-strong)}
+.tier-tag{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;font-size:11.5px;font-weight:600;border:1px solid var(--border);background:var(--surface-2);color:var(--ink)}
+.tier-tag.pro{border-color:color-mix(in srgb,var(--primary) 35%,var(--border));color:var(--primary)}
+.cell-id code{font-size:13.5px;font-weight:600}
+.cell-sub{font-size:12px;color:var(--muted);margin-top:2px}
+.cell-note{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cell-seat{font-size:12.5px;color:var(--muted)}.cell-seat code{color:var(--ink);font-size:12px}
+.acts{display:flex;align-items:flex-start;justify-content:flex-end;gap:6px;flex-wrap:wrap}.acts form{margin:0}
+.acts details summary{list-style:none}.acts details summary::-webkit-details-marker{display:none}
+.acts details.rev[open] summary{border-color:var(--red);color:var(--red)}
+.acts details form{display:grid;gap:6px;justify-items:end;margin-top:6px;font-size:12px}
+.note-pop{display:flex!important;gap:6px;align-items:center;margin-top:6px}
+.note-pop input{height:30px;width:190px;font-size:12.5px;padding:0 9px}
+.audit-card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px 16px;display:grid;grid-template-columns:132px minmax(0,1fr) 180px 160px;gap:14px;align-items:center;box-shadow:var(--shadow-sm)}
+.audit-lic{overflow-wrap:anywhere;font-size:12.5px}
+.empty{text-align:center;padding:38px 20px;color:var(--muted);background:var(--surface);border:1px dashed var(--border);border-radius:12px}
+.login-wrap{min-height:100vh;display:grid;place-items:center;padding:24px;position:relative}
+.login-theme{position:absolute;top:18px;right:18px}
+.login-card{width:min(360px,100%);background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:30px 26px;box-shadow:var(--shadow-md)}
+.login-card .mark{width:42px;height:42px;margin-bottom:14px}
+.login-card h1{margin:0 0 4px;font-size:22px;font-weight:600}
+.login-card form{display:grid;gap:14px;margin-top:18px}
+.login-card .btn-primary{width:100%;justify-content:center}
+.pwa-bar{display:none}
+@media (max-width:780px){
+.topbar-in{grid-template-columns:1fr auto;padding:0 16px;height:54px}
+.seg-nav,.top-right .text-btn{display:none}
+.shell{padding:0 14px calc(84px + env(safe-area-inset-bottom))}
+.drawer-grid{grid-template-columns:1fr 1fr}.drawer-grid .span2{grid-column:1/-1}
+.row-card{grid-template-columns:36px 1fr auto;grid-template-areas:"tier id badge" "note note note" "seat seat acts";gap:10px 12px;padding:14px}
+.tier-tag{grid-area:tier}.cell-id{grid-area:id}.cell-badge{grid-area:badge;justify-self:end}
+.cell-note-wrap{grid-area:note}.cell-note{white-space:normal}.cell-seat{grid-area:seat}.acts{grid-area:acts}
+.audit-card{grid-template-columns:1fr auto;gap:6px 10px}
+.pwa-bar{position:fixed;left:0;right:0;bottom:0;z-index:60;display:grid;grid-template-columns:repeat(3,1fr);background:var(--surface);border-top:1px solid var(--border);padding:6px 10px calc(8px + env(safe-area-inset-bottom))}
+.pwa-bar a,.pwa-bar button{border:0;background:transparent;color:var(--muted);display:grid;justify-items:center;padding:8px 4px;font-size:12px;font-weight:600;cursor:pointer;width:100%}
+.pwa-bar a[aria-current]{color:var(--ink)}
+.pwa-bar form{margin:0}
 }`;
+
+const ADMIN_JS = `(() => {
+  const root = document.documentElement;
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  const saved = localStorage.getItem('halo_portal_mode');
+  const prefersDark = () => window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const currentMode = () => root.getAttribute('data-mode') || (prefersDark() ? 'dark' : 'light');
+  const applyMode = (m) => {
+    root.setAttribute('data-mode', m);
+    if (metaTheme) metaTheme.setAttribute('content', m === 'dark' ? '#0C0D10' : '#F5F5F3');
+    localStorage.setItem('halo_portal_mode', m);
+  };
+  if (saved === 'dark' || saved === 'light') applyMode(saved);
+
+  document.querySelectorAll('[data-toggle-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => applyMode(currentMode() === 'dark' ? 'light' : 'dark'));
+  });
+
+  // Drawer toggle
+  const drawer = document.getElementById('make-drawer');
+  document.querySelectorAll('[data-toggle-drawer]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!drawer) return;
+      const open = drawer.classList.toggle('hidden');
+      btn.textContent = open ? '+ Make keys' : 'Close';
+    });
+  });
+
+  // Quick day chips
+  const daysInput = document.querySelector('input[name="days"]');
+  document.querySelectorAll('[data-day-chip]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!daysInput) return;
+      daysInput.value = btn.getAttribute('data-day-chip') || '';
+      daysInput.focus();
+    });
+  });
+
+  // 1-click Copy & Copy message
+  const flash = (btn, text) => {
+    const prev = btn.textContent;
+    btn.textContent = text;
+    setTimeout(() => { btn.textContent = prev; }, 1400);
+  };
+  document.querySelectorAll('[data-copy]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      navigator.clipboard?.writeText(btn.getAttribute('data-copy') || '');
+      flash(btn, 'Copied');
+    });
+  });
+  document.querySelectorAll('[data-copy-msg]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const code = btn.getAttribute('data-copy-msg') || '';
+      navigator.clipboard?.writeText('Halo Pro Key: ' + code + '\\nActivate in Halo Island -> Settings -> Pro (1 PC seat).');
+      flash(btn, 'Message copied');
+    });
+  });
+
+  // Keys search + state filter + sort
+  const list = document.getElementById('keys-list');
+  const search = document.getElementById('key-search');
+  const clearBtn = document.getElementById('key-clear');
+  const sortSel = document.getElementById('key-sort');
+  const emptyFiltered = document.getElementById('keys-empty-filter');
+  let activeState = 'all';
+
+  const applyKeysFilter = () => {
+    if (!list) return;
+    const q = (search?.value || '').trim().toLowerCase();
+    if (clearBtn) clearBtn.classList.toggle('hidden', !q);
+    const cards = Array.from(list.querySelectorAll('.row-card'));
+    const mode = sortSel?.value || 'newest';
+    cards.sort((a, b) => {
+      if (mode === 'expiring') {
+        const ae = Number(a.dataset.exp || Number.MAX_SAFE_INTEGER);
+        const be = Number(b.dataset.exp || Number.MAX_SAFE_INTEGER);
+        return ae - be;
+      }
+      if (mode === 'redeemed') return Number(b.dataset.red || 0) - Number(a.dataset.red || 0);
+      return Number(b.dataset.created || 0) - Number(a.dataset.created || 0);
+    });
+    let shown = 0;
+    for (const c of cards) {
+      const okState = activeState === 'all' || c.dataset.state === activeState;
+      const okQ = !q || (c.dataset.search || '').includes(q);
+      c.classList.toggle('hidden', !(okState && okQ));
+      if (okState && okQ) shown++;
+      list.appendChild(c);
+    }
+    if (emptyFiltered) emptyFiltered.classList.toggle('hidden', shown > 0);
+  };
+
+  document.querySelectorAll('[data-filt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activeState = btn.getAttribute('data-filt') || 'all';
+      document.querySelectorAll('[data-filt]').forEach((b) => b.classList.toggle('on', b === btn));
+      applyKeysFilter();
+    });
+  });
+  search?.addEventListener('input', applyKeysFilter);
+  sortSel?.addEventListener('change', applyKeysFilter);
+  clearBtn?.addEventListener('click', () => { if (search) { search.value = ''; applyKeysFilter(); search.focus(); } });
+
+  // Audit search
+  const aList = document.getElementById('audit-list');
+  const aSearch = document.getElementById('audit-search');
+  const aClear = document.getElementById('audit-clear');
+  const aEmpty = document.getElementById('audit-empty-filter');
+  const applyAuditFilter = () => {
+    if (!aList) return;
+    const q = (aSearch?.value || '').trim().toLowerCase();
+    if (aClear) aClear.classList.toggle('hidden', !q);
+    let shown = 0;
+    for (const c of aList.querySelectorAll('.audit-card')) {
+      const ok = !q || (c.dataset.search || '').includes(q);
+      c.classList.toggle('hidden', !ok);
+      if (ok) shown++;
+    }
+    if (aEmpty) aEmpty.classList.toggle('hidden', shown > 0);
+  };
+  aSearch?.addEventListener('input', applyAuditFilter);
+  aClear?.addEventListener('click', () => { if (aSearch) { aSearch.value = ''; applyAuditFilter(); aSearch.focus(); } });
+
+  // '/' shortcut focuses search
+  window.addEventListener('keydown', (e) => {
+    if (e.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
+      const target = search || aSearch;
+      if (target) { e.preventDefault(); target.focus(); }
+    }
+  });
+})();`;
 
 // Halo the mascot, as the app icon draws him (draw_mascot in tools/make_brand.py).
 const MARK = '<svg class="mark" aria-hidden="true" focusable="false" viewBox="0 0 100 100"><rect class="tile" x="4.7" y="4.7" width="90.6" height="90.6" rx="20.27"/><rect x="33.01" y="34.9" width="15.1" height="30.2" rx="7.55"/><rect x="51.89" y="34.9" width="15.1" height="30.2" rx="7.55"/></svg>';
 const WARN_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2 1 21h22L12 2Zm-1 7h2v6h-2V9Zm0 8h2v2h-2v-2Z"/></svg>';
+const THEME_ICON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>';
+const SEARCH_ICON = '<svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
 
 function page(title, inner) {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Halo Pro keys</title><link rel="stylesheet" href="/admin.css?v=${ASSET_V}"></head><body>${inner}</body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#0C0D10"><meta name="apple-mobile-web-app-capable" content="yes"><title>${esc(title)} · Halo Pro keys</title><link rel="manifest" href="/manifest.json"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="stylesheet" href="/admin.css?v=${ASSET_V}"><script defer src="/admin.js?v=${ASSET_V}"></script></head><body>${inner}</body></html>`;
 }
+
+const csvCell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
 
 /**
  * The server. `opts`: { dataDir, privateKey, adminToken, secureCookie, now }.
  * Returns { admin, redeem } request handlers (tested without listening).
  */
-export function pushCfSync(licenses, cfSyncUrl, cfAdminSecret) {
+export function pushCfSync(licenses, cfSyncUrl, cfAdminSecret, onResult) {
   if (!cfSyncUrl || !cfAdminSecret || !licenses.length) return;
   const payload = licenses.map((l) => ({
     id: l.id,
@@ -484,9 +705,17 @@ export function pushCfSync(licenses, cfSyncUrl, cfAdminSecret) {
     signal: AbortSignal.timeout(8000),
   })
     .then((r) => {
-      if (!r.ok) console.warn(`[cf-sync] HTTP ${r.status}`);
+      if (!r.ok) {
+        console.warn(`[cf-sync] HTTP ${r.status}`);
+        onResult?.(false, `HTTP ${r.status}`);
+      } else {
+        onResult?.(true, 'OK');
+      }
     })
-    .catch((err) => console.warn(`[cf-sync] ${err?.message ?? err}`));
+    .catch((err) => {
+      console.warn(`[cf-sync] ${err?.message ?? err}`);
+      onResult?.(false, err?.message ?? 'Error');
+    });
 }
 
 export function createLicenseServer(opts) {
@@ -495,6 +724,11 @@ export function createLicenseServer(opts) {
   const now = opts.now ?? (() => Date.now());
   const cfSyncUrl = opts.cfSyncUrl ?? process.env.CF_SYNC_URL ?? '';
   const cfAdminSecret = opts.cfAdminSecret ?? process.env.CF_ADMIN_SECRET ?? '';
+  const cfSync = { configured: Boolean(cfSyncUrl && cfAdminSecret), state: 'idle', detail: '' };
+  const trackCfSync = (ok, detail) => {
+    cfSync.state = ok ? 'ok' : 'error';
+    cfSync.detail = detail;
+  };
   const store = new Store(dataDir);
   const publicKey = crypto.createPublicKey(privateKey);
   const kid = keyId(publicKey);
@@ -527,6 +761,9 @@ export function createLicenseServer(opts) {
     const url = new URL(req.url, 'http://admin');
     try {
       if (req.method === 'GET' && url.pathname === '/admin.css') return send(res, 200, CSS, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': CACHE_LONG });
+      if (req.method === 'GET' && url.pathname === '/admin.js') return send(res, 200, ADMIN_JS, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': CACHE_LONG });
+      if (req.method === 'GET' && url.pathname === '/manifest.json') return send(res, 200, MANIFEST, { 'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': CACHE_LONG });
+      if (req.method === 'GET' && url.pathname === '/icon.svg') return send(res, 200, ICON_SVG, { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': CACHE_LONG });
       if (req.method === 'GET' && fonts.has(url.pathname)) return send(res, 200, fonts.get(url.pathname), { 'Content-Type': 'font/woff2', 'Cache-Control': CACHE_LONG });
       if (url.pathname === '/login') {
         if (req.method === 'GET') return send(res, 200, page('Sign in', loginForm()), { 'Content-Type': 'text/html; charset=utf-8' });
@@ -560,7 +797,7 @@ export function createLicenseServer(opts) {
           let codes, error;
           try {
             codes = makeKeys(store, { kind: f.kind, days: f.days, count: f.count, note: f.note, actor, sealKey }, now());
-            pushCfSync(codes.map((c) => store.byId(c.id)).filter(Boolean), cfSyncUrl, cfAdminSecret);
+            pushCfSync(codes.map((c) => store.byId(c.id)).filter(Boolean), cfSyncUrl, cfAdminSecret, trackCfSync);
           } catch (e) {
             if (!(e instanceof UserError)) throw e;
             error = e.message;
@@ -575,12 +812,25 @@ export function createLicenseServer(opts) {
           store.audit({ action: 'view_key', actor, id: l.id });
           return send(res, 200, page('Keys', home(s, store, [{ id: l.id, code }], null, true)), { 'Content-Type': 'text/html; charset=utf-8' });
         }
+        if (url.pathname === '/note') {
+          try {
+            updateNote(store, String(f.id ?? ''), f.note, actor);
+          } catch (e) {
+            if (!(e instanceof UserError)) throw e;
+            return send(res, 404, page('Keys', home(s, store, null, e.message)), { 'Content-Type': 'text/html; charset=utf-8' });
+          }
+          return send(res, 303, '', { Location: '/' });
+        }
+        if (url.pathname === '/sync') {
+          pushCfSync(store.data.licenses, cfSyncUrl, cfAdminSecret, trackCfSync);
+          return send(res, 303, '', { Location: '/' });
+        }
         if (url.pathname === '/revoke') {
           const revId = String(f.id ?? '');
           try {
             revoke(store, revId, actor, now());
             const l = store.byId(revId);
-            if (l) pushCfSync([l], cfSyncUrl, cfAdminSecret);
+            if (l) pushCfSync([l], cfSyncUrl, cfAdminSecret, trackCfSync);
           } catch (e) {
             if (!(e instanceof UserError)) throw e;
             return send(res, 404, page('Keys', home(s, store, null, e.message)), { 'Content-Type': 'text/html; charset=utf-8' });
@@ -596,6 +846,14 @@ export function createLicenseServer(opts) {
       }
       if (req.method === 'GET' && url.pathname === '/') return send(res, 200, page('Keys', home(s, store)), { 'Content-Type': 'text/html; charset=utf-8' });
       if (req.method === 'GET' && url.pathname === '/audit') return send(res, 200, page('Audit', auditPage(s, store)), { 'Content-Type': 'text/html; charset=utf-8' });
+      if (req.method === 'GET' && url.pathname === '/export.csv') {
+        const t = now();
+        const header = 'id,kind,days,state,created_at,redeemed_at,expires_at,seat,note';
+        const lines = [...store.data.licenses]
+          .sort((a, b) => b.created_at - a.created_at)
+          .map((l) => [l.id, l.kind, l.days ?? '', stateOf(l, t), homeTimes(l.created_at), homeTimes(l.redeemed_at), homeTimes(l.expires_at), l.device_sha256 ? `${l.device_sha256.slice(0, 12)} #${l.seat ?? 0}` : '', l.note].map(csvCell).join(','));
+        return send(res, 200, [header, ...lines].join('\n') + '\n', { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="halo-licenses.csv"' });
+      }
       return send(res, 404, 'Not found', { 'Content-Type': 'text/plain' });
     } catch (e) {
       if (e instanceof UserError) return send(res, 400, 'Bad request', { 'Content-Type': 'text/plain' });
@@ -612,9 +870,14 @@ export function createLicenseServer(opts) {
 
   function bar(s, current) {
     const tab = (href, name) => `<a href="${href}"${current === name ? ' aria-current="page"' : ''}>${name}</a>`;
-    return `<header class="bar"><div class="bar-in"><a class="brand" href="/">${MARK}<span>Halo Pro keys</span></a>
-<nav class="tabs" aria-label="Pages">${tab('/', 'Keys')}${tab('/audit', 'Audit')}</nav>
-<form method="post" action="/logout">${csrfField(s)}<button class="link-btn">Sign out</button></form></div></header>`;
+    return `<header class="topbar"><div class="topbar-in"><a class="brand" href="/">${MARK}<span>Halo Pro keys</span></a>
+<nav class="seg-nav" aria-label="Pages">${tab('/', 'Keys')}${tab('/audit', 'Audit')}</nav>
+<div class="top-right"><button type="button" class="icon-btn" data-toggle-mode title="Toggle light / dark">${THEME_ICON}</button><form method="post" action="/logout">${csrfField(s)}<button class="text-btn">Sign out</button></form></div></div></header>`;
+  }
+
+  function pwaBar(s, current) {
+    const tab = (href, name) => `<a href="${href}"${current === name ? ' aria-current="page"' : ''}>${name}</a>`;
+    return `<nav class="pwa-bar" aria-label="Mobile navigation">${tab('/', 'Keys')}${tab('/audit', 'Audit')}<form method="post" action="/logout">${csrfField(s)}<button>Sign out</button></form></nav>`;
   }
 
   function home(s, st, codes, error, viewed = false) {
@@ -628,48 +891,82 @@ export function createLicenseServer(opts) {
       .map((l) => {
         const state = stateOf(l, t);
         const hidden = `${csrfField(s)}<input type="hidden" name="id" value="${esc(l.id)}">`;
-        const view = l.code_sealed ? `<form method="post" action="/view">${hidden}<button class="ghost">View key</button></form>` : '';
-        const revoke = state === 'revoked' ? '' : `<details><summary>Revoke…</summary><form method="post" action="/revoke">${hidden}<button class="danger">Revoke for good</button><span class="muted">Can't be undone.</span></form></details>`;
-        const seat = l.device_sha256 ? `<code>${esc(l.device_sha256.slice(0, 12))}</code> #${l.seat ?? 0}` : '';
-        return `<tr><td data-label="Id"><code>${esc(l.id.slice(0, 8))}</code></td><td data-label="Kind">${l.kind === 'pro' ? 'Pro' : 'Trial'}</td><td data-label="Days">${l.days ?? '∞'}</td><td data-label="State"><span class="badge s-${state}">${state}</span></td><td data-label="Made">${homeTimes(l.created_at)}</td><td data-label="Redeemed">${homeTimes(l.redeemed_at)}</td><td data-label="Ends">${homeTimes(l.expires_at)}</td><td data-label="Seat">${seat}</td><td data-label="Note" class="note" title="${esc(l.note)}">${esc(l.note)}</td><td>${view || revoke ? `<div class="acts">${view}${revoke}</div>` : ''}</td></tr>`;
+        const view = l.code_sealed ? `<form method="post" action="/view">${hidden}<button class="btn-ghost">View key</button></form>` : '';
+        const editNote = `<details><summary class="btn-ghost">Note</summary><form method="post" action="/note" class="note-pop">${hidden}<input class="inp" name="note" value="${esc(l.note)}" maxlength="${LIMITS.noteMax}" placeholder="Note / remark"><button class="btn-ghost">Save</button></form></details>`;
+        const revokeBtn = state === 'revoked' ? '' : `<details class="rev"><summary class="btn-ghost">Revoke…</summary><form method="post" action="/revoke">${hidden}<button class="btn-danger">Revoke for good</button><span class="muted">Can't be undone.</span></form></details>`;
+        const seat = l.device_sha256 ? `Seat <code>${esc(l.device_sha256.slice(0, 12))}</code> #${l.seat ?? 0}` : 'Unbound';
+        const dates = `Made ${homeTimes(l.created_at)}${l.redeemed_at ? ` · Redeemed ${homeTimes(l.redeemed_at)}` : ''}${l.expires_at ? ` · Ends ${homeTimes(l.expires_at)}` : ''}`;
+        const searchBlob = `${l.id} ${l.note} ${l.device_sha256 ?? ''} ${l.kind} ${state}`.toLowerCase();
+        return `<article class="row-card" data-state="${state}" data-created="${l.created_at}" data-red="${l.redeemed_at ?? 0}" data-exp="${l.expires_at ?? ''}" data-search="${esc(searchBlob)}">
+<div class="tier-tag ${l.kind === 'pro' ? 'pro' : ''}">${l.kind === 'pro' ? 'PRO' : 'TRL'}</div>
+<div class="cell-id"><code>${esc(l.id.slice(0, 8))}</code><div class="cell-sub">${l.days ? `${l.days} days` : 'Lifetime'}</div></div>
+<div class="cell-badge"><span class="badge s-${state}">${state}</span></div>
+<div class="cell-note-wrap" style="min-width:0"><div class="cell-note" title="${esc(l.note)}">${l.note ? esc(l.note) : '<span class="muted">No note</span>'}</div><div class="cell-sub">${dates}</div></div>
+<div class="cell-seat">${seat}</div>
+<div class="acts">${view}${editNote}${revokeBtn}</div>
+</article>`;
       })
       .join('');
     const made = codes?.length
-      ? `<section class="card once" role="alert"><h2>${WARN_ICON}${viewed ? 'This key is a secret.' : 'New keys.'}</h2><p class="muted">${viewed ? 'Viewing it is in the audit log.' : 'View key shows them again later.'} Click a code to select it.</p>
-<ul>${codes.map((c) => `<li><code>${esc(c.code)}</code><span class="muted mono">${esc(c.id.slice(0, 8))}</span></li>`).join('')}</ul>${
-          codes.length > 1 ? `<label>All ${codes.length} codes, one per line<textarea readonly rows="${Math.min(codes.length, 10)}">${codes.map((c) => esc(c.code)).join('\n')}</textarea></label>` : ''
+      ? `<section class="secret-box" role="alert"><div class="secret-head"><h2>${WARN_ICON}${viewed ? 'This key is a secret.' : 'New keys.'}</h2><span class="muted" style="font-size:12.5px">${viewed ? 'Viewing it is in the audit log.' : 'View key shows them again later.'}</span></div>
+<div class="secret-list">${codes.map((c) => `<div class="secret-item"><div><code>${esc(c.code)}</code><div class="cell-sub mono">${esc(c.id.slice(0, 8))}</div></div><div class="copy-acts"><button type="button" class="btn-ghost" data-copy="${esc(c.code)}">Copy</button><button type="button" class="btn-ghost" data-copy-msg="${esc(c.code)}">Copy message</button></div></div>`).join('')}</div>${
+          codes.length > 1 ? `<label class="fld" style="margin-top:12px">All ${codes.length} codes, one per line<textarea readonly rows="${Math.min(codes.length, 10)}">${codes.map((c) => esc(c.code)).join('\n')}</textarea></label>` : ''
         }</section>`
       : '';
-    const table = rows
-      ? `<table><thead><tr><th>Id</th><th>Kind</th><th>Days</th><th>State</th><th>Made</th><th>Redeemed</th><th>Ends</th><th>Seat (PC #)</th><th>Note</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
-      : '<p class="empty muted">No keys yet. Make the first one above.</p>';
-    return `${bar(s, 'Keys')}<main>${made}
-<div class="head"><h1>Keys</h1><p class="muted">Internal. Reachable on the tailnet only.</p></div>
-<div class="stats">${STATES.map((k) => `<div class="stat"><span class="badge s-${k}">${k}</span><b>${counts[k]}</b></div>`).join('')}</div>
-<section class="card"><h2>Make keys</h2>${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}<form method="post" action="/keys" class="make">${csrfField(s)}
-<label>Kind<select name="kind"><option value="pro">Halo Pro</option><option value="trial">Trial Pro</option></select></label>
-<label>Days<input name="days" type="number" min="1" max="${LIMITS.maxDays}" placeholder="No end"></label>
-<label>How many<input name="count" type="number" min="1" max="${LIMITS.keysPerBatch}" value="1"></label>
-<label>Note<input name="note" maxlength="${LIMITS.noteMax}"></label>
-<button class="primary">Make keys</button></form>
-<p class="muted">Days count from redemption; leave empty for no end. Each key is one seat: one PC at a time. Activating it on another PC moves the seat there and the first PC drops to Free at its next daily check. Unredeemed keys lapse after ${LIMITS.redeemWindowDays} days.</p></section>
-<section class="card flush">${table}</section></main>`;
+    const cfBadge = cfSync.configured
+      ? `<span class="dot-tag ${cfSync.state === 'error' ? 'warn' : cfSync.state === 'idle' ? 'idle' : ''}"><i></i>CF Sync: ${cfSync.state === 'error' ? esc(cfSync.detail) : cfSync.state === 'ok' ? 'OK' : 'Ready'}</span>`
+      : '';
+    const cfRetry = cfSync.configured && cfSync.state === 'error'
+      ? `<form method="post" action="/sync">${csrfField(s)}<button class="text-btn">Retry sync</button></form>`
+      : '';
+    const listHtml = rows
+      ? `<div class="list" id="keys-list">${rows}</div><div class="empty hidden" id="keys-empty-filter">No matching keys.</div>`
+      : '<p class="empty">No keys yet. Make the first one above.</p>';
+    return `${bar(s, 'Keys')}<main class="shell">
+<div class="head-row"><div><h1>Keys</h1><div class="sub"><span class="dot-tag"><i></i>Internal · Tailnet only</span>${cfBadge}</div></div>
+<div class="head-acts">${cfRetry}<a class="text-btn" href="/export.csv">Export CSV</a><button type="button" class="btn-primary" data-toggle-drawer>${error ? 'Close' : '+ Make keys'}</button></div></div>
+${made}
+<section class="drawer${error ? '' : ' hidden'}" id="make-drawer">${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}<form method="post" action="/keys">${csrfField(s)}
+<div class="drawer-grid">
+<label class="fld">Kind<select class="inp" name="kind"><option value="pro">Halo Pro</option><option value="trial">Trial Pro</option></select></label>
+<label class="fld">Days<input class="inp" name="days" type="number" min="1" max="${LIMITS.maxDays}" placeholder="No end"></label>
+<label class="fld">How many<input class="inp" name="count" type="number" min="1" max="${LIMITS.keysPerBatch}" value="1"></label>
+<label class="fld span2">Note / Remark<input class="inp" name="note" maxlength="${LIMITS.noteMax}" placeholder="Customer, order #, or batch"></label>
+<button class="btn-primary span2">Make keys</button>
+</div>
+<div class="day-chips"><span class="muted" style="font-size:12px">Quick days:</span><button type="button" class="chip" data-day-chip="7">7d</button><button type="button" class="chip" data-day-chip="14">14d</button><button type="button" class="chip" data-day-chip="30">30d</button><button type="button" class="chip" data-day-chip="365">365d</button><button type="button" class="chip" data-day-chip="">Lifetime</button></div>
+<p class="policy">Days count from redemption; leave empty for no end. Each key is one seat: one PC at a time. Activating it on another PC moves the seat there and the first PC drops to Free at its next daily check. Unredeemed keys lapse after ${LIMITS.redeemWindowDays} days.</p>
+</form></section>
+<div class="controls">
+<div class="search-bar"><div class="search-wrap">${SEARCH_ICON}<input class="search-inp" id="key-search" type="search" placeholder="Search ID, note, remark, seat… (/)"><button type="button" class="search-clr hidden" id="key-clear" aria-label="Clear">×</button></div>
+<select class="sort-sel" id="key-sort" aria-label="Sort keys"><option value="newest">Newest</option><option value="expiring">Expiring soon</option><option value="redeemed">Recently redeemed</option></select></div>
+<div class="pills"><button type="button" class="pill on" data-filt="all">All <b>${st.data.licenses.length}</b></button>${STATES.map((k) => `<button type="button" class="pill" data-filt="${k}">${k[0].toUpperCase() + k.slice(1)} <b>${counts[k]}</b></button>`).join('')}</div>
+</div>
+${listHtml}</main>${pwaBar(s, 'Keys')}`;
   }
 
   function auditPage(s, st) {
     const rows = st
       .auditTail()
-      .map((e) => `<tr><td data-label="When">${esc(e.at)}</td><td data-label="What"><span class="badge a-${esc(String(e.action).replace(/[^a-z_]/g, ''))}">${esc(e.action)}</span></td><td data-label="Who">${esc(e.actor ?? e.peer ?? '')}</td><td data-label="License" class="wrap"><code>${esc((e.id ?? (e.ids ?? []).join(', ')).toString().slice(0, 200))}</code></td><td data-label="Kind">${esc(e.kind ?? '')}</td></tr>`)
+      .map((e) => {
+        const act = String(e.action).replace(/[^a-z_]/g, '');
+        const who = String(e.actor ?? e.peer ?? '');
+        const lic = String(e.id ?? (e.ids ?? []).join(', ')).slice(0, 200);
+        const kind = String(e.kind ?? '');
+        const blob = `${e.at} ${act} ${who} ${lic} ${kind}`.toLowerCase();
+        return `<article class="audit-card" data-search="${esc(blob)}"><div><span class="badge a-${esc(act)}">${esc(e.action)}</span></div><div style="min-width:0"><code>${esc(who)}</code>${kind ? `<span class="cell-sub" style="margin-left:8px">${esc(kind)}</span>` : ''}</div><div class="audit-lic">${lic ? `<code>${esc(lic)}</code>` : '<span class="muted">—</span>'}</div><div class="cell-sub mono" style="text-align:right">${esc(e.at)}</div></article>`;
+      })
       .join('');
-    const table = rows
-      ? `<table><thead><tr><th>When</th><th>What</th><th>Who</th><th>License</th><th>Kind</th></tr></thead><tbody>${rows}</tbody></table>`
-      : '<p class="empty muted">No entries yet.</p>';
-    return `${bar(s, 'Audit')}<main><div class="head"><h1>Audit</h1><p class="muted">The newest 200 entries, newest first. Never a code, a token or a secret.</p></div>
-<section class="card flush">${table}</section></main>`;
+    const listHtml = rows
+      ? `<div class="list" id="audit-list">${rows}</div><div class="empty hidden" id="audit-empty-filter">No matching audit entries.</div>`
+      : '<p class="empty">No entries yet.</p>';
+    return `${bar(s, 'Audit')}<main class="shell"><div class="head-row"><div><h1>Audit</h1><p class="sub">The newest 200 entries, newest first. Never a code, a token or a secret.</p></div></div>
+<div class="controls"><div class="search-bar"><div class="search-wrap">${SEARCH_ICON}<input class="search-inp" id="audit-search" type="search" placeholder="Filter action, actor, license… (/)"><button type="button" class="search-clr hidden" id="audit-clear" aria-label="Clear">×</button></div></div></div>
+${listHtml}</main>${pwaBar(s, 'Audit')}`;
   }
 
   function loginForm(error) {
-    return `<main class="login"><div class="card">${MARK}<h1>Halo Pro keys</h1>${error ? `<p class="error" role="alert">${esc(error)}</p>` : ''}<form method="post" action="/login"><label>Admin token<input type="password" name="token" autocomplete="current-password" autofocus></label><button class="primary">Sign in</button></form><p class="muted">Internal. Reachable on the tailnet only.</p></div></main>`;
+    return `<main class="login-wrap"><button type="button" class="icon-btn login-theme" data-toggle-mode title="Toggle light / dark">${THEME_ICON}</button><div class="login-card">${MARK}<h1>Halo Pro keys</h1><p class="sub">Internal. Reachable on the tailnet only.</p>${error ? `<p class="error" role="alert" style="margin-top:16px">${esc(error)}</p>` : ''}<form method="post" action="/login"><label class="fld">Admin token<input class="inp" type="password" name="token" autocomplete="current-password" autofocus></label><button class="btn-primary">Sign in</button></form></div></main>`;
   }
 
   async function redeemApi(req, res) {
