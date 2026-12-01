@@ -5,61 +5,62 @@
 <path d="M86.5,68.0L86.5,352.0" stroke="#D8BF9C" stroke-width="1"/>
 <path d="M53.0,538.5L792.0,538.5" stroke="#EAD7BC" stroke-width="1"/>
 <path d="M53.0,488.5L792.0,488.5" stroke="#EAD7BC" stroke-width="1"/>
-<path d="M53.0,438.5L711.5,438.5" stroke="#EAD7BC" stroke-width="1"/>
-<path d="M742.1,438.5L792.0,438.5" stroke="#EAD7BC" stroke-width="1"/>
+<path d="M53.0,438.5L674.0,438.5" stroke="#EAD7BC" stroke-width="1"/>
+<path d="M704.7,438.5L792.0,438.5" stroke="#EAD7BC" stroke-width="1"/>
 <path d="M53.0,588.5L792.0,588.5" stroke="#D8BF9C" stroke-width="1"/>
-<path d="M87.0,75.0H566.6A4.0,4.0 0 0 1 570.6,79.0V89.0A4.0,4.0 0 0 1 566.6,93.0H87.0Z" fill="#D9661C"/>
-<path d="M87.0,107.0H663.4A4.0,4.0 0 0 1 667.4,111.0V121.0A4.0,4.0 0 0 1 663.4,125.0H87.0Z" fill="#D9661C"/>
-<path d="M87.0,139.0H518.3A4.0,4.0 0 0 1 522.3,143.0V153.0A4.0,4.0 0 0 1 518.3,157.0H87.0Z" fill="#D9661C"/>
-<path d="M87.0,171.0H760.1A4.0,4.0 0 0 1 764.1,175.0V185.0A4.0,4.0 0 0 1 760.1,189.0H87.0Z" fill="#D9661C"/>
-<path d="M87.0,203.0H373.2A4.0,4.0 0 0 1 377.2,207.0V217.0A4.0,4.0 0 0 1 373.2,221.0H87.0Z" fill="#D9661C"/>
-<path d="M87.0,235.0H228.1A4.0,4.0 0 0 1 232.1,239.0V249.0A4.0,4.0 0 0 1 228.1,253.0H87.0Z" fill="#D9661C"/>
-<path d="M87.0,267.0H228.1A4.0,4.0 0 0 1 232.1,271.0V281.0A4.0,4.0 0 0 1 228.1,285.0H87.0Z" fill="#D9661C"/>
-<path d="M87.0,299.0H228.1A4.0,4.0 0 0 1 232.1,303.0V313.0A4.0,4.0 0 0 1 228.1,317.0H87.0Z" fill="#D9661C"/>
-<path d="M87.0,331.0H324.8A4.0,4.0 0 0 1 328.8,335.0V345.0A4.0,4.0 0 0 1 324.8,349.0H87.0Z" fill="#D9661C"/>
-<path d="M62.7,588.0V572.0A4.0,4.0 0 0 1 66.7,568.0H82.7A4.0,4.0 0 0 1 86.7,572.0V588.0Z" fill="#D9661C"/>
-<path d="M106.2,588.0V512.0A4.0,4.0 0 0 1 110.2,508.0H126.2A4.0,4.0 0 0 1 130.2,512.0V588.0Z" fill="#D9661C"/>
-<path d="M149.7,588.0V512.0A4.0,4.0 0 0 1 153.7,508.0H169.7A4.0,4.0 0 0 1 173.7,512.0V588.0Z" fill="#D9661C"/>
-<path d="M193.1,588.0V572.0A4.0,4.0 0 0 1 197.1,568.0H213.1A4.0,4.0 0 0 1 217.1,572.0V588.0Z" fill="#D9661C"/>
-<path d="M236.6,588.0V572.0A4.0,4.0 0 0 1 240.6,568.0H256.6A4.0,4.0 0 0 1 260.6,572.0V588.0Z" fill="#D9661C"/>
-<path d="M280.1,588.0V582.0A4.0,4.0 0 0 1 284.1,578.0H300.1A4.0,4.0 0 0 1 304.1,582.0V588.0Z" fill="#D9661C"/>
-<path d="M410.5,588.0V562.0A4.0,4.0 0 0 1 414.5,558.0H430.5A4.0,4.0 0 0 1 434.5,562.0V588.0Z" fill="#D9661C"/>
-<path d="M454.0,588.0V522.0A4.0,4.0 0 0 1 458.0,518.0H474.0A4.0,4.0 0 0 1 478.0,522.0V588.0Z" fill="#D9661C"/>
-<path d="M497.4,588.0V582.0A4.0,4.0 0 0 1 501.4,578.0H517.4A4.0,4.0 0 0 1 521.4,582.0V588.0Z" fill="#D9661C"/>
-<path d="M540.9,588.0V552.0A4.0,4.0 0 0 1 544.9,548.0H560.9A4.0,4.0 0 0 1 564.9,552.0V588.0Z" fill="#D9661C"/>
-<path d="M584.4,588.0V582.0A4.0,4.0 0 0 1 588.4,578.0H604.4A4.0,4.0 0 0 1 608.4,582.0V588.0Z" fill="#D9661C"/>
-<path d="M627.9,588.0V522.0A4.0,4.0 0 0 1 631.9,518.0H647.9A4.0,4.0 0 0 1 651.9,522.0V588.0Z" fill="#D9661C"/>
-<path d="M671.3,588.0V552.0A4.0,4.0 0 0 1 675.3,548.0H691.3A4.0,4.0 0 0 1 695.3,552.0V588.0Z" fill="#D9661C"/>
-<path d="M714.8,588.0V452.0A4.0,4.0 0 0 1 718.8,448.0H734.8A4.0,4.0 0 0 1 738.8,452.0V588.0Z" fill="#D9661C"/>
-<path d="M758.3,588.0V582.0A4.0,4.0 0 0 1 762.3,578.0H778.3A4.0,4.0 0 0 1 782.3,582.0V588.0Z" fill="#D9661C"/>
+<path d="M87.0,75.0H760.1A4.0,4.0 0 0 1 764.1,79.0V89.0A4.0,4.0 0 0 1 760.1,93.0H87.0Z" fill="#D9661C"/>
+<path d="M87.0,107.0H560.9A4.0,4.0 0 0 1 564.9,111.0V121.0A4.0,4.0 0 0 1 560.9,125.0H87.0Z" fill="#D9661C"/>
+<path d="M87.0,139.0H441.5A4.0,4.0 0 0 1 445.5,143.0V153.0A4.0,4.0 0 0 1 441.5,157.0H87.0Z" fill="#D9661C"/>
+<path d="M87.0,171.0H640.6A4.0,4.0 0 0 1 644.6,175.0V185.0A4.0,4.0 0 0 1 640.6,189.0H87.0Z" fill="#D9661C"/>
+<path d="M87.0,203.0H322.0A4.0,4.0 0 0 1 326.0,207.0V217.0A4.0,4.0 0 0 1 322.0,221.0H87.0Z" fill="#D9661C"/>
+<path d="M87.0,235.0H202.5A4.0,4.0 0 0 1 206.5,239.0V249.0A4.0,4.0 0 0 1 202.5,253.0H87.0Z" fill="#D9661C"/>
+<path d="M87.0,267.0H202.5A4.0,4.0 0 0 1 206.5,271.0V281.0A4.0,4.0 0 0 1 202.5,285.0H87.0Z" fill="#D9661C"/>
+<path d="M87.0,299.0H202.5A4.0,4.0 0 0 1 206.5,303.0V313.0A4.0,4.0 0 0 1 202.5,317.0H87.0Z" fill="#D9661C"/>
+<path d="M87.0,331.0H282.1A4.0,4.0 0 0 1 286.1,335.0V345.0A4.0,4.0 0 0 1 282.1,349.0H87.0Z" fill="#D9661C"/>
+<path d="M61.5,588.0V572.0A4.0,4.0 0 0 1 65.5,568.0H81.5A4.0,4.0 0 0 1 85.5,572.0V588.0Z" fill="#D9661C"/>
+<path d="M102.6,588.0V512.0A4.0,4.0 0 0 1 106.6,508.0H122.6A4.0,4.0 0 0 1 126.6,512.0V588.0Z" fill="#D9661C"/>
+<path d="M143.6,588.0V512.0A4.0,4.0 0 0 1 147.6,508.0H163.6A4.0,4.0 0 0 1 167.6,512.0V588.0Z" fill="#D9661C"/>
+<path d="M184.7,588.0V572.0A4.0,4.0 0 0 1 188.7,568.0H204.7A4.0,4.0 0 0 1 208.7,572.0V588.0Z" fill="#D9661C"/>
+<path d="M225.8,588.0V572.0A4.0,4.0 0 0 1 229.8,568.0H245.8A4.0,4.0 0 0 1 249.8,572.0V588.0Z" fill="#D9661C"/>
+<path d="M266.8,588.0V582.0A4.0,4.0 0 0 1 270.8,578.0H286.8A4.0,4.0 0 0 1 290.8,582.0V588.0Z" fill="#D9661C"/>
+<path d="M390.0,588.0V562.0A4.0,4.0 0 0 1 394.0,558.0H410.0A4.0,4.0 0 0 1 414.0,562.0V588.0Z" fill="#D9661C"/>
+<path d="M431.0,588.0V522.0A4.0,4.0 0 0 1 435.0,518.0H451.0A4.0,4.0 0 0 1 455.0,522.0V588.0Z" fill="#D9661C"/>
+<path d="M472.1,588.0V582.0A4.0,4.0 0 0 1 476.1,578.0H492.1A4.0,4.0 0 0 1 496.1,582.0V588.0Z" fill="#D9661C"/>
+<path d="M513.1,588.0V552.0A4.0,4.0 0 0 1 517.1,548.0H533.1A4.0,4.0 0 0 1 537.1,552.0V588.0Z" fill="#D9661C"/>
+<path d="M554.2,588.0V582.0A4.0,4.0 0 0 1 558.2,578.0H574.2A4.0,4.0 0 0 1 578.2,582.0V588.0Z" fill="#D9661C"/>
+<path d="M595.2,588.0V522.0A4.0,4.0 0 0 1 599.2,518.0H615.2A4.0,4.0 0 0 1 619.2,522.0V588.0Z" fill="#D9661C"/>
+<path d="M636.3,588.0V552.0A4.0,4.0 0 0 1 640.3,548.0H656.3A4.0,4.0 0 0 1 660.3,552.0V588.0Z" fill="#D9661C"/>
+<path d="M677.4,588.0V452.0A4.0,4.0 0 0 1 681.4,448.0H697.4A4.0,4.0 0 0 1 701.4,452.0V588.0Z" fill="#D9661C"/>
+<path d="M718.4,588.0V582.0A4.0,4.0 0 0 1 722.4,578.0H738.4A4.0,4.0 0 0 1 742.4,582.0V588.0Z" fill="#D9661C"/>
+<path d="M759.5,588.0V522.0A4.0,4.0 0 0 1 763.5,518.0H779.5A4.0,4.0 0 0 1 783.5,522.0V588.0Z" fill="#D9661C"/>
 <text x="28.0" y="44.0" font-size="16" fill="#2B1B10" font-weight="600">Downloads per release</text>
 <text x="77.0" y="88.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.3.1</text>
-<text x="578.6" y="88.5" font-size="14" fill="#2B1B10" font-weight="600">10</text>
+<text x="772.1" y="88.5" font-size="14" fill="#2B1B10" font-weight="600">17</text>
 <text x="77.0" y="120.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.3.0</text>
-<text x="675.4" y="120.5" font-size="14" fill="#2B1B10" font-weight="600">12</text>
+<text x="572.9" y="120.5" font-size="14" fill="#2B1B10" font-weight="600">12</text>
 <text x="77.0" y="152.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.2.55</text>
-<text x="530.3" y="152.5" font-size="14" fill="#2B1B10" font-weight="600">9</text>
+<text x="453.5" y="152.5" font-size="14" fill="#2B1B10" font-weight="600">9</text>
 <text x="77.0" y="184.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.2.54</text>
-<text x="772.1" y="184.5" font-size="14" fill="#2B1B10" font-weight="600">14</text>
+<text x="652.6" y="184.5" font-size="14" fill="#2B1B10" font-weight="600">14</text>
 <text x="77.0" y="216.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.2.53</text>
-<text x="385.2" y="216.5" font-size="14" fill="#2B1B10" font-weight="600">6</text>
+<text x="334.0" y="216.5" font-size="14" fill="#2B1B10" font-weight="600">6</text>
 <text x="77.0" y="248.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.2.52</text>
-<text x="240.1" y="248.5" font-size="14" fill="#2B1B10" font-weight="600">3</text>
+<text x="214.5" y="248.5" font-size="14" fill="#2B1B10" font-weight="600">3</text>
 <text x="77.0" y="280.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.2.51</text>
-<text x="240.1" y="280.5" font-size="14" fill="#2B1B10" font-weight="600">3</text>
+<text x="214.5" y="280.5" font-size="14" fill="#2B1B10" font-weight="600">3</text>
 <text x="77.0" y="312.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.2.50</text>
-<text x="240.1" y="312.5" font-size="14" fill="#2B1B10" font-weight="600">3</text>
+<text x="214.5" y="312.5" font-size="14" fill="#2B1B10" font-weight="600">3</text>
 <text x="77.0" y="344.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.2.40</text>
-<text x="336.8" y="344.5" font-size="14" fill="#2B1B10" font-weight="600">5</text>
+<text x="294.1" y="344.5" font-size="14" fill="#2B1B10" font-weight="600">5</text>
 <text x="28.0" y="400.0" font-size="16" fill="#2B1B10" font-weight="600">Downloads per day</text>
-<text x="770.3" y="571.0" font-size="13" fill="#2B1B10" font-weight="600" text-anchor="middle">1</text>
-<text x="726.8" y="441.0" font-size="13" fill="#2B1B10" font-weight="600" text-anchor="middle">14</text>
+<text x="771.5" y="511.0" font-size="13" fill="#2B1B10" font-weight="600" text-anchor="middle">7</text>
+<text x="689.4" y="441.0" font-size="13" fill="#2B1B10" font-weight="600" text-anchor="middle">14</text>
 <text x="43.0" y="592.5" font-size="12" fill="#7A6450" text-anchor="end" style="font-variant-numeric: tabular-nums">0</text>
 <text x="43.0" y="542.5" font-size="12" fill="#7A6450" text-anchor="end" style="font-variant-numeric: tabular-nums">5</text>
 <text x="43.0" y="492.5" font-size="12" fill="#7A6450" text-anchor="end" style="font-variant-numeric: tabular-nums">10</text>
 <text x="43.0" y="442.5" font-size="12" fill="#7A6450" text-anchor="end" style="font-variant-numeric: tabular-nums">15</text>
-<text x="770.3" y="608.0" font-size="12" fill="#7A6450" text-anchor="middle">30 Nov</text>
-<text x="466.0" y="608.0" font-size="12" fill="#7A6450" text-anchor="middle">23 Nov</text>
-<text x="161.7" y="608.0" font-size="12" fill="#7A6450" text-anchor="middle">16 Nov</text>
+<text x="771.5" y="608.0" font-size="12" fill="#7A6450" text-anchor="middle">1 Dec</text>
+<text x="484.1" y="608.0" font-size="12" fill="#7A6450" text-anchor="middle">24 Nov</text>
+<text x="196.7" y="608.0" font-size="12" fill="#7A6450" text-anchor="middle">17 Nov</text>
 </g>
 </svg>
