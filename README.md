@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="#new-in-v031">New in v0.3.1</a>
+  <a href="#new-in-v032">New in v0.3.2</a>
   &nbsp;·&nbsp;
   <a href="#live-app-tour">App Tour</a>
   &nbsp;·&nbsp;
@@ -49,7 +49,7 @@
 
 <table>
 <tr>
-<td align="center" width="25%"><h3>2.4 MB</h3>installer on Windows</td>
+<td align="center" width="25%"><h3>3.7 MB</h3>installer on Windows</td>
 <td align="center" width="25%"><h3>Native Rust</h3>Direct2D + Win32, no Electron or WebView</td>
 <td align="center" width="25%"><h3>60–240 Hz</h3>GPU-rendered, 0% CPU while idle</td>
 <td align="center" width="25%"><h3>0 Tracking</h3>no accounts, no ads, no analytics</td>
@@ -63,7 +63,7 @@
 
 | | Halo Island | Typical Electron / WebView Apps |
 |---|---|---|
-| **Installer size** | **2.4 MB** | 80–150+ MB |
+| **Installer size** | **3.7 MB** | 80–150+ MB |
 | **Runtime** | **Native Rust** (Win32 + Direct2D) | Bundled Chromium + Node.js |
 | **Idle CPU** | **0%** (redraws only on motion) | 1–5% background polling |
 | **All-in-one** | **Island + Liquid Glass Dock + Widgets + Phone Drop** | Single-purpose or paid add-ons |
@@ -71,28 +71,34 @@
 
 ---
 
-## New in v0.3.1
+## New in v0.3.2
 
-Everything below ships today in **v0.3.1** ([full release notes](docs/release-notes/v0.3.1.md)):
+Everything below ships today in **v0.3.2** ([full release notes](docs/release-notes/v0.3.2.md)):
 
-<p align="center"><img src="docs/brand/readme/halo/v031-tour.webp" width="880" alt="Halo Island v0.3.1 animated tour: Liquid Glass Dock, Desktop Widgets, Malaysian & World News, and Weather"></p>
+- **Azan Audio & Prayer Alerts:** Built-in Azan MP3 playback with volume control and improved prayer countdowns & alerts.
+- **Built-in Translator & Email Helper:** Dedicated **Translate** and **Email** add-on tabs right inside the island without switching apps.
+- **Capsule Track Tab Bar & Focus Ring Bento:** Grouped capsule navigation with `⋯` overflow, utility capsule (Pin, Power, Settings), and a 3-panel Focus bento layout with live ring, `until HH:MM`, `-5m`/`+5m` nudges, and daily stats.
+- **Startup Greeting & System Cleaner:** Cursive write-on *Welcome* / *hello* island greeting on launch plus a built-in System Cleaner utility.
+- **Dock, GPU Genie & Independent Desktop Widgets:** Refined GPU Genie animations, folder/Spaces stacks, free-placement desktop widgets, and automatic Cloudflare D1 edge license sync.
+
+<p align="center"><img src="docs/brand/readme/halo/v031-tour.webp" width="880" alt="Halo Island animated tour: Liquid Glass Dock, Desktop Widgets, Malaysian & World News, and Weather"></p>
 
 ### Liquid Glass Dock & Genie Flyouts
-Fluid **Genie transitions** and outside-click dismissal for Dock flyouts, plus scrollable **Wi-Fi, Bluetooth (with unpaired scan), and Audio pickers**.
+Fluid **GPU Genie transitions** and outside-click dismissal for Dock flyouts, plus scrollable **Wi-Fi, Bluetooth (with unpaired scan), and Audio pickers**.
 
-<p align="center"><img src="docs/brand/readme/halo/dock.webp" width="880" alt="Halo Island v0.3.1 Liquid Glass Dock & Settings"></p>
+<p align="center"><img src="docs/brand/readme/halo/dock.webp" width="880" alt="Halo Island Liquid Glass Dock & Settings"></p>
 
 ### Flexible Desktop Widgets & Live Karaoke Lyrics
-Switch seamlessly between **2×2 (Compact)**, **4×2 (Wide)**, and **4×1 (Slim Strip)** via right-click — including **Live Glowing Karaoke Lyrics**, Clock, Weather, and System tiles.
+Place independent **2×2 (Compact)** and **4×2 (Wide)** desktop widgets anywhere — including **Live Glowing Karaoke Lyrics**, Clock, Weather, Battery, Network, and System tiles.
 
-<p align="center"><img src="docs/brand/readme/halo/widgets.webp" width="880" alt="Halo Island v0.3.1 Desktop Widgets and Weather tile"></p>
+<p align="center"><img src="docs/brand/readme/halo/widgets.webp" width="880" alt="Halo Island Desktop Widgets and Weather tile"></p>
 
 ### Live Malaysian & World News on Today
 **Astro Awani** as first-run default, plus verified presets (**Bernama**, **Malay Mail**, **Free Malaysia Today**, **Sinar Harian**, **BBC World**, **CNA**, **Al Jazeera**).
 
 <p align="center"><img src="docs/brand/readme/halo/news.webp" width="880" alt="News on Today with Malaysian & World feeds"></p>
 
-Also in **v0.3.1**:
+Also included:
 - **1-Minute Quick Setup Wizard:** 4-step first-run onboarding with 1-click desktop profiles (*Minimal*, *Pro Setup*, *Full Dock*).
 - **Instant Screenshot Pop-up:** Event-driven floating preview straight from your clipboard (copy, save, or pin to Shelf) while suppressing the Windows snipping toast.
 - **Full Keyboard Editing & Multi-Device Licensing:** `Ctrl+A / C / X / V` text selection across every input field, plus an in-app 2-way license conflict alert (`Keep Other` / `Use Here`).
@@ -210,8 +216,10 @@ Click **+** at the end of the tabs to switch on optional features. Downloadable 
 
 | Add-on | Size | What it adds |
 |---|---|---|
-| **Prayer times** | 959 KB | Kemenag RI / 33,000+ global cities, 10-min countdown, adzan & qibla |
+| **Prayer times** | 4.2 MB | JAKIM / Kemenag RI / 33,000+ global cities, 10-min countdown, Azan audio & qibla |
 | **Japanese readings** | 3.8 MB | Romaji under kanji in Japanese lyrics when Windows lacks Japanese data |
+| **Translate** | Built-in | Instant text translation directly inside the island |
+| **Email** | Built-in | Quick email drafting and updates right from the island |
 | **System** | Built-in | CPU, GPU, memory, drives, network, battery & desktop power draw |
 | **Stocks** | Built-in | Bursa Malaysia (FTSE KLCI) & global stocks with 1D–1Y charts via Yahoo Finance |
 | **Caffeine** | Built-in | Hour-by-hour caffeine half-life curve, bedtime last-call & 400 mg warning |
@@ -453,7 +461,7 @@ In daily use on Windows 11. Issues and pull requests are welcome — please atta
 
 ## Contributions
 
-- **Antigravity** — all development work for **v0.3.1**, including features, bug fixes, testing and release preparation.
+- **Antigravity** — development work for **v0.3.1–v0.3.2**, including features, bug fixes, testing and release preparation.
 
 ## Credits
 
