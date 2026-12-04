@@ -20,7 +20,7 @@ pub const ID_PREFIX: &str = "w:";
 /// (`.gitattributes` keeps their bytes). A new format goes in a new folder,
 /// so copies that read this one keep working.
 /// ponytail: back to the website's own copy once it is published again.
-pub const BASE_URL: &str = "https://raw.githubusercontent.com/kolijijani/halo-island/47aff8d62e5b52d396409b74d7df9b2195957ab3/site/places/1/";
+pub const BASE_URL: &str = "https://raw.githubusercontent.com/kolijijani/halo-island/51cd1363c5f764ce964422616089431aaba8f2c2/site/places/1/";
 /// The squares of the `near/` files, in degrees.
 const SQUARE_DEG: f64 = 5.0;
 
