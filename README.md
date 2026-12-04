@@ -208,11 +208,11 @@ Click **+** at the end of the tabs to switch on optional features. Downloadable 
 
 | Prayer Times | Stocks (Bursa & Global) |
 | :---: | :---: |
-| <img src="site/assets/live/halo/page-prayer.webp" width="430" alt="Prayer Times add-on"> | <img src="site/assets/live/halo/page-stocks.webp" width="430" alt="Stocks add-on"> |
+| <img src="site/assets/shots/halo/page-prayer.webp" width="430" alt="Prayer Times add-on"> | <img src="site/assets/shots/halo/page-stocks.webp" width="430" alt="Stocks add-on"> |
 | **Caffeine Tracker** | **AI Coding Plans (Studio Pro)** |
-| <img src="site/assets/live/halo/page-caffeine.webp" width="430" alt="Caffeine Tracker add-on"> | <img src="site/assets/live/halo/page-ai.webp" width="430" alt="AI Usage Tracker"> |
+| <img src="site/assets/shots/halo/page-caffeine.webp" width="430" alt="Caffeine Tracker add-on"> | <img src="site/assets/shots/halo/page-ai.webp" width="430" alt="AI Usage Tracker"> |
 | **Teleprompter (Script Reader)** | **Add-ons Store** |
-| <img src="site/assets/live/halo/page-script-reading.webp" width="430" alt="Script Reader add-on"> | <img src="site/assets/live/halo/page-addons.webp" width="430" alt="Add-ons Manager"> |
+| <img src="site/assets/shots/halo/page-script-reading.webp" width="430" alt="Script Reader add-on"> | <img src="site/assets/shots/halo/page-addons.webp" width="430" alt="Add-ons Manager"> |
 
 | Add-on | Size | What it adds |
 |---|---|---|
