@@ -212,7 +212,7 @@ test('the portal serves its two fonts and its CSS, cached, and nothing else from
     const csp = (await call(s, 'GET', '/login')).headers.get('content-security-policy');
     assert.match(csp, /font-src 'self'/);
     assert.match(csp, /default-src 'none'/);
-    assert.doesNotMatch(csp, /script-src/);
+    assert.match(csp, /script-src 'self'/);
     assert.equal((await call(s, 'GET', '/login')).headers.get('cache-control'), 'no-store');
   } finally {
     s.close();
