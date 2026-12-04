@@ -842,7 +842,7 @@ mod tests {
     fn add_ons_are_listed_in_order_each_with_its_own_id() {
         // The Add-ons page's order: the free ones, then Studio Pro's.
         let ids: Vec<&str> = ALL.iter().map(|a| a.id).collect();
-        assert_eq!(ids, ["sholat", "ja", "script", "system", "stocks", "caffeine", "translate", "widgets", "recorder", "ai", "downloader"]);
+        assert_eq!(ids, ["sholat", "ja", "script", "system", "stocks", "caffeine", "translate", "email", "widgets", "recorder", "ai", "downloader"]);
         // Health left the app.
         assert_eq!(Addon::find("health"), None);
         for (i, a) in ALL.iter().enumerate() {
