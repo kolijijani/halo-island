@@ -7,13 +7,15 @@
 use crate::events::{AppEvent, EventSink};
 use crate::gfx::{Image, ImageData};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, OsString};
+use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::{Interface, BSTR, PCWSTR, PWSTR};
+use windows::core::{GUID, Interface, BSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HMODULE, HWND, LPARAM, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
@@ -26,6 +28,9 @@ use windows::Win32::Storage::EnhancedStorage::{
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -36,8 +41,8 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW,
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SIGDN, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEPARSING, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -452,6 +457,24 @@ impl DockAppsWatcher {
             self.pinned_cache.clear();
         }
         const APPS_PREFIX: &str = "shell:AppsFolder\\";
+        if let Some(folder_raw) = spec.strip_prefix("folder:") {
+            let folder = folder_raw.trim();
+            let name = std::path::Path::new(folder)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(folder)
+                .to_string();
+            let meta = PinnedMeta {
+                name,
+                exe: None,
+                aumid: None,
+                profile_directory: None,
+                icon: None,
+            };
+            self.pinned_cache.insert(key.to_string(), meta.clone());
+            return meta;
+        }
         let mut aumid = None;
         let mut exe = None;
         let mut profile_directory = None;
@@ -657,12 +680,33 @@ unsafe extern "system" fn on_win_event(
         return;
     }
     if event == EVENT_SYSTEM_FOREGROUND {
-        // Release any stale titlebar pre-capture (e.g. if user clicked maximize/close instead of minimize).
+        // Release any stale titlebar pre-capture and seed a fresh thumbnail for the newly active window
+        // so Genie minimize works immediately for every app (including custom titlebars & Win+Down).
+        let root = unsafe {
+            let r = GetAncestor(hwnd, GA_ROOT);
+            if r.is_invalid() { hwnd } else { r }
+        };
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(root, Some(&mut pid));
+        }
+        let should_seed = unsafe {
+            IsWindow(root).as_bool() && IsWindowVisible(root).as_bool() && !IsIconic(root).as_bool()
+        };
         HOOK.with(|h| {
             if let Some(st) = h.borrow().as_ref() {
                 let mut slot = st.pre_capture.borrow_mut();
                 if slot.as_ref().is_some_and(|pc| pc.at.elapsed() >= Duration::from_secs(3)) {
                     *slot = None;
+                }
+                drop(slot);
+                if should_seed && st.self_pid != pid {
+                    if let Some((img, r)) = crate::dock_genie::capture_window(root) {
+                        st.sink.send(AppEvent::DockWindowThumb {
+                            hwnd: root.0 as isize,
+                            capture: (img, [r.left, r.top, r.right, r.bottom]),
+                        });
+                    }
                 }
             }
         });
@@ -706,15 +750,21 @@ unsafe extern "system" fn on_win_event(
 }
 
 /// Bring a running app window to the foreground, restoring it if minimized.
+/// Falls back to `SwitchToThisWindow` so elevated (admin) windows like Task Manager
+/// still restore & focus cleanly despite UIPI restrictions on `ShowWindow`/`SetForegroundWindow`.
 pub fn focus_window(hwnd: HWND) {
     unsafe {
         if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
             return;
         }
-        if IsIconic(hwnd).as_bool() {
+        let iconic = IsIconic(hwnd).as_bool();
+        if iconic {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         let _ = SetForegroundWindow(hwnd);
+        if IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, true);
+        }
     }
 }
 
@@ -971,7 +1021,7 @@ pub fn restore_maximized_windows(saved: &mut Vec<(HWND, WINDOWPLACEMENT)>) {
 
 /// Remember `(hwnd, rc.bottom)` pairs we already attempted to expand so a window that refuses
 /// to resize (e.g. character-grid terminal or fixed max-height app) never triggers a repeat loop.
-static REFIT_ATTEMPTED: OnceLock<Mutex<HashMap<isize, i32>>> = OnceLock::new();
+static REFIT_ATTEMPTED: OnceLock<Mutex<HashMap<isize, (i32, std::time::Instant)>>> = OnceLock::new();
 
 /// If a zoomed window's bottom stops short of `hmon`'s full bottom (e.g. clamped to the old
 /// taskbar work area), stretch it down cleanly to `rcMonitor.bottom` while preserving its
@@ -1000,13 +1050,20 @@ unsafe fn expand_maximized_window_to_monitor_bottom(
         let key = hwnd.0 as isize;
         let map = REFIT_ATTEMPTED.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(mut guard) = map.lock() {
-            if guard.get(&key) == Some(&rc.bottom) {
+            let now = std::time::Instant::now();
+            if guard
+                .get(&key)
+                .is_some_and(|&(b, ts)| b == rc.bottom && now.duration_since(ts).as_secs_f32() < 1.5)
+            {
                 return;
             }
             if guard.len() > 64 {
-                guard.retain(|&h, _| IsWindow(HWND(h as *mut c_void)).as_bool());
+                guard.retain(|&h, _| {
+                    let hw = HWND(h as *mut c_void);
+                    IsWindow(hw).as_bool() && IsZoomed(hw).as_bool()
+                });
             }
-            guard.insert(key, rc.bottom);
+            guard.insert(key, (rc.bottom, now));
         }
         let _ = SetWindowPos(
             hwnd,
@@ -1637,8 +1694,8 @@ unsafe fn hbitmap_to_image(hbm: HBITMAP, target: u32) -> Option<Image> {
 pub(crate) fn extract_app_icon(hwnd: HWND, exe_path: Option<&str>, spec: Option<&str>) -> Option<Image> {
     if let Some(s) = spec {
         if s.len() > 6 && s[..6].eq_ignore_ascii_case("shell:") || s.to_ascii_lowercase().ends_with(".lnk") {
-            if let Some(img) = shell_parsing_icon(s, ICON_PX) {
-                return Some(img);
+            if let Some(img) = shell_parsing_icon(s, ICON_PX * 2) {
+                return Some(normalize_icon_bounds(img, ICON_PX));
             }
         }
     }
@@ -1727,10 +1784,10 @@ pub(crate) fn extract_app_icon(hwnd: HWND, exe_path: Option<&str>, spec: Option<
             return None;
         }
         let img = if from_hi_res {
-            // Render at 256×256 and 2×2 box-downsample to 128×128 for supersampled sharpness.
-            hicon_to_image_supersampled(hicon, ICON_PX)
+            // Render at 256×256, crop transparent padding, and downsample to 128×128 for sharpness.
+            hicon_to_image(hicon, ICON_PX * 2).map(|raw| normalize_icon_bounds(raw, ICON_PX))
         } else {
-            hicon_to_image(hicon, ICON_PX)
+            hicon_to_image(hicon, ICON_PX).map(|raw| normalize_icon_bounds(raw, ICON_PX))
         };
         if owned {
             let _ = DestroyIcon(hicon);
@@ -1739,31 +1796,85 @@ pub(crate) fn extract_app_icon(hwnd: HWND, exe_path: Option<&str>, spec: Option<
     }
 }
 
-fn hicon_to_image_supersampled(hicon: HICON, target: u32) -> Option<Image> {
-    let raw = hicon_to_image(hicon, target * 2)?;
-    let tw = target as usize;
-    let sw = (target * 2) as usize;
-    let mut out = vec![0u8; tw * tw * 4];
-    for y in 0..tw {
-        for x in 0..tw {
-            let mut acc = [0u32; 4];
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let si = ((y * 2 + dy) * sw + (x * 2 + dx)) * 4;
-                    acc[0] += raw.pixels[si] as u32;
-                    acc[1] += raw.pixels[si + 1] as u32;
-                    acc[2] += raw.pixels[si + 2] as u32;
-                    acc[3] += raw.pixels[si + 3] as u32;
-                }
+/// Crop transparent padding around an icon's visible glyph and resample uniformly to `target × target`.
+fn normalize_icon_bounds(img: Image, target: u32) -> Image {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if w == 0 || h == 0 || img.pixels.len() < w * h * 4 {
+        return img;
+    }
+
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..h {
+        let row = y * w * 4;
+        for x in 0..w {
+            if img.pixels[row + x * 4 + 3] > 8 {
+                if x < min_x { min_x = x; }
+                if x > max_x { max_x = x; }
+                if y < min_y { min_y = y; }
+                if y > max_y { max_y = y; }
             }
-            let di = (y * tw + x) * 4;
-            out[di] = ((acc[0] + 2) / 4) as u8;
-            out[di + 1] = ((acc[1] + 2) / 4) as u8;
-            out[di + 2] = ((acc[2] + 2) / 4) as u8;
-            out[di + 3] = ((acc[3] + 2) / 4) as u8;
         }
     }
-    Some(ImageData::new(target, target, out))
+    if min_x > max_x || min_y > max_y {
+        return img;
+    }
+
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+    if bw >= w * 94 / 100 && bh >= h * 94 / 100 && img.width == target && img.height == target {
+        return img;
+    }
+
+    let side = bw.max(bh) as f32;
+    let pad = (side * 0.02).max(1.0);
+    let crop_side = side + pad * 2.0;
+    let cx = min_x as f32 + bw as f32 * 0.5;
+    let cy = min_y as f32 + bh as f32 * 0.5;
+    let x0 = cx - crop_side * 0.5;
+    let y0 = cy - crop_side * 0.5;
+
+    let tw = target as usize;
+    let mut out = vec![0u8; tw * tw * 4];
+    let sample = |sx: isize, sy: isize| -> [f32; 4] {
+        if sx < 0 || sy < 0 || sx >= w as isize || sy >= h as isize {
+            return [0.0; 4];
+        }
+        let i = (sy as usize * w + sx as usize) * 4;
+        [
+            img.pixels[i] as f32,
+            img.pixels[i + 1] as f32,
+            img.pixels[i + 2] as f32,
+            img.pixels[i + 3] as f32,
+        ]
+    };
+
+    for ty in 0..tw {
+        let sy = y0 + (ty as f32 + 0.5) * (crop_side / tw as f32) - 0.5;
+        let iy = sy.floor() as isize;
+        let fy = sy - iy as f32;
+        for tx in 0..tw {
+            let sx = x0 + (tx as f32 + 0.5) * (crop_side / tw as f32) - 0.5;
+            let ix = sx.floor() as isize;
+            let fx = sx - ix as f32;
+
+            let c00 = sample(ix, iy);
+            let c10 = sample(ix + 1, iy);
+            let c01 = sample(ix, iy + 1);
+            let c11 = sample(ix + 1, iy + 1);
+
+            let di = (ty * tw + tx) * 4;
+            for ch in 0..4 {
+                let top = c00[ch] + (c10[ch] - c00[ch]) * fx;
+                let bot = c01[ch] + (c11[ch] - c01[ch]) * fx;
+                out[di + ch] = (top + (bot - top) * fy).clamp(0.0, 255.0).round() as u8;
+            }
+        }
+    }
+    ImageData::new(target, target, out)
 }
 
 fn hicon_to_image(hicon: HICON, size: u32) -> Option<Image> {
@@ -1854,11 +1965,11 @@ pub fn badge_from_title(title: &str) -> u16 {
     digits.parse::<u16>().unwrap_or(0)
 }
 
-/// An installed application from `shell:AppsFolder` shown inside the Dock Launchpad overlay.
+/// An installed or standalone portable GUI application shown inside the Dock Launchpad overlay.
 #[derive(Clone, Debug)]
 pub struct LaunchpadApp {
     pub name: String,
-    /// `shell:AppsFolder\<id>` launch & pin specification.
+    /// `shell:AppsFolder\<id>`, `.lnk` shortcut path, or standalone `.exe` path.
     pub spec: String,
     pub icon: Option<Image>,
 }
@@ -1871,7 +1982,21 @@ impl PartialEq for LaunchpadApp {
     }
 }
 
+const LAUNCHPAD_ICON_PX: u32 = 64;
+const LAUNCHPAD_CACHE_MAGIC: &[u8; 8] = b"HLPC\x01\x00\x00\x00";
+
+const PKEY_FILE_DESCRIPTION: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x0cef7d53_fa64_11d1_a203_0000f81fedee),
+    pid: 3,
+};
+const PKEY_SOFTWARE_PRODUCT_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x0cef7d53_fa64_11d1_a203_0000f81fedee),
+    pid: 7,
+};
+
 static LAUNCHPAD_CATALOG: OnceLock<Mutex<Vec<LaunchpadApp>>> = OnceLock::new();
+static LAUNCHPAD_HYDRATED: AtomicBool = AtomicBool::new(false);
+static LAUNCHPAD_BUILT_ONCE: AtomicBool = AtomicBool::new(false);
 static LAUNCHPAD_LOADING: AtomicBool = AtomicBool::new(false);
 static LAUNCHPAD_DIRTY: AtomicBool = AtomicBool::new(false);
 
@@ -1879,14 +2004,211 @@ fn launchpad_catalog() -> &'static Mutex<Vec<LaunchpadApp>> {
     LAUNCHPAD_CATALOG.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+fn hydrate_launchpad_from_disk_once() {
+    if LAUNCHPAD_HYDRATED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(cached) = load_launchpad_cache_from_disk() {
+        let mut cat = launchpad_catalog().lock().unwrap_or_else(|e| e.into_inner());
+        if cat.is_empty() {
+            *cat = cached;
+        }
+    }
+}
+
+fn load_launchpad_cache_from_disk() -> Option<Vec<LaunchpadApp>> {
+    let bytes = std::fs::read(crate::paths::launchpad_cache_path()).ok()?;
+    if bytes.len() < 12 || &bytes[0..8] != LAUNCHPAD_CACHE_MAGIC {
+        return None;
+    }
+    let mut pos = 8usize;
+    let read_u16 = |b: &[u8], p: &mut usize| -> Option<u16> {
+        let end = p.checked_add(2)?;
+        let s: [u8; 2] = b.get(*p..end)?.try_into().ok()?;
+        *p = end;
+        Some(u16::from_le_bytes(s))
+    };
+    let read_u32 = |b: &[u8], p: &mut usize| -> Option<u32> {
+        let end = p.checked_add(4)?;
+        let s: [u8; 4] = b.get(*p..end)?.try_into().ok()?;
+        *p = end;
+        Some(u32::from_le_bytes(s))
+    };
+    let count = read_u32(&bytes, &mut pos)?.min(2048) as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let nlen = read_u16(&bytes, &mut pos)? as usize;
+        let nend = pos.checked_add(nlen)?;
+        let name = std::str::from_utf8(bytes.get(pos..nend)?).ok()?.to_string();
+        pos = nend;
+
+        let slen = read_u16(&bytes, &mut pos)? as usize;
+        let send = pos.checked_add(slen)?;
+        let spec = std::str::from_utf8(bytes.get(pos..send)?).ok()?.to_string();
+        pos = send;
+
+        let has_icon = *bytes.get(pos)?;
+        pos += 1;
+        let icon = if has_icon != 0 {
+            let w = read_u16(&bytes, &mut pos)? as u32;
+            let h = read_u16(&bytes, &mut pos)? as u32;
+            if w == 0 || h == 0 || w > 128 || h > 128 {
+                return None;
+            }
+            let plen = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+            let pend = pos.checked_add(plen)?;
+            let px = bytes.get(pos..pend)?.to_vec();
+            pos = pend;
+            Some(ImageData::new(w, h, px))
+        } else {
+            None
+        };
+
+        // Drop cached standalone .exe / .lnk entries whose file was deleted since last launch.
+        if !spec.to_ascii_lowercase().starts_with("shell:") && !Path::new(&spec).is_file() {
+            continue;
+        }
+        out.push(LaunchpadApp { name, spec, icon });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn save_launchpad_cache_to_disk(apps: &[LaunchpadApp]) {
+    let path = crate::paths::launchpad_cache_path();
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let mut buf = Vec::with_capacity(12 + apps.len() * (64 + (LAUNCHPAD_ICON_PX * LAUNCHPAD_ICON_PX * 4) as usize));
+    buf.extend_from_slice(LAUNCHPAD_CACHE_MAGIC);
+    let count = apps.len().min(2048) as u32;
+    buf.extend_from_slice(&count.to_le_bytes());
+    for app in apps.iter().take(count as usize) {
+        let nb = app.name.as_bytes();
+        let sb = app.spec.as_bytes();
+        if nb.len() > u16::MAX as usize || sb.len() > u16::MAX as usize {
+            continue;
+        }
+        buf.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        buf.extend_from_slice(nb);
+        buf.extend_from_slice(&(sb.len() as u16).to_le_bytes());
+        buf.extend_from_slice(sb);
+        if let Some(img) = app.icon.as_ref().filter(|i| {
+            i.width > 0
+                && i.height > 0
+                && i.width <= 128
+                && i.height <= 128
+                && i.pixels.len() == (i.width * i.height * 4) as usize
+        }) {
+            buf.push(1);
+            buf.extend_from_slice(&(img.width as u16).to_le_bytes());
+            buf.extend_from_slice(&(img.height as u16).to_le_bytes());
+            buf.extend_from_slice(&img.pixels);
+        } else {
+            buf.push(0);
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 /// Returns true if a background Launchpad catalog/icon update arrived since last check.
 pub fn take_launchpad_dirty() -> bool {
     LAUNCHPAD_DIRTY.swap(false, Ordering::AcqRel)
 }
 
-/// Snapshot the cached Launchpad catalog (`0` RAM at rest until Launchpad is first opened).
+/// Snapshot the cached Launchpad catalog, hydrating from disk once if available.
 pub fn launchpad_snapshot() -> Vec<LaunchpadApp> {
+    hydrate_launchpad_from_disk_once();
     launchpad_catalog().lock().map(|c| c.clone()).unwrap_or_default()
+}
+
+/// Snapshot Launchpad apps on `DockLaunchpad::open` and trigger the one-time build only if never built.
+pub fn launchpad_open_snapshot(notify_hwnd: HWND, extra_specs: &[String]) -> Vec<LaunchpadApp> {
+    hydrate_launchpad_from_disk_once();
+    if !LAUNCHPAD_BUILT_ONCE.load(Ordering::Acquire) {
+        build_launchpad_once_async(notify_hwnd, extra_specs.to_vec());
+    }
+    launchpad_catalog().lock().map(|c| c.clone()).unwrap_or_default()
+}
+
+/// Warm the Launchpad catalog & disk cache once when the Dock starts so the very first Launchpad
+/// open has every icon ready at `T = 0ms` without polling or repeating work at rest.
+pub fn warm_launchpad_once(pinned: &[String], recent: &[String]) {
+    if LAUNCHPAD_BUILT_ONCE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut extras = Vec::with_capacity(pinned.len() + recent.len());
+    extras.extend(pinned.iter().cloned());
+    extras.extend(recent.iter().cloned());
+    build_launchpad_once_async(HWND::default(), extras);
+}
+
+/// Seamlessly register any newly launched/pinned standalone `.exe` from live Dock items in memory
+/// without re-scanning folders or re-extracting existing icons.
+pub fn merge_live_apps_into_launchpad(live: &[RunningApp]) {
+    hydrate_launchpad_from_disk_once();
+    if live.is_empty() {
+        return;
+    }
+    let mut cat = launchpad_catalog().lock().unwrap_or_else(|e| e.into_inner());
+    if cat.is_empty() {
+        return;
+    }
+    let self_exe = std::env::current_exe()
+        .ok()
+        .map(|p| normalize_exe_key(&p.to_string_lossy()))
+        .unwrap_or_default();
+    let mut changed = false;
+    for app in live {
+        let Some(exe) = app.exe.as_deref() else { continue };
+        let exe_norm = normalize_exe_key(exe);
+        if exe_norm.is_empty()
+            || !exe_norm.ends_with(".exe")
+            || is_excluded_exe_path(&exe_norm, &self_exe)
+            || !Path::new(exe).is_file()
+        {
+            continue;
+        }
+        let stem_lower = Path::new(exe)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let name_norm = normalize_name_key(&app.name);
+        if is_standalone_junk_exe(&stem_lower, &name_norm) {
+            continue;
+        }
+        let already = cat.iter().any(|c| {
+            normalize_exe_key(&c.spec) == exe_norm || normalize_name_key(&c.name) == name_norm
+        });
+        if already {
+            continue;
+        }
+        let icon = app
+            .icon
+            .as_ref()
+            .map(|img| normalize_icon_bounds(img.clone(), LAUNCHPAD_ICON_PX))
+            .or_else(|| extract_exe_embedded_icon(exe, LAUNCHPAD_ICON_PX));
+        let Some(icon) = icon else { continue };
+        let name = if app.name.trim().is_empty() {
+            standalone_exe_display_name(exe, None)
+        } else {
+            app.name.trim().to_string()
+        };
+        cat.push(LaunchpadApp {
+            name,
+            spec: exe.to_string(),
+            icon: Some(icon),
+        });
+        changed = true;
+    }
+    if changed {
+        cat.sort_by_key(|a| a.name.to_ascii_lowercase());
+        save_launchpad_cache_to_disk(&cat);
+    }
 }
 
 /// True if an entry in `shell:AppsFolder` is an uninstaller, readme, or doc link rather than an app.
@@ -1928,6 +2250,229 @@ pub fn launchpad_rank(name_lower: &str, query_lower: &str) -> Option<u8> {
     }
 }
 
+fn normalize_exe_key(path: &str) -> String {
+    path.trim()
+        .trim_matches('"')
+        .trim()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn normalize_name_key(name: &str) -> String {
+    let mut s = name.trim().to_ascii_lowercase();
+    for suf in [
+        ".exe",
+        ".lnk",
+        " (64-bit)",
+        " (64bit)",
+        " (x64)",
+        " (32-bit)",
+        " (32bit)",
+        " (x86)",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suf) {
+            s = stripped.trim().to_string();
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn known_folder_id_to_exe(id: &str) -> Option<String> {
+    let lower = id.replace('/', "\\").to_ascii_lowercase();
+    if !lower.ends_with(".exe") {
+        return None;
+    }
+    const MAP: [(&str, &str); 5] = [
+        ("{6d809377-6af0-444b-8957-a3773f02200e}\\", "c:\\program files\\"),
+        ("{7c5a40ef-a0fb-4bfc-874a-c0f2e0b9fa8e}\\", "c:\\program files (x86)\\"),
+        ("{f38bf404-1d43-42f2-9305-67de0b28fc23}\\", "c:\\windows\\"),
+        ("{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}\\", "c:\\windows\\system32\\"),
+        ("{d65231b0-b2f1-4857-a4ce-a8e7c6ea7d27}\\", "c:\\windows\\syswow64\\"),
+    ];
+    for (guid, dir) in MAP {
+        if let Some(rest) = lower.strip_prefix(guid) {
+            return Some(format!("{dir}{rest}"));
+        }
+    }
+    if lower.as_bytes().get(1) == Some(&b':') {
+        return Some(lower);
+    }
+    None
+}
+
+fn is_excluded_exe_path(path_lower: &str, self_exe_lower: &str) -> bool {
+    if !self_exe_lower.is_empty() && path_lower == self_exe_lower {
+        return true;
+    }
+    const EXCLUDED_DIRS: [&str; 17] = [
+        "\\windows\\",
+        "\\$recycle.bin\\",
+        "\\appdata\\local\\temp\\",
+        "\\temp\\",
+        "\\windowsapps\\",
+        "\\installer\\",
+        "\\package cache\\",
+        "\\microsoft\\edgewebview\\",
+        "\\steamworks shared\\",
+        "\\common files\\",
+        "\\node_modules\\",
+        "\\target\\debug\\",
+        "\\target\\release\\",
+        "\\.cargo\\",
+        "\\.rustup\\",
+        "\\.vscode\\extensions\\",
+        "\\.gemini\\",
+    ];
+    EXCLUDED_DIRS.iter().any(|d| path_lower.contains(d))
+}
+
+fn is_standalone_junk_exe(stem_lower: &str, display_lower: &str) -> bool {
+    if stem_lower.is_empty() {
+        return true;
+    }
+    const EXACT_OR_SUB: [&str; 16] = [
+        "uninstall",
+        "setup",
+        "vc_redist",
+        "vcredist",
+        "dxsetup",
+        "dxwebsetup",
+        "autoupdate",
+        "crashpad",
+        "crashhandler",
+        "crashreporter",
+        "subprocess",
+        "webview2",
+        "webhelper",
+        "squirrel",
+        "elevate",
+        "launcher_helper",
+    ];
+    if stem_lower.starts_with("unins")
+        || stem_lower.starts_with("install")
+        || stem_lower.ends_with("installer")
+        || stem_lower.contains("_installer")
+        || stem_lower.contains("-installer")
+        || stem_lower.ends_with("helper")
+        || stem_lower.ends_with("service")
+        || stem_lower.ends_with("overlay")
+        || stem_lower.ends_with("broker")
+        || stem_lower == "update"
+        || stem_lower == "updater"
+        || EXACT_OR_SUB.iter().any(|w| stem_lower.contains(w))
+    {
+        return true;
+    }
+    const DISP_BAD: [&str; 9] = [
+        "uninstall",
+        "setup",
+        "redistributable",
+        "crash handler",
+        "crash reporter",
+        "auto-updater",
+        "update helper",
+        "web helper",
+        "bootstrapper",
+    ];
+    display_lower.ends_with(" installer") || DISP_BAD.iter().any(|w| display_lower.contains(w))
+}
+
+/// Fast header-only check that `path` is a real Win32/Win64 GUI executable (`IMAGE_SUBSYSTEM_WINDOWS_GUI == 2`),
+/// rejecting console CLI tools and DLLs in a single 2 KB read.
+fn is_gui_pe_exe(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 2048];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    if n < 128 || &buf[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as usize;
+    if pe_off + 24 + 70 > n || &buf[pe_off..pe_off + 4] != b"PE\0\0" {
+        return false;
+    }
+    let characteristics = u16::from_le_bytes([buf[pe_off + 22], buf[pe_off + 23]]);
+    if (characteristics & 0x2000) != 0 {
+        return false; // IMAGE_FILE_DLL
+    }
+    let opt = pe_off + 24;
+    let magic = u16::from_le_bytes([buf[opt], buf[opt + 1]]);
+    if magic != 0x10B && magic != 0x20B {
+        return false;
+    }
+    let subsystem = u16::from_le_bytes([buf[opt + 68], buf[opt + 69]]);
+    subsystem == 2 // IMAGE_SUBSYSTEM_WINDOWS_GUI
+}
+
+/// Extract embedded `RT_GROUP_ICON` directly from an `.exe` (`None` if the `.exe` has no embedded icon).
+fn extract_exe_embedded_icon(exe_path: &str, target_px: u32) -> Option<Image> {
+    unsafe {
+        let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+        for px in [256i32, 128, 64] {
+            let mut out = HICON::default();
+            let mut id = 0u32;
+            let n = PrivateExtractIconsW(wide.as_ptr(), 0, px, px, &mut out, &mut id, 1, 0);
+            if n != 0 && n != u32::MAX && !out.is_invalid() {
+                let render_px = if px >= 128 { target_px * 2 } else { target_px };
+                let img = hicon_to_image(out, render_px).map(|raw| normalize_icon_bounds(raw, target_px));
+                let _ = DestroyIcon(out);
+                if img.is_some() {
+                    return img;
+                }
+            }
+        }
+        None
+    }
+}
+
+fn clean_app_description(raw: &str) -> Option<String> {
+    let mut s = raw.trim().trim_end_matches(".exe").trim_end_matches(".EXE").trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+    let low = s.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "application"
+            | "windows application"
+            | "electron"
+            | "nwjs"
+            | "bootstrap packaged game"
+            | "launcher"
+    ) || low.starts_with("todo:")
+    {
+        return None;
+    }
+    if s.chars().count() > 48 {
+        s = s.chars().take(48).collect::<String>().trim().to_string();
+    }
+    Some(s)
+}
+
+fn standalone_exe_display_name(exe_path: &str, hint: Option<&str>) -> String {
+    if let Some(h) = hint.and_then(clean_app_description) {
+        return h;
+    }
+    if let Some(desc) = store_prop_string(exe_path, &PKEY_FILE_DESCRIPTION).and_then(|d| clean_app_description(&d)) {
+        return desc;
+    }
+    if let Some(prod) = store_prop_string(exe_path, &PKEY_SOFTWARE_PRODUCT_NAME).and_then(|p| clean_app_description(&p))
+    {
+        return prod;
+    }
+    friendly_exe_name(exe_path).unwrap_or_else(|| "App".to_string())
+}
+
+#[derive(Clone)]
+enum DiscoveredCandidate {
+    AppsFolder { name: String, spec: String },
+    Shortcut { name: String, lnk_path: String, target_exe: Option<String> },
+    StandaloneExe { exe_path: String, hint_name: Option<String> },
+}
+
 unsafe fn shell_item_name(it: &IShellItem, kind: SIGDN) -> Option<String> {
     let p = unsafe { it.GetDisplayName(kind).ok()? };
     let s = unsafe { p.to_string().ok() };
@@ -1935,19 +2480,22 @@ unsafe fn shell_item_name(it: &IShellItem, kind: SIGDN) -> Option<String> {
     s.filter(|s| !s.trim().is_empty())
 }
 
-fn enumerate_apps_folder() -> Vec<(String, String)> {
+fn enumerate_apps_folder_with_seen(
+    seen_exes: &mut HashSet<String>,
+    seen_names: &mut HashSet<String>,
+) -> Vec<DiscoveredCandidate> {
     use std::os::windows::ffi::OsStrExt;
-    let mut out = Vec::new();
+    let mut raw: Vec<(String, String)> = Vec::new();
     let folder_w: Vec<u16> = std::ffi::OsStr::new("shell:AppsFolder")
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
     unsafe {
         let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(folder_w.as_ptr()), None) else {
-            return out;
+            return Vec::new();
         };
         let Ok(en) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else {
-            return out;
+            return Vec::new();
         };
         loop {
             let mut one = [None];
@@ -1962,19 +2510,371 @@ fn enumerate_apps_folder() -> Vec<(String, String)> {
             ) else {
                 continue;
             };
-            if !is_launchpad_junk(&name, &id) {
-                out.push((name, format!("shell:AppsFolder\\{id}")));
+            if is_launchpad_junk(&name, &id) {
+                continue;
+            }
+            if let Some(fs_path) = shell_item_name(&it, SIGDN_FILESYSPATH) {
+                let norm = normalize_exe_key(&fs_path);
+                if norm.ends_with(".exe") {
+                    seen_exes.insert(norm);
+                } else if norm.ends_with(".lnk") {
+                    if let Some(t) = shell_link_target(&fs_path) {
+                        seen_exes.insert(normalize_exe_key(&t));
+                    }
+                }
+            }
+            if let Some(mapped_exe) = known_folder_id_to_exe(&id) {
+                seen_exes.insert(mapped_exe);
+            }
+            seen_names.insert(normalize_name_key(&name));
+            raw.push((name, format!("shell:AppsFolder\\{id}")));
+        }
+    }
+    raw.sort_by_key(|a| a.0.to_ascii_lowercase());
+    raw.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    raw.into_iter()
+        .map(|(name, spec)| DiscoveredCandidate::AppsFolder { name, spec })
+        .collect()
+}
+
+fn scan_dir_for_apps(
+    dir: &Path,
+    depth: u8,
+    allow_loose_exe: bool,
+    folder_budget: &mut usize,
+    out: &mut Vec<(PathBuf, bool)>,
+) {
+    if *folder_budget == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    *folder_budget = folder_budget.saturating_sub(1);
+    for entry in rd.flatten().take(96) {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            if depth > 0 {
+                scan_dir_for_apps(&path, depth - 1, true, folder_budget, out);
+            }
+        } else if ft.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "lnk" {
+                out.push((path, true));
+            } else if ext == "exe" && allow_loose_exe {
+                out.push((path, false));
             }
         }
     }
-    out.sort_by_key(|a| a.0.to_ascii_lowercase());
-    out.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+}
+
+fn enumerate_registry_gui_exes() -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    unsafe fn enum_key_values(subkey: &str, mut on_val: impl FnMut(String, Option<String>)) {
+        let wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey = HKEY::default();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) }.is_err() {
+            return;
+        }
+        let mut name_buf = vec![0u16; 520];
+        let mut data_buf = vec![0u8; 520];
+        for idx in 0..450u32 {
+            let mut name_len = name_buf.len() as u32;
+            let mut val_type = 0u32;
+            let mut data_len = data_buf.len() as u32;
+            let status = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    idx,
+                    PWSTR(name_buf.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    Some(&mut val_type),
+                    Some(data_buf.as_mut_ptr()),
+                    Some(&mut data_len),
+                )
+            };
+            if status.is_err() {
+                break;
+            }
+            let vname = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let vdata = if val_type == REG_SZ.0 && data_len >= 2 {
+                let u16s = std::slice::from_raw_parts(data_buf.as_ptr() as *const u16, (data_len as usize) / 2);
+                let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+                let s = String::from_utf16_lossy(&u16s[..end]).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            };
+            on_val(vname, vdata);
+        }
+        let _ = unsafe { RegCloseKey(hkey) };
+    }
+
+    unsafe {
+        // 1. Explorer MuiCache: `<full_exe_path>.FriendlyAppName` -> PE FileDescription
+        enum_key_values(
+            "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache",
+            |vname, vdata| {
+                let low = vname.to_ascii_lowercase();
+                if let Some(pos) = low.rfind(".friendlyappname") {
+                    let exe = vname[..pos].trim().trim_matches('"').to_string();
+                    if exe.to_ascii_lowercase().ends_with(".exe") && exe.as_bytes().get(1) == Some(&b':') {
+                        let norm = normalize_exe_key(&exe);
+                        if seen.insert(norm) {
+                            out.push((exe, vdata));
+                        }
+                    }
+                }
+            },
+        );
+
+        // 2. Explorer FeatureUsage\AppSwitched: interactive GUI apps focused by the user
+        enum_key_values(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FeatureUsage\\AppSwitched",
+            |vname, _| {
+                let exe = vname.trim().trim_matches('"').to_string();
+                if exe.to_ascii_lowercase().ends_with(".exe") && exe.as_bytes().get(1) == Some(&b':') {
+                    let norm = normalize_exe_key(&exe);
+                    if seen.insert(norm) {
+                        out.push((exe, None));
+                    }
+                }
+            },
+        );
+
+        // 3. Compatibility Assistant Store: standalone/portable EXEs launched directly from any drive/folder
+        enum_key_values(
+            "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Compatibility Assistant\\Store",
+            |vname, _| {
+                let exe = vname.trim().trim_matches('"').to_string();
+                if exe.to_ascii_lowercase().ends_with(".exe") && exe.as_bytes().get(1) == Some(&b':') {
+                    let norm = normalize_exe_key(&exe);
+                    if seen.insert(norm) {
+                        out.push((exe, None));
+                    }
+                }
+            },
+        );
+    }
     out
 }
 
-/// Asynchronously populate/refresh the `shell:AppsFolder` catalog and 64px icons on a short-lived worker thread.
-pub fn refresh_launchpad_async(notify_hwnd: HWND) {
-    if LAUNCHPAD_LOADING.swap(true, Ordering::AcqRel) {
+fn push_discovered_lnk(
+    lnk: &Path,
+    self_exe: &str,
+    seen_exes: &mut HashSet<String>,
+    seen_names: &mut HashSet<String>,
+    out: &mut Vec<DiscoveredCandidate>,
+) {
+    let lnk_str = lnk.to_string_lossy().into_owned();
+    let stem = lnk
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if stem.is_empty() || is_launchpad_junk(&stem, &lnk_str) {
+        return;
+    }
+    let target = shell_link_target(&lnk_str);
+    if let Some(t) = target.as_deref() {
+        let t_norm = normalize_exe_key(t);
+        if t_norm.ends_with(".exe") {
+            if is_excluded_exe_path(&t_norm, self_exe) || !Path::new(t).is_file() {
+                return;
+            }
+            let t_stem = Path::new(t)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if is_standalone_junk_exe(&t_stem, &stem.to_ascii_lowercase()) || !seen_exes.insert(t_norm) {
+                return;
+            }
+        } else if is_launchpad_junk(&stem, t) {
+            return;
+        }
+    }
+    let name_norm = normalize_name_key(&stem);
+    if name_norm.is_empty() || !seen_names.insert(name_norm) {
+        return;
+    }
+    out.push(DiscoveredCandidate::Shortcut {
+        name: stem,
+        lnk_path: lnk_str,
+        target_exe: target,
+    });
+}
+
+fn push_discovered_exe(
+    exe_str: &str,
+    hint: Option<String>,
+    self_exe: &str,
+    seen_exes: &mut HashSet<String>,
+    seen_names: &mut HashSet<String>,
+    out: &mut Vec<DiscoveredCandidate>,
+) {
+    let exe_norm = normalize_exe_key(exe_str);
+    if !exe_norm.ends_with(".exe")
+        || exe_norm.as_bytes().get(1) != Some(&b':')
+        || is_excluded_exe_path(&exe_norm, self_exe)
+        || seen_exes.contains(&exe_norm)
+    {
+        return;
+    }
+    let p = Path::new(exe_str);
+    if !p.is_file() || !is_gui_pe_exe(p) {
+        return;
+    }
+    let stem_lower = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let display = standalone_exe_display_name(exe_str, hint.as_deref());
+    let name_norm = normalize_name_key(&display);
+    if name_norm.is_empty()
+        || is_launchpad_junk(&display, exe_str)
+        || is_standalone_junk_exe(&stem_lower, &name_norm)
+        || seen_names.contains(&name_norm)
+    {
+        return;
+    }
+    seen_exes.insert(exe_norm);
+    seen_names.insert(name_norm);
+    out.push(DiscoveredCandidate::StandaloneExe {
+        exe_path: exe_str.to_string(),
+        hint_name: Some(display),
+    });
+}
+
+fn discover_all_launchpad_candidates(extra_specs: &[String]) -> Vec<DiscoveredCandidate> {
+    let mut seen_exes: HashSet<String> = HashSet::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let self_exe = std::env::current_exe()
+        .ok()
+        .map(|p| normalize_exe_key(&p.to_string_lossy()))
+        .unwrap_or_default();
+
+    let mut out = enumerate_apps_folder_with_seen(&mut seen_exes, &mut seen_names);
+
+    // 1. User's own Dock pinned & recent items
+    for spec in extra_specs {
+        let s = spec.trim();
+        let low = s.to_ascii_lowercase();
+        if low.starts_with("shell:") || low.starts_with("folder:") || s.is_empty() {
+            continue;
+        }
+        if low.ends_with(".lnk") {
+            push_discovered_lnk(Path::new(s), &self_exe, &mut seen_exes, &mut seen_names, &mut out);
+        } else if low.ends_with(".exe") {
+            push_discovered_exe(s, None, &self_exe, &mut seen_exes, &mut seen_names, &mut out);
+        }
+    }
+
+    // 2. Desktop (.lnk + standalone .exe + up to 2 subfolder levels) & TaskBar Pinned shortcuts
+    let mut dir_files: Vec<(PathBuf, bool)> = Vec::new();
+    let mut desktop_budget = 80usize;
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+    let mut desktop_roots: Vec<PathBuf> = Vec::new();
+    if let Some(up) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        desktop_roots.push(up.join("Desktop"));
+        desktop_roots.push(up.join("OneDrive").join("Desktop"));
+    }
+    if let Some(od) = std::env::var_os("OneDrive").map(PathBuf::from) {
+        desktop_roots.push(od.join("Desktop"));
+    }
+    if let Some(pub_dir) = std::env::var_os("PUBLIC").map(PathBuf::from) {
+        desktop_roots.push(pub_dir.join("Desktop"));
+    }
+    for root in desktop_roots {
+        let key = normalize_exe_key(&root.to_string_lossy());
+        if seen_dirs.insert(key) && root.is_dir() {
+            scan_dir_for_apps(&root, 2, true, &mut desktop_budget, &mut dir_files);
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        let tb = appdata
+            .join("Microsoft")
+            .join("Internet Explorer")
+            .join("Quick Launch")
+            .join("User Pinned")
+            .join("TaskBar");
+        let mut tb_budget = 4usize;
+        if tb.is_dir() {
+            scan_dir_for_apps(&tb, 0, false, &mut tb_budget, &mut dir_files);
+        }
+    }
+
+    // 3. Common portable / unpacked app directories (subfolders of Downloads, Local\Programs, Games, PortableApps)
+    let mut portable_budget = 120usize;
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let progs = local.join("Programs");
+        if progs.is_dir() {
+            scan_dir_for_apps(&progs, 2, false, &mut portable_budget, &mut dir_files);
+        }
+    }
+    if let Some(up) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        let dl = up.join("Downloads");
+        if dl.is_dir() {
+            // Subfolders only (`allow_loose_exe = false` at root) so raw setup `.exe` downloads are skipped,
+            // while extracted portable/cracked app folders (`Downloads\MyApp\MyApp.exe`) are picked up.
+            scan_dir_for_apps(&dl, 2, false, &mut portable_budget, &mut dir_files);
+        }
+    }
+    for root in [
+        "C:\\Games",
+        "D:\\Games",
+        "E:\\Games",
+        "C:\\PortableApps",
+        "D:\\PortableApps",
+    ] {
+        let p = Path::new(root);
+        if p.is_dir() {
+            scan_dir_for_apps(p, 2, true, &mut portable_budget, &mut dir_files);
+        }
+    }
+
+    for (path, is_lnk) in dir_files {
+        if is_lnk {
+            push_discovered_lnk(&path, &self_exe, &mut seen_exes, &mut seen_names, &mut out);
+        } else {
+            push_discovered_exe(&path.to_string_lossy(), None, &self_exe, &mut seen_exes, &mut seen_names, &mut out);
+        }
+    }
+
+    // 4. Explorer MuiCache + AppSwitched + Compatibility Assistant Store (catches portable/cracked EXEs anywhere on any drive)
+    for (exe, hint) in enumerate_registry_gui_exes() {
+        push_discovered_exe(&exe, hint, &self_exe, &mut seen_exes, &mut seen_names, &mut out);
+    }
+
+    out
+}
+
+fn extract_candidate_icon(cand: &DiscoveredCandidate) -> Option<Image> {
+    match cand {
+        DiscoveredCandidate::AppsFolder { spec, .. } => {
+            shell_parsing_icon(spec, LAUNCHPAD_ICON_PX * 2).map(|img| normalize_icon_bounds(img, LAUNCHPAD_ICON_PX))
+        }
+        DiscoveredCandidate::Shortcut { lnk_path, target_exe, .. } => shell_parsing_icon(lnk_path, LAUNCHPAD_ICON_PX * 2)
+            .map(|img| normalize_icon_bounds(img, LAUNCHPAD_ICON_PX))
+            .or_else(|| target_exe.as_deref().and_then(|e| extract_exe_embedded_icon(e, LAUNCHPAD_ICON_PX))),
+        DiscoveredCandidate::StandaloneExe { exe_path, .. } => {
+            extract_exe_embedded_icon(exe_path, LAUNCHPAD_ICON_PX)
+        }
+    }
+}
+
+fn build_launchpad_once_async(notify_hwnd: HWND, extra_specs: Vec<String>) {
+    if LAUNCHPAD_BUILT_ONCE.load(Ordering::Acquire) || LAUNCHPAD_LOADING.swap(true, Ordering::AcqRel) {
         return;
     }
     let hwnd_raw = notify_hwnd.0 as isize;
@@ -1982,6 +2882,7 @@ pub fn refresh_launchpad_async(notify_hwnd: HWND) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
+        hydrate_launchpad_from_disk_once();
         let notify = || {
             LAUNCHPAD_DIRTY.store(true, Ordering::Release);
             if hwnd_raw != 0 {
@@ -1995,42 +2896,72 @@ pub fn refresh_launchpad_async(notify_hwnd: HWND) {
                 }
             }
         };
-        let list = enumerate_apps_folder();
-        {
-            let mut cat = launchpad_catalog().lock().unwrap_or_else(|e| e.into_inner());
-            let old: HashMap<String, Option<Image>> = cat.drain(..).map(|a| (a.spec, a.icon)).collect();
-            *cat = list
-                .into_iter()
-                .map(|(name, spec)| LaunchpadApp {
-                    icon: old.get(&spec).cloned().flatten(),
-                    name,
-                    spec,
-                })
-                .collect();
-        }
-        notify();
-        let todo: Vec<String> = launchpad_catalog()
+
+        let existing: HashMap<String, Option<Image>> = launchpad_catalog()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|a| a.icon.is_none())
-            .map(|a| a.spec.clone())
+            .map(|a| (a.spec.to_ascii_lowercase(), a.icon.clone()))
             .collect();
-        for (i, spec) in todo.iter().enumerate() {
-            if let Some(img) = shell_parsing_icon(&spec, 64) {
-                let mut cat = launchpad_catalog().lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(a) = cat.iter_mut().find(|a| a.spec == *spec) {
-                    a.icon = Some(img);
-                }
+        let had_cached_catalog = !existing.is_empty();
+
+        let candidates = discover_all_launchpad_candidates(&extra_specs);
+        let mut built: Vec<LaunchpadApp> = Vec::with_capacity(candidates.len());
+
+        for cand in candidates {
+            let (name, spec, require_embedded_icon) = match &cand {
+                DiscoveredCandidate::AppsFolder { name, spec } => (name.clone(), spec.clone(), false),
+                DiscoveredCandidate::Shortcut { name, lnk_path, .. } => (name.clone(), lnk_path.clone(), false),
+                DiscoveredCandidate::StandaloneExe { exe_path, hint_name } => (
+                    hint_name
+                        .clone()
+                        .unwrap_or_else(|| standalone_exe_display_name(exe_path, None)),
+                    exe_path.clone(),
+                    true,
+                ),
+            };
+            let key = spec.to_ascii_lowercase();
+            // Never reload an icon that was already cached in memory / disk.
+            let icon = if let Some(Some(cached_img)) = existing.get(&key) {
+                Some(cached_img.clone())
+            } else {
+                extract_candidate_icon(&cand)
+            };
+            if require_embedded_icon && icon.is_none() {
+                continue;
             }
-            if i % 14 == 13 {
-                notify();
-            }
+            built.push(LaunchpadApp { name, spec, icon });
         }
-        notify();
+
+        built.sort_by_key(|a| a.name.to_ascii_lowercase());
+        built.dedup_by(|a, b| normalize_name_key(&a.name) == normalize_name_key(&b.name));
+
+        let changed = {
+            let mut cat = launchpad_catalog().lock().unwrap_or_else(|e| e.into_inner());
+            if *cat != built {
+                *cat = built.clone();
+                true
+            } else {
+                false
+            }
+        };
+
+        if changed || !had_cached_catalog {
+            save_launchpad_cache_to_disk(&built);
+        }
+        LAUNCHPAD_BUILT_ONCE.store(true, Ordering::Release);
         LAUNCHPAD_LOADING.store(false, Ordering::Release);
+        if changed {
+            notify();
+        }
     });
     if ok.is_err() {
         LAUNCHPAD_LOADING.store(false, Ordering::Release);
     }
+}
+
+/// Legacy entry point kept for callers; delegates to the one-time builder so icons are never reloaded repeatedly.
+#[allow(dead_code)]
+pub fn refresh_launchpad_async(notify_hwnd: HWND) {
+    build_launchpad_once_async(notify_hwnd, Vec::new());
 }

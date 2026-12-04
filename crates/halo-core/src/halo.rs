@@ -69,25 +69,40 @@ impl Widget {
 // ---------------------------------------------------------------- weather
 
 /// The Weather widget's reading, from Open-Meteo (no key, no account).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Weather {
     pub temp_c: f32,
     /// WMO weather code.
     pub code: u16,
+    #[serde(default)]
+    pub feels_like: Option<f32>,
+    #[serde(default)]
+    pub wind_kmh: Option<f32>,
+    #[serde(default)]
+    pub humidity: Option<u8>,
 }
 
 /// Readings older than this are read again when the Widgets tab opens.
 pub const WEATHER_FRESH_S: i64 = 30 * 60;
 
 pub fn weather_url(lat: f64, lng: f64) -> String {
-    format!("https://api.open-meteo.com/v1/forecast?latitude={lat:.2}&longitude={lng:.2}&current=temperature_2m,weather_code")
+    format!("https://api.open-meteo.com/v1/forecast?latitude={lat:.2}&longitude={lng:.2}&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code")
 }
 
 pub fn parse_weather(body: &str) -> Option<Weather> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let c = v.get("current")?;
     let temp = c.get("temperature_2m")?.as_f64().filter(|t| t.is_finite() && (-90.0..=60.0).contains(t))?;
-    Some(Weather { temp_c: temp as f32, code: u16::try_from(c.get("weather_code")?.as_u64()?).ok()? })
+    let feels_like = c.get("apparent_temperature").and_then(|x| x.as_f64()).filter(|t| t.is_finite() && (-90.0..=70.0).contains(t)).map(|t| t as f32);
+    let wind_kmh = c.get("wind_speed_10m").and_then(|x| x.as_f64()).filter(|w| w.is_finite() && (0.0..=400.0).contains(w)).map(|w| w as f32);
+    let humidity = c.get("relative_humidity_2m").and_then(|x| x.as_u64()).and_then(|h| u8::try_from(h.min(100)).ok());
+    Some(Weather {
+        temp_c: temp as f32,
+        code: u16::try_from(c.get("weather_code")?.as_u64()?).ok()?,
+        feels_like,
+        wind_kmh,
+        humidity,
+    })
 }
 
 /// A place the Weather widget reads for: a city picked by hand (Settings
@@ -428,7 +443,7 @@ mod tests {
 
     #[test]
     fn a_kept_reading_says_how_old_it_is() {
-        let w = Weather { temp_c: 29.6, code: 2 };
+        let w = Weather { temp_c: 29.6, code: 2, ..Default::default() };
         let s = WeatherState { last: Some((w, 1000)), ..WeatherState::default() };
         assert_eq!(weather_tile(&s, 1000 + 60, false), ("30°C".into(), "Cloudy".into()));
         assert_eq!(weather_tile(&s, 1000 + 3 * 3600, false), ("30°C".into(), "Cloudy · 3 h ago".into()));
@@ -439,7 +454,7 @@ mod tests {
     #[test]
     fn weather_success_timeout_offline_and_malformed() {
         use crate::net::Failure;
-        let w = Weather { temp_c: 31.4, code: 95 };
+        let w = Weather { temp_c: 31.4, code: 95, ..Default::default() };
         let mut s = WeatherState::default();
         assert!(s.due(1000, WEATHER_FRESH_S));
         assert_eq!(weather_tile(&s, 1000, true), ("—".into(), "Reading…".into()));

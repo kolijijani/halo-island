@@ -135,6 +135,28 @@ impl Pomodoro {
         self.run = RunState::Idle;
     }
 
+    /// Shift the remaining time (or idle phase duration) by `delta_secs`, clamped to 1..=120 min.
+    pub fn nudge(&mut self, delta_secs: f64, now: f64) {
+        match self.run {
+            RunState::Idle => {
+                let delta_min = (delta_secs / 60.0).round() as i32;
+                let slot = match self.phase {
+                    Phase::Focus => &mut self.cfg.focus_min,
+                    Phase::ShortBreak => &mut self.cfg.short_break_min,
+                    Phase::LongBreak => &mut self.cfg.long_break_min,
+                };
+                *slot = (*slot as i32 + delta_min).clamp(1, 120) as u32;
+            }
+            RunState::Running { ends_at } => {
+                let rem = (ends_at - now + delta_secs).clamp(60.0, 120.0 * 60.0);
+                self.run = RunState::Running { ends_at: now + rem };
+            }
+            RunState::Paused { remaining } => {
+                self.run = RunState::Paused { remaining: (remaining + delta_secs).clamp(60.0, 120.0 * 60.0) };
+            }
+        }
+    }
+
     /// Reset everything back to a fresh focus session.
     pub fn reset_all(&mut self) {
         self.run = RunState::Idle;

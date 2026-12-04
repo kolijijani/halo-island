@@ -53,6 +53,8 @@ pub enum Mode {
     Activity(Activity),
     Hud(HudTag),
     Notice,
+    /// Startup cursive greeting ("hello" every launch, "Welcome" on install/update).
+    Greeting,
     Expanded(PageKind),
     /// Stepped aside (`AppState::aside`): an app window sits under where
     /// the island rests (a maximized browser's tabs), so what would rest
@@ -128,6 +130,7 @@ pub fn content_key(m: &Mode) -> u32 {
         Mode::Activity(Activity::Download) => 8,
         Mode::Hud(t) => 10 + *t as u32,
         Mode::Notice => 20,
+        Mode::Greeting => 25,
         Mode::Expanded(_) => 30,
         Mode::Aside => 40,
     }
@@ -140,7 +143,13 @@ fn hud_tag(k: &HudKind) -> HudTag {
         HudKind::Charging { .. } => HudTag::Charging,
         HudKind::Bluetooth { .. } => HudTag::Bluetooth,
         HudKind::LowBattery { .. } => HudTag::LowBattery,
-        HudKind::CapsLock { .. } | HudKind::Wifi { .. } | HudKind::Mic { .. } => HudTag::Toggle,
+        HudKind::CapsLock { .. }
+        | HudKind::Wifi { .. }
+        | HudKind::Mic { .. }
+        | HudKind::AudioOutput { .. }
+        | HudKind::NightLight { .. }
+        | HudKind::PowerMode { .. }
+        | HudKind::Dnd { .. } => HudTag::Toggle,
     }
 }
 
@@ -209,6 +218,8 @@ pub fn collapsed_mode(st: &AppState) -> Mode {
         Mode::Notice
     } else if let Some(h) = &st.hud {
         Mode::Hud(hud_tag(&h.kind))
+    } else if st.greeting.is_some() {
+        Mode::Greeting
     } else if st.aside && !new_song_peek(st) {
         // What rests waits out of the way; what just happened (the pop-ups
         // and notices above, a new song's title) still drops down.
@@ -306,6 +317,7 @@ pub fn geom(m: &Mode, st: &AppState) -> Geom {
         Mode::Hud(HudTag::Bluetooth) => Geom::new(336.0, 46.0, 22.0),
         Mode::Hud(HudTag::Toggle) => Geom::new(toggle_w(st), 46.0, 22.0),
         Mode::Notice => Geom::new(372.0, 52.0, 24.0),
+        Mode::Greeting => crate::greeting::geom(st),
         Mode::Expanded(p) => {
             let h = pages::HEADER_H + pages::content_height(*p, st) + pages::PAD;
             Geom::new(st.settings.expanded_width, h.round(), 30.0)
@@ -335,6 +347,9 @@ fn hidden_strip() -> Geom {
 /// Needs continuous ambient frames (near 60 fps): animated equalizer while music plays.
 /// A paused (lingering) pill is static, once Halo's notes are gone.
 pub fn is_live(m: &Mode, st: &AppState) -> bool {
+    if *m == Mode::Greeting {
+        return st.greeting.is_some();
+    }
     if let Some(live) = crate::pill::is_live(m, st) {
         return live;
     }
@@ -406,8 +421,16 @@ pub(crate) fn night(st: &AppState) -> bool {
 }
 
 /// Halo at rest in the idle pill; he follows the cursor while it hovers.
+fn eye_target(ui: &Ui) -> Option<Point> {
+    ui.input.mouse.or(ui.input.gaze_mouse)
+}
+
 fn draw_halo_rest(ui: &mut Ui, st: &AppState, body: Rect, cx: f32, w: f32, bar_y: f32) {
-    let look = ui.input.mouse.map(|p| (p.x - body.center().x) / (body.w / 2.0));
+    let target = ui
+        .input
+        .mouse
+        .or_else(|| ui.input.gaze_mouse.filter(|_| st.now - ui.input.gaze_moved_at < 2.5));
+    let look = target.map(|p| halo_core::peek::gaze(Point::new(cx, body.center().y), p).0);
     let (frame, moving) = face::rest(st.now, night(st), look);
     if moving {
         ui.request_anim();
@@ -426,6 +449,7 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, m: &Mode, body: Rect) {
         Mode::Activity(a) => draw_activity(ui, st, *a, body),
         Mode::Hud(_) => draw_hud(ui, st, body),
         Mode::Notice => draw_notice(ui, st, body),
+        Mode::Greeting => crate::greeting::draw(ui, st, body),
         Mode::Aside => draw_handle(ui, st, body),
         Mode::Expanded(_) => {}
     }
@@ -496,9 +520,11 @@ fn draw_idle(ui: &mut Ui, st: &mut AppState, body: Rect) {
             draw_halo_rest(ui, st, body, body.center().x, HALO_IDLE_W, body.bottom() - 7.0);
         }
         IdleStyle::Eyes => {
-            // Eyes glance toward the cursor while hovering.
-            let look = ui.input.mouse.map(|p| ((p.x - body.center().x) / body.w).clamp(-0.5, 0.5) * 6.0).unwrap_or(0.0);
-            draw_eyes(ui, st, body.center().x, cy, look);
+            // Eyes glance toward the cursor anywhere on screen.
+            let (gx, gy) = eye_target(ui)
+                .map(|p| halo_core::peek::gaze(body.center(), p))
+                .unwrap_or((0.0, 0.0));
+            draw_eyes(ui, st, body.center().x, cy + gy * 2.0, gx * 3.0);
         }
         IdleStyle::Minimal | IdleStyle::Hidden => {}
     }
@@ -528,8 +554,20 @@ pub fn mascot_shows(st: &AppState) -> bool {
         && crate::pill::status::shown(st.settings.notch_type, st.settings.notch_theme, st.settings.idle_style) == IdleStyle::Clock
 }
 
+/// Whether the idle island currently renders eyes that can track the cursor.
+pub fn idle_eyes_shown(st: &AppState) -> bool {
+    if crate::pill::diorama::shows(st) {
+        return false;
+    }
+    if mascot_shows(st) {
+        return true;
+    }
+    matches!(st.settings.idle_style, IdleStyle::Eyes)
+        || (face::on(st.settings.notch_theme) && matches!(st.settings.idle_style, IdleStyle::Clock | IdleStyle::Status))
+}
+
 /// Halo's capsule eyes, 8 x 16 and 10 apart, in the pose `st.mascot` gives. They lean up to 2 DIPs
-/// towards a pointer over the island (its WM_MOUSEMOVE, no poll).
+/// towards the cursor anywhere on screen.
 fn draw_mascot(ui: &mut Ui, st: &AppState, body: Rect) {
     use halo_core::mascot::Pose;
     const W: f32 = 8.0;
@@ -542,7 +580,7 @@ fn draw_mascot(ui: &mut Ui, st: &AppState, body: Rect) {
         ui.request_anim();
     }
     let c = body.center();
-    let (lx, ly) = match ui.input.mouse {
+    let (lx, ly) = match eye_target(ui) {
         Some(p) => {
             let (dx, dy) = (p.x - c.x, p.y - c.y);
             let len = dx.hypot(dy).max(1.0);
@@ -998,11 +1036,17 @@ fn draw_hud(ui: &mut Ui, st: &mut AppState, body: Rect) {
             ui.c.text("Low battery", Rect::new(body.x + 46.0, body.y, 140.0, body.h), &label_st);
             battery_badge(ui, body.right() - HUD_PAD, cy, percent, palette::RED);
         }
-        k @ (HudKind::CapsLock { .. } | HudKind::Wifi { .. } | HudKind::Mic { .. }) => {
+        k @ (HudKind::CapsLock { .. }
+        | HudKind::Wifi { .. }
+        | HudKind::Mic { .. }
+        | HudKind::AudioOutput { .. }
+        | HudKind::NightLight { .. }
+        | HudKind::PowerMode { .. }
+        | HudKind::Dnd { .. }) => {
             let icon = toggle_glyph(&k).0;
             let disc_col = match k {
                 HudKind::Mic { muted: true } => palette::RED,
-                HudKind::Mic { muted: false } => palette::GREEN,
+                HudKind::Mic { muted: false } | HudKind::PowerMode { .. } => palette::GREEN,
                 _ => palette::BLUE,
             };
             crate::pill::hud::disc(ui, Point::new(body.x + 30.0, cy), 15.0, icon, 17.0, disc_col, palette::ON_ACCENT, &p);
@@ -1036,6 +1080,10 @@ pub(crate) fn toggle_glyph(k: &HudKind) -> (Icon, bool) {
         HudKind::CapsLock { on } => (Icon::CapsLock, *on),
         HudKind::Wifi { connected: true, .. } => (Icon::Wifi, true),
         HudKind::Mic { muted } => (if *muted { Icon::MicOff } else { Icon::Mic }, true),
+        HudKind::AudioOutput { .. } => (Icon::Headphones, true),
+        HudKind::NightLight { on } => (Icon::Sun, *on),
+        HudKind::PowerMode { .. } => (Icon::Bolt, true),
+        HudKind::Dnd { on } => (Icon::Moon, *on),
         _ => (Icon::WifiOff, false),
     }
 }

@@ -44,6 +44,15 @@ pub struct AudioOutput {
     pub is_default: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppMixerSession {
+    pub pid: u32,
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub active: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PickerSnapshot {
     pub wifi: Vec<WifiNetwork>,
@@ -55,6 +64,9 @@ pub struct PickerSnapshot {
     pub audio: Vec<AudioOutput>,
     pub audio_loading: bool,
     pub audio_status: String,
+    pub mixer: Vec<AppMixerSession>,
+    pub mixer_loading: bool,
+    pub mixer_status: String,
 }
 
 static CACHE: OnceLock<Mutex<PickerSnapshot>> = OnceLock::new();
@@ -657,5 +669,268 @@ pub fn set_default_audio_output(device_id: &str) -> bool {
             CoUninitialize();
         }
         ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-App Volume Mixer (WASAPI IAudioSessionManager2 + ISimpleAudioVolume)
+// ---------------------------------------------------------------------------
+
+static MIXER_VOL_QUEUE: OnceLock<Mutex<Option<(u32, f32, isize)>>> = OnceLock::new();
+static MIXER_VOL_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn refresh_app_mixer_async(notify_hwnd: HWND) {
+    if cfg!(test) {
+        return;
+    }
+    if let Ok(mut g) = cache().lock() {
+        g.mixer_loading = true;
+        g.mixer_status.clear();
+    }
+    let raw = notify_hwnd.0 as isize;
+    let _ = std::thread::Builder::new()
+        .name("halo-cc-mixer".into())
+        .spawn(move || {
+            let list = list_app_audio_sessions();
+            if let Ok(mut g) = cache().lock() {
+                g.mixer = list;
+                g.mixer_loading = false;
+            }
+            notify(raw);
+        });
+}
+
+pub fn set_app_mixer_volume_async(pid: u32, level: f32, notify_hwnd: HWND) {
+    let clamped = level.clamp(0.0, 1.0);
+    if let Ok(mut g) = cache().lock() {
+        if let Some(s) = g.mixer.iter_mut().find(|s| s.pid == pid) {
+            s.volume = clamped;
+            if clamped > 0.005 {
+                s.muted = false;
+            }
+        }
+    }
+    if cfg!(test) {
+        return;
+    }
+    let raw = notify_hwnd.0 as isize;
+    let q = MIXER_VOL_QUEUE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut slot) = q.lock() {
+        *slot = Some((pid, clamped, raw));
+    }
+    if MIXER_VOL_BUSY
+        .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+        .is_ok()
+    {
+        let _ = std::thread::Builder::new()
+            .name("halo-cc-mixer-vol".into())
+            .spawn(move || {
+                loop {
+                    let next = MIXER_VOL_QUEUE
+                        .get()
+                        .and_then(|m| m.lock().ok().and_then(|mut g| g.take()));
+                    let Some((target_pid, target_vol, hwnd_raw)) = next else {
+                        break;
+                    };
+                    apply_app_audio_session(target_pid, Some(target_vol), if target_vol > 0.005 { Some(false) } else { None });
+                    notify(hwnd_raw);
+                }
+                MIXER_VOL_BUSY.store(false, std::sync::atomic::Ordering::Release);
+            });
+    }
+}
+
+pub fn toggle_app_mixer_mute_async(pid: u32, notify_hwnd: HWND) {
+    let mut next_mute = None;
+    if let Ok(mut g) = cache().lock() {
+        if let Some(s) = g.mixer.iter_mut().find(|s| s.pid == pid) {
+            s.muted = !s.muted;
+            next_mute = Some(s.muted);
+        }
+    }
+    if cfg!(test) {
+        return;
+    }
+    let Some(muted) = next_mute else { return };
+    let raw = notify_hwnd.0 as isize;
+    let _ = std::thread::Builder::new()
+        .name("halo-cc-mixer-mute".into())
+        .spawn(move || {
+            apply_app_audio_session(pid, None, Some(muted));
+            notify(raw);
+        });
+}
+
+fn friendly_process_audio_name(pid: u32, display_name: &str) -> String {
+    let trimmed = display_name.trim();
+    if pid == 0 {
+        return "System Sounds".to_string();
+    }
+    if !trimmed.is_empty() && !trimmed.starts_with('@') && !trimmed.contains(":\\") {
+        return trimmed.to_string();
+    }
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = [0u16; 260];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+            let _ = CloseHandle(h);
+            if ok && len > 0 {
+                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                if let Some(stem) = std::path::Path::new(&full).file_stem().and_then(|s| s.to_str()) {
+                    let lower = stem.to_ascii_lowercase();
+                    return match lower.as_str() {
+                        "chrome" => "Google Chrome".into(),
+                        "msedge" => "Microsoft Edge".into(),
+                        "firefox" => "Firefox".into(),
+                        "spotify" => "Spotify".into(),
+                        "discord" => "Discord".into(),
+                        "vlc" => "VLC Media Player".into(),
+                        "code" => "VS Code".into(),
+                        "halo" => "Halo Island".into(),
+                        _ => {
+                            let mut chars = stem.chars();
+                            match chars.next() {
+                                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                                None => format!("PID {pid}"),
+                            }
+                        }
+                    };
+                }
+            }
+        }
+    }
+    format!("App ({pid})")
+}
+
+pub fn list_app_audio_sessions() -> Vec<AppMixerSession> {
+    use std::collections::BTreeMap;
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2,
+        IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    let mut by_pid: BTreeMap<u32, AppMixerSession> = BTreeMap::new();
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let Ok(enm): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            if com {
+                CoUninitialize();
+            }
+            return Vec::new();
+        };
+        if let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole) {
+            if let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+                if let Ok(sessions) = mgr.GetSessionEnumerator() {
+                    let count = sessions.GetCount().unwrap_or(0);
+                    for i in 0..count {
+                        let Ok(ctrl) = sessions.GetSession(i) else { continue };
+                        let state = ctrl.GetState().unwrap_or(AudioSessionStateExpired);
+                        if state == AudioSessionStateExpired {
+                            continue;
+                        }
+                        let active = state == AudioSessionStateActive;
+                        let disp = ctrl
+                            .GetDisplayName()
+                            .ok()
+                            .map(|pw| {
+                                let s = pw.to_string().unwrap_or_default();
+                                CoTaskMemFree(Some(pw.0 as *const _));
+                                s
+                            })
+                            .unwrap_or_default();
+                        let pid = ctrl
+                            .cast::<IAudioSessionControl2>()
+                            .ok()
+                            .and_then(|c2| c2.GetProcessId().ok())
+                            .unwrap_or(0);
+                        let Ok(sav) = ctrl.cast::<ISimpleAudioVolume>() else { continue };
+                        let vol = sav.GetMasterVolume().unwrap_or(1.0).clamp(0.0, 1.0);
+                        let muted = sav.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                        let entry = by_pid.entry(pid).or_insert_with(|| AppMixerSession {
+                            pid,
+                            name: friendly_process_audio_name(pid, &disp),
+                            volume: vol,
+                            muted,
+                            active,
+                        });
+                        entry.active |= active;
+                        entry.volume = entry.volume.max(vol);
+                        entry.muted &= muted;
+                    }
+                }
+            }
+        }
+        if com {
+            CoUninitialize();
+        }
+    }
+    let mut list: Vec<AppMixerSession> = by_pid.into_values().collect();
+    list.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| (a.pid == 0).cmp(&(b.pid == 0)))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    list
+}
+
+fn apply_app_audio_session(target_pid: u32, volume: Option<f32>, muted: Option<bool>) {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2,
+        IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        if let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+            if let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole) {
+                if let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+                    if let Ok(sessions) = mgr.GetSessionEnumerator() {
+                        let count = sessions.GetCount().unwrap_or(0);
+                        for i in 0..count {
+                            let Ok(ctrl) = sessions.GetSession(i) else { continue };
+                            if ctrl.GetState().unwrap_or(AudioSessionStateExpired) == AudioSessionStateExpired {
+                                continue;
+                            }
+                            let pid = ctrl
+                                .cast::<IAudioSessionControl2>()
+                                .ok()
+                                .and_then(|c2| c2.GetProcessId().ok())
+                                .unwrap_or(0);
+                            if pid != target_pid {
+                                continue;
+                            }
+                            if let Ok(sav) = ctrl.cast::<ISimpleAudioVolume>() {
+                                if let Some(m) = muted {
+                                    let _ = sav.SetMute(m, std::ptr::null());
+                                }
+                                if let Some(v) = volume {
+                                    let _ = sav.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if com {
+            CoUninitialize();
+        }
     }
 }

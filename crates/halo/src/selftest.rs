@@ -3054,7 +3054,7 @@ impl SelfTest {
         st.ui.about_sheet = (scene == Scene::WhatsNew).then_some(crate::pages::settings::Sheet::WhatsNew);
         if scene == Scene::WidgetsWeather {
             st.settings.weather_city = Some(halo_core::halo::WeatherCity { name: "Kuala Lumpur".into(), lat: 3.139, lng: 101.687 });
-            st.weather = halo_core::halo::WeatherState { last: Some((halo_core::halo::Weather { temp_c: 29.4, code: 2 }, st.unix - 2 * 3600)), ..Default::default() };
+            st.weather = halo_core::halo::WeatherState { last: Some((halo_core::halo::Weather { temp_c: 29.4, code: 2, ..Default::default() }, st.unix - 2 * 3600)), ..Default::default() };
         } else {
             st.settings.weather_city = None;
             st.weather = Default::default();

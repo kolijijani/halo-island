@@ -164,14 +164,16 @@ impl App {
 
     // ------------------------------------------------------------ weather
 
-    /// The Widgets tab is up (`opened`: it just opened; else a frame while
-    /// it shows, a retry's wake among them): read the weather when it's due.
-    /// Where: [`AppState::weather_place`]. With none, Windows is asked as the
-    /// tab opens (not again on every frame after a refusal); when Windows
-    /// says no or can't tell, the internet address is asked, once a run.
-    pub(super) fn widgets_shown(&mut self, opened: bool) {
-        // `in_selftest`: `selftest` is taken out while a step runs.
-        if self.in_selftest || !self.st.widgets_on() || !self.st.settings.widgets.contains(&halo::Widget::Weather) || !self.st.weather.due(self.st.unix, halo::WEATHER_FRESH_S) {
+    /// True when Desktop Widgets are enabled and include a Weather widget.
+    pub(super) fn dock_widgets_need_weather(&self) -> bool {
+        self.st.settings.dock_widgets
+            && self.st.settings.dock_widget_items.iter().any(|id| id == "weather")
+    }
+
+    /// Fetch weather (or locate the PC first) when due, for either the Island
+    /// Widgets tab or the Desktop Weather widget.
+    pub(super) fn ensure_weather(&mut self, opened: bool) {
+        if self.in_selftest || !self.st.weather.due(self.st.unix, halo::WEATHER_FRESH_S) {
             return;
         }
         match self.st.weather_place() {
@@ -184,6 +186,19 @@ impl App {
             None if opened => self.locate(),
             None => {}
         }
+    }
+
+    /// The Widgets tab is up (`opened`: it just opened; else a frame while
+    /// it shows, a retry's wake among them): read the weather when it's due.
+    /// Where: [`AppState::weather_place`]. With none, Windows is asked as the
+    /// tab opens (not again on every frame after a refusal); when Windows
+    /// says no or can't tell, the internet address is asked, once a run.
+    pub(super) fn widgets_shown(&mut self, opened: bool) {
+        // `in_selftest`: `selftest` is taken out while a step runs.
+        if !self.st.widgets_on() || !self.st.settings.widgets.contains(&halo::Widget::Weather) {
+            return;
+        }
+        self.ensure_weather(opened);
     }
 
     /// Ask where the internet address is, once a run (and again only after
@@ -265,6 +280,8 @@ impl App {
                 self.st.weather_ip = Some(got);
                 if self.mode == Mode::Expanded(PageKind::Widgets) {
                     self.widgets_shown(false);
+                } else if self.dock_widgets_need_weather() {
+                    self.ensure_weather(false);
                 }
             }
             _ => {}

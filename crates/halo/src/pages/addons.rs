@@ -139,6 +139,8 @@ fn icon(a: &Addon) -> Icon {
         "system" => Icon::Gauge,
         "stocks" => Icon::Stocks,
         "caffeine" => Icon::Coffee,
+        "translate" => Icon::Lyrics,
+        "email" => Icon::Message,
         "widgets" => Icon::App,
         "notifications" => Icon::Bell,
         "recorder" => Icon::Recorder,

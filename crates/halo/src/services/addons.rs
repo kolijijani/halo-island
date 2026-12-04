@@ -250,6 +250,30 @@ pub fn file_path(addon: &Addon, name: &str) -> PathBuf {
     version_dir(&crate::paths::addons_dir(), addon).join(name)
 }
 
+fn local_repo_bytes(addon: &Addon, file: &AddonFile) -> Option<Vec<u8>> {
+    let base_id = addon.id.split('-').next().unwrap_or(addon.id);
+    let mut candidates = vec![
+        PathBuf::from("addons").join(addon.id).join(file.name),
+        PathBuf::from("addons").join(base_id).join(file.name),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            candidates.push(anc.join("addons").join(addon.id).join(file.name));
+            candidates.push(anc.join("addons").join(base_id).join(file.name));
+        }
+    }
+    for cand in candidates {
+        if fs::metadata(&cand).is_ok_and(|m| m.len() == file.size) {
+            if let Ok(bytes) = fs::read(&cand) {
+                if file.matches(&bytes) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Budget for downloading a file of `size` bytes: [`FILE_TIMEOUT`] and a
 /// second more for every 64 KB, so a big file still comes over a slow line
 /// (the Downloader's yt-dlp, 24 MB, gets 9 minutes; 3 minutes would ask for
@@ -359,27 +383,31 @@ fn ensure(shared: &Shared, client: &Client, sink: &EventSink, dir: &Path, addon:
             return Have::Unknown;
         }
         let started = Instant::now();
-        // The release first, then (its asset not published) the mirror.
-        let mut urls = std::iter::once(addon.url(file)).chain(addon.mirror_url(file)).peekable();
-        let (judged, bytes) = loop {
-            let url = urls.next().expect("the release URL comes first");
-            let base = done;
-            let progress_sink = sink.clone();
-            let mut last = Instant::now();
-            let id = addon.id;
-            let got = client.get_bytes(&url, file_timeout(file.size), file.size + 64 * 1024, move |n| {
-                if last.elapsed() >= PROGRESS_EVERY {
-                    last = Instant::now();
-                    progress_sink.send(AppEvent::Addon { id, status: Status::Downloading { done: base + n.min(file.size), total } });
+        // Local workspace/bundle copy first (verified by exact size + SHA-256), then release, then mirror.
+        let (judged, bytes) = if let Some(local) = local_repo_bytes(addon, file) {
+            (addons::Verdict::Good, local)
+        } else {
+            let mut urls = std::iter::once(addon.url(file)).chain(addon.mirror_url(file)).peekable();
+            loop {
+                let url = urls.next().expect("the release URL comes first");
+                let base = done;
+                let progress_sink = sink.clone();
+                let mut last = Instant::now();
+                let id = addon.id;
+                let got = client.get_bytes(&url, file_timeout(file.size), file.size + 64 * 1024, move |n| {
+                    if last.elapsed() >= PROGRESS_EVERY {
+                        last = Instant::now();
+                        progress_sink.send(AppEvent::Addon { id, status: Status::Downloading { done: base + n.min(file.size), total } });
+                    }
+                });
+                let got = got.map_err(|e| crate::services::net::failure(&e));
+                let judged = addons::verdict(file, urls.peek().is_some(), got.as_ref().map(|(s, b)| (*s, b.as_slice())).map_err(|f| *f));
+                if judged == addons::Verdict::TryMirror {
+                    crate::pinfo!("add-ons: {}: {} isn't on its release; asking the mirror", addon.id, file.name);
+                    continue;
                 }
-            });
-            let got = got.map_err(|e| crate::services::net::failure(&e));
-            let judged = addons::verdict(file, urls.peek().is_some(), got.as_ref().map(|(s, b)| (*s, b.as_slice())).map_err(|f| *f));
-            if judged == addons::Verdict::TryMirror {
-                crate::pinfo!("add-ons: {}: {} isn't on its release; asking the mirror", addon.id, file.name);
-                continue;
+                break (judged, got.map(|(_, b)| b).unwrap_or_default());
             }
-            break (judged, got.map(|(_, b)| b).unwrap_or_default());
         };
         match judged {
             addons::Verdict::Good => {

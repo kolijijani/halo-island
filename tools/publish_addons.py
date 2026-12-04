@@ -60,6 +60,8 @@ SOURCES = {
     # The notice as addon-sholat-3 pins it; addons/sholat/NOTICE.txt went on
     # to credit the voices, and goes on addon-sholat-4.
     ("addon-sholat-3", "NOTICE.txt"): ["addons/sholat/sholat-3/NOTICE.txt"],
+    ("addon-sholat-4", "places.json"): ["addons/sholat/places.json"],
+    ("addon-sholat-4", "adzan.mp3"): ["addons/sholat/adzan.mp3"],
     ("addon-sholat-4", "adzan-makkah.m4a"): ["addons/sholat/adzan-makkah.m4a"],
     ("addon-sholat-4", "adzan-subuh.m4a"): ["addons/sholat/adzan-subuh.m4a"],
     ("addon-sholat-4", "NOTICE.txt"): ["addons/sholat/NOTICE.txt"],

@@ -102,6 +102,18 @@ pub enum DockThemeMode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum DockLiteMode {
+    /// Automatically activate Lite Mode on Battery Saver / reduced motion.
+    #[default]
+    Auto,
+    /// Always use Lite Mode (disables backdrop blur, heavy shadows, and spring magnification).
+    On,
+    /// Always keep full visual effects.
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DockBadgeMode {
     /// Full macOS-style red count pill (or 99+).
     #[default]
@@ -158,7 +170,7 @@ pub enum MonitorChoice {
 }
 
 /// Bumped when defaults change in a way existing files should pick up.
-pub const SETTINGS_VERSION: u32 = 8;
+pub const SETTINGS_VERSION: u32 = 9;
 
 /// The Games page's refresh rates (`Settings::game_hz`), 0 = Auto.
 pub const GAME_HZ: [u16; 8] = [0, 60, 75, 120, 144, 165, 240, 360];
@@ -179,6 +191,37 @@ pub fn default_dock_widget_position() -> String {
     "top-right".into()
 }
 
+/// Maximum number of independent desktop widgets allowed on screen at once.
+pub const MAX_DESKTOP_WIDGETS: usize = 10;
+
+/// Size category for an independent desktop widget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DesktopWidgetSize {
+    #[serde(rename = "2x2")]
+    Small2x2,
+    #[serde(rename = "4x2", alias = "4x1")]
+    Wide4x2,
+}
+
+impl DesktopWidgetSize {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small2x2 => "2×2",
+            Self::Wide4x2 => "4×2",
+        }
+    }
+}
+
+/// A single independently placed desktop widget with its own screen position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopWidgetItem {
+    pub id: u32,
+    pub kind: String,
+    pub size: DesktopWidgetSize,
+    pub x: i32,
+    pub y: i32,
+}
+
 fn bool_true() -> bool {
     true
 }
@@ -189,6 +232,10 @@ pub struct Settings {
     /// Missing in files written before versioning (treated as 0).
     #[serde(default = "version_zero")]
     pub settings_version: u32,
+    /// App version (`CARGO_PKG_VERSION`) that last played the Welcome startup animation.
+    /// Empty on first install, or older right after an update.
+    #[serde(default)]
+    pub last_welcome_version: String,
     pub theme: Theme,
     pub notch_type: NotchType,
     pub notch_theme: NotchTheme,
@@ -213,6 +260,8 @@ pub struct Settings {
     pub step_aside: bool,
     /// Floating bottom dock shelf (Windows only; off by default so idle cost is zero).
     pub dock_enabled: bool,
+    #[serde(default)]
+    pub dock_lite_mode: DockLiteMode,
     pub dock_theme: DockThemeMode,
     #[serde(default)]
     pub dock_glass_material: DockGlassMaterial,
@@ -254,6 +303,9 @@ pub struct Settings {
     /// Custom widget offset (X, Y) in screen coordinates when dragged freely.
     #[serde(default)]
     pub dock_widget_offset: Option<(i32, i32)>,
+    /// Independent free-placement desktop widgets (max `MAX_DESKTOP_WIDGETS` = 10).
+    #[serde(default)]
+    pub desktop_widgets: Vec<DesktopWidgetItem>,
     pub monitor: MonitorChoice,
     /// Where the island sits along the top edge once dragged there: its
     /// centre as a share of the monitor's width (0 the left edge, 1 the
@@ -277,6 +329,14 @@ pub struct Settings {
     pub hud_brightness: bool,
     /// Microphone muted or unmuted: a pop-up (Core Audio capture endpoint callback).
     pub hud_mic: bool,
+    /// Audio output device switched: a pop-up.
+    pub hud_audio_output: bool,
+    /// Night Light toggled on or off: a pop-up.
+    pub hud_night_light: bool,
+    /// Power mode / Battery Saver changed: a pop-up.
+    pub hud_power_mode: bool,
+    /// Do Not Disturb toggled on or off: a pop-up.
+    pub hud_dnd: bool,
     pub sounds: bool,
     /// Page shown first when expanding ("media", "widgets", "today", "shelf", "tasks", "focus", "ai").
     pub start_page: String,
@@ -489,6 +549,8 @@ pub struct PrayerSettings {
     pub pause_music: bool,
     /// JAKIM's times and calendar.
     pub follow: PrayerFollow,
+    /// Adzan and Tone playback volume (0.0..=1.0).
+    pub volume: f32,
 }
 
 impl Default for PrayerSettings {
@@ -501,6 +563,7 @@ impl Default for PrayerSettings {
             remind_before_min: 10,
             pause_music: true,
             follow: PrayerFollow::Jakim,
+            volume: 1.0,
         }
     }
 }
@@ -509,6 +572,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             settings_version: SETTINGS_VERSION,
+            last_welcome_version: String::new(),
             theme: Theme::Classic,
             notch_type: NotchType::Notch,
             notch_theme: NotchTheme::Classic,
@@ -521,6 +585,7 @@ impl Default for Settings {
             hide_in_fullscreen: true,
             step_aside: true,
             dock_enabled: false,
+            dock_lite_mode: DockLiteMode::Auto,
             dock_theme: DockThemeMode::FollowIsland,
             dock_glass_material: DockGlassMaterial::Dynamic,
             dock_badge_mode: DockBadgeMode::Count,
@@ -537,6 +602,7 @@ impl Default for Settings {
             dock_widget_items: default_dock_widget_items(),
             dock_widget_position: default_dock_widget_position(),
             dock_widget_offset: None,
+            desktop_widgets: Vec::new(),
             monitor: MonitorChoice::Primary,
             island_x: None,
             show_media_activity: true,
@@ -550,6 +616,10 @@ impl Default for Settings {
             hud_wifi: true,
             hud_brightness: true,
             hud_mic: true,
+            hud_audio_output: true,
+            hud_night_light: true,
+            hud_power_mode: true,
+            hud_dnd: true,
             sounds: true,
             start_page: "media".into(),
             remember_page: true,
@@ -750,6 +820,10 @@ impl Settings {
         {
             (self.notch_type, self.notch_theme) = self.theme.split();
         }
+        // v9 (v0.3.2): Makkah voice left the Prayer pill picker in favour of the new Adzan MP3.
+        if self.settings_version < 9 && self.prayer.sound == PrayerSound::Makkah {
+            self.prayer.sound = PrayerSound::Adzan;
+        }
         self.settings_version = self.settings_version.max(SETTINGS_VERSION);
         // Halo Island brings Step aside back as the mini handle over
         // maximized windows (`step_aside`), on by default; the key keeps
@@ -769,6 +843,8 @@ impl Settings {
         self.hover_delay_ms = self.hover_delay_ms.min(2000);
         self.lyrics_offset_ms = self.lyrics_offset_ms.clamp(-5000, 5000);
         self.collapse_delay_ms = self.collapse_delay_ms.min(5000);
+        self.desktop_widgets.retain(|w| w.kind != "hw_strip");
+        self.desktop_widgets.truncate(MAX_DESKTOP_WIDGETS);
         if !self.expanded_width.is_finite() {
             self.expanded_width = 620.0;
         }
@@ -780,6 +856,10 @@ impl Settings {
         p.long_break_min = p.long_break_min.clamp(1, 120);
         p.long_every = p.long_every.min(12);
         self.prayer.remind_before_min = self.prayer.remind_before_min.min(60);
+        if !self.prayer.volume.is_finite() {
+            self.prayer.volume = 1.0;
+        }
+        self.prayer.volume = self.prayer.volume.clamp(0.0, 1.0);
         self
     }
 }
@@ -1192,5 +1272,35 @@ mod tests {
         assert!(j.contains(r#""record":{"target":"area","camera":true,"microphone":false,"system_audio":true}"#), "{j}");
         let back: Settings = serde_json::from_str(&j).unwrap();
         assert_eq!(back.record, s.record);
+    }
+
+    #[test]
+    fn v031_settings_migrate_cleanly_to_v032() {
+        let v031_json = r#"{
+            "settings_version": 8,
+            "notch_type": "pill",
+            "notch_theme": "glass",
+            "idle_style": "status",
+            "use_24h": false,
+            "expanded_width": 700.0,
+            "dock_enabled": true,
+            "dock_pinned": ["notepad.exe"],
+            "hidden_tabs": ["today"],
+            "prayer": {
+                "sound": "makkah",
+                "remind_before_min": 10
+            }
+        }"#;
+        let s: Settings = serde_json::from_str::<Settings>(v031_json).unwrap().sanitized();
+        assert_eq!(s.settings_version, SETTINGS_VERSION);
+        assert!(!s.use_24h);
+        assert_eq!(s.expanded_width, 700.0);
+        assert_eq!(s.dock_pinned, vec!["notepad.exe"]);
+        assert_eq!(s.hidden_tabs, vec!["today"]);
+        assert_eq!(s.prayer.sound, PrayerSound::Adzan);
+        assert_eq!(s.prayer.remind_before_min, 10);
+        assert_eq!(s.prayer.volume, 1.0);
+        assert_eq!(s.dock_lite_mode, DockLiteMode::Auto);
+        assert!(s.hud_audio_output && s.hud_night_light && s.hud_power_mode && s.hud_dnd);
     }
 }

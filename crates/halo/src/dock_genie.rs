@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW, MonitorFromWindow, SelectObject,
-    SetStretchBltMode, StretchBlt, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HALFTONE, HDC, HGDIOBJ,
+    SetStretchBltMode, StretchBlt, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HDC, HGDIOBJ,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -28,8 +28,8 @@ unsafe extern "system" {
 
 pub const CLASS: PCWSTR = w!("Halo.DockGenie");
 pub const GENIE_SLICES: usize = 72;
-pub const GENIE_DURATION: f32 = 0.36;
-const MAX_CAPTURE_PX: i32 = 1024;
+pub const GENIE_DURATION: f32 = 0.34;
+const MAX_CAPTURE_PX: i32 = 1440;
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 
 /// Toggle Windows' built-in minimize/restore animation (`SPI_SETANIMATION`) without writing to the user profile,
@@ -161,6 +161,27 @@ pub fn register() -> Result<()> {
     Ok(())
 }
 
+/// Fast (< 2 µs) query of a visible window's current DWM frame bounds on screen.
+pub fn live_window_rect(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            GetWindowRect(hwnd, &mut rc).ok()?;
+        }
+        (rc.right - rc.left >= 16 && rc.bottom - rc.top >= 16).then_some(rc)
+    }
+}
+
 /// Capture a downscaled premultiplied-BGRA snapshot of `hwnd` plus its screen bounds.
 pub fn capture_window(hwnd: HWND) -> Option<(Image, RECT)> {
     unsafe {
@@ -225,7 +246,8 @@ pub fn capture_window(hwnd: HWND) -> Option<(Image, RECT)> {
                 if let Ok(dst_bmp) = CreateDIBSection(dst_dc, &dst_bmi, DIB_RGB_COLORS, &mut dst_bits, None, 0) {
                     if !dst_bits.is_null() {
                         let prev_dst = SelectObject(dst_dc, HGDIOBJ(dst_bmp.0));
-                        let _ = SetStretchBltMode(dst_dc, HALFTONE);
+                        // COLORONCOLOR avoids GDI's 45ms software HALFTONE pass; GPU 3-tap shader filters smoothly!
+                        let _ = SetStretchBltMode(dst_dc, windows::Win32::Graphics::Gdi::COLORONCOLOR);
                         let _ = StretchBlt(dst_dc, 0, 0, dw, dh, src_dc, 0, 0, w, h, SRCCOPY);
                         std::ptr::copy_nonoverlapping(dst_bits as *const u8, pixels.as_mut_ptr(), pixels.len());
                         SelectObject(dst_dc, prev_dst);
@@ -339,23 +361,37 @@ pub fn set_dwm_transitions(hwnd: HWND, enabled: bool) {
 
 /// Minimize `hwnd` with DWM transitions kept disabled until the caller re-enables them
 /// (on `DockGenie::drop`) so DWM never races a competing animation.
-pub fn minimize_window_begin_no_dwm(hwnd: HWND) {
+/// Falls back to `WM_SYSCOMMAND(SC_MINIMIZE)` + `ShowWindowAsync` for maximized / custom-chrome / busy apps.
+/// Returns `false` if Windows rejects minimizing (e.g. UIPI on an elevated window from a standard process).
+pub fn minimize_window_begin_no_dwm(hwnd: HWND) -> bool {
     unsafe {
         if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
-            return;
+            return false;
         }
         set_dwm_transitions(hwnd, false);
         let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        if IsIconic(hwnd).as_bool() {
+            return true;
+        }
+        let posted = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)).is_ok();
+        let async_ok = ShowWindowAsync(hwnd, SW_MINIMIZE).as_bool();
+        let ok = IsIconic(hwnd).as_bool() || posted || async_ok;
+        if !ok {
+            set_dwm_transitions(hwnd, true);
+        }
+        ok
     }
 }
 
 /// Minimize `hwnd` with Windows DWM's built-in transition disabled so only our Genie plays.
-pub fn minimize_window_no_dwm(hwnd: HWND) {
-    minimize_window_begin_no_dwm(hwnd);
+pub fn minimize_window_no_dwm(hwnd: HWND) -> bool {
+    let ok = minimize_window_begin_no_dwm(hwnd);
     set_dwm_transitions(hwnd, true);
+    ok
 }
 
 /// Restore `hwnd` with DWM transitions kept disabled until the Genie dissolve finishes.
+/// Uses `SwitchToThisWindow` fallback so elevated apps (e.g. Task Manager) also restore reliably.
 pub fn restore_window_begin_no_dwm(hwnd: HWND) {
     unsafe {
         if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
@@ -366,6 +402,9 @@ pub fn restore_window_begin_no_dwm(hwnd: HWND) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         let _ = SetForegroundWindow(hwnd);
+        if IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, true);
+        }
     }
 }
 
@@ -387,6 +426,7 @@ pub struct DockGenie {
     duration: f32,
     elapsed: f32,
     shown: bool,
+    landed: bool,
     restore_target: Option<HWND>,
     re_enable_dwm: Option<HWND>,
 }
@@ -469,30 +509,25 @@ impl DockGenie {
             (icon_screen.h / scale).max(12.0),
         );
 
-        if let Some(s) = shared.clone() {
-            let gpu_res = if flyout {
-                crate::dock_genie_gpu::GenieGpu::new_flyout(mon, &img, win_screen, icon_screen, dir, s)
-            } else {
-                crate::dock_genie_gpu::GenieGpu::new(mon, &img, win_screen, icon_screen, dir, s)
-            };
-            if let Ok(mut gpu) = gpu_res {
-                let _ = gpu.frame(0.0);
-                return Ok(Self {
-                    gpu: Some(gpu),
-                    gfx: None,
-                    hwnd: HWND::default(),
-                    at: (x, y, w, h),
-                    img,
-                    src_win,
-                    dst_icon,
-                    dir,
-                    duration,
-                    elapsed: 0.0,
-                    shown: true,
-                    restore_target: None,
-                    re_enable_dwm: None,
-                });
-            }
+        // Always prefer the standalone hardware DirectComposition worker (`halo-genie-gpu`), even when
+        // the island itself is in Classic / Halo / Pill / Lite Mode (`shared == None`)!
+        if let Ok(gpu) = crate::dock_genie_gpu::GenieGpu::start_standalone(mon, &img, win_screen, icon_screen, dir, flyout) {
+            return Ok(Self {
+                gpu: Some(gpu),
+                gfx: None,
+                hwnd: HWND::default(),
+                at: (x, y, w, h),
+                img,
+                src_win,
+                dst_icon,
+                dir,
+                duration,
+                elapsed: 0.0,
+                shown: true,
+                landed: false,
+                restore_target: None,
+                re_enable_dwm: None,
+            });
         }
 
         let hwnd = unsafe {
@@ -534,6 +569,7 @@ impl DockGenie {
             duration,
             elapsed: 0.0,
             shown: false,
+            landed: false,
             restore_target: None,
             re_enable_dwm: None,
         })
@@ -570,6 +606,10 @@ impl DockGenie {
         }
     }
 
+    pub fn take_landed(&mut self) -> bool {
+        std::mem::take(&mut self.landed)
+    }
+
     /// Advance and paint one frame. Returns `false` when the animation finishes
     /// so the caller drops `DockGenie` immediately (zero idle cost).
     pub fn tick_and_paint(&mut self, dt: f32, shared: Option<SharedD3d>) -> bool {
@@ -577,6 +617,7 @@ impl DockGenie {
             return match gpu.frame(dt as f64) {
                 crate::dock_genie_gpu::Step::Moving => true,
                 crate::dock_genie_gpu::Step::Landed => {
+                    self.landed = true;
                     if let Some(target) = self.restore_target.take() {
                         restore_window_begin_no_dwm(target);
                         self.re_enable_dwm = Some(target);

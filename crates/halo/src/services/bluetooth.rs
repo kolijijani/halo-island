@@ -935,6 +935,152 @@ fn paired_only(aqs: &str) -> String {
     format!("({aqs}) AND {AQS_PAIRED}")
 }
 
+/// Device category tags for `query_connected_batteries`.
+pub const BT_KIND_GENERIC: u8 = 0;
+pub const BT_KIND_AUDIO: u8 = 1;
+pub const BT_KIND_MOUSE: u8 = 2;
+pub const BT_KIND_KEYBOARD: u8 = 3;
+pub const BT_KIND_GAMEPAD: u8 = 4;
+
+fn clean_bt_device_name(raw: &str) -> String {
+    let mut s = raw.trim();
+    const SUFFIXES: &[&str] = &[
+        " Hands-Free AG Audio",
+        " Hands-Free AG",
+        " Hands-Free",
+        " Avrcp Transport",
+        " Stereo",
+        " Battery Service",
+    ];
+    loop {
+        let mut stripped = false;
+        for suf in SUFFIXES {
+            if s.len() > suf.len() && s[s.len() - suf.len()..].eq_ignore_ascii_case(suf) {
+                s = s[..s.len() - suf.len()].trim_end();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if s.is_empty() {
+        "Bluetooth".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+pub fn guess_bt_device_kind(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if [
+        "speaker", "jbl", "bose", "marshall", "sonos", "soundcore", "harman", "kardon",
+        "beats", "airpods", "buds", "earbud", "headphone", "headset", "wh-", "wf-",
+        "audio", "hands-free", "earphone", "pod", "soundbar", "boom", "flip", "charge",
+        "pulse", "xtreme", "emberton", "kilburn", "acton", "stanmore", "woburn",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        return BT_KIND_AUDIO;
+    }
+    if ["mouse", "mx master", "mx anywhere", "deathadder", "viper", "g305", "g502", "g pro", "trackpad", "trackball"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        return BT_KIND_MOUSE;
+    }
+    if ["keyboard", "keychron", "k380", "k780", "mx keys", "nuphy", "hhkb", "anne pro"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        return BT_KIND_KEYBOARD;
+    }
+    if ["controller", "gamepad", "xbox", "dualsense", "dualshock", "pro controller", "8bitdo"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        return BT_KIND_GAMEPAD;
+    }
+    BT_KIND_GENERIC
+}
+
+/// On-demand snapshot of all currently connected Bluetooth devices that expose
+/// Windows' PnP `DEVPKEY_Bluetooth_Battery` (speakers, earbuds, headphones, mice,
+/// keyboards, controllers). Bounded to 2s and called only on a background thread
+/// when a desktop battery widget is active.
+pub fn query_connected_batteries() -> Vec<(String, u8, u8)> {
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+    let res = query_connected_batteries_inner();
+    if com_ok {
+        unsafe { CoUninitialize() };
+    }
+    res
+}
+
+fn query_connected_batteries_inner() -> Vec<(String, u8, u8)> {
+    const PKEY_DEV_CONTAINER: &str = "System.Devices.ContainerId";
+    let aqs = HSTRING::from(
+        "System.Devices.Present:=System.StructuredQueryType.Boolean#True \
+         AND (System.Devices.EnumeratorName:=\"BTHENUM\" \
+         OR System.Devices.EnumeratorName:=\"BTHLE\" \
+         OR System.Devices.EnumeratorName:=\"BTHLEDEVICE\")",
+    );
+    let props = match IIterable::<HSTRING>::try_from(vec![
+        HSTRING::from(PKEY_BATTERY),
+        HSTRING::from(PKEY_DEV_CONTAINER),
+    ]) {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let Some(nodes) = wait(deadline, || {
+        DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+            &aqs,
+            &props,
+            DeviceInformationKind::Device,
+        )
+    }) else {
+        return Vec::new();
+    };
+
+    let n = nodes.Size().unwrap_or(0);
+    let mut by_key: HashMap<String, (String, u8, u8)> = HashMap::new();
+    for i in 0..n {
+        let Ok(info) = nodes.GetAt(i) else { continue };
+        let Ok(p) = info.Properties() else { continue };
+        let Some(pct) = prop_u32(&p, PKEY_BATTERY).filter(|v| *v <= 100).map(|v| v as u8) else {
+            continue;
+        };
+        let raw_name = info.Name().map(|s| s.to_string_lossy()).unwrap_or_default();
+        let clean = clean_bt_device_name(&raw_name);
+        let kind = guess_bt_device_kind(&raw_name);
+        let dedup_key = prop_guid(&p, PKEY_DEV_CONTAINER)
+            .filter(usable_container)
+            .map(|g| braced(&g))
+            .unwrap_or_else(|| clean.to_ascii_lowercase());
+
+        by_key
+            .entry(dedup_key)
+            .and_modify(|entry| {
+                // Prefer the cleaner/shorter display name and non-generic kind if seen on another node.
+                if entry.2 == BT_KIND_GENERIC && kind != BT_KIND_GENERIC {
+                    entry.2 = kind;
+                }
+                if clean.len() < entry.0.len() && clean != "Bluetooth" {
+                    entry.0 = clean.clone();
+                }
+                entry.1 = pct;
+            })
+            .or_insert((clean, pct, kind));
+    }
+
+    let mut out: Vec<(String, u8, u8)> = by_key.into_values().collect();
+    out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

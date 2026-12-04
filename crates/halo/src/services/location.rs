@@ -80,16 +80,20 @@ fn ask(access: Result<IAsyncOperation<GeolocationAccessStatus>, i32>) -> Located
         None
     };
 
-    // High-confidence GPS or tight Wi-Fi triangulation (<= 500m): trust directly.
+    // Trust GPS, Wi-Fi, and Cellular fixes directly: even a coarse Wi-Fi fix
+    // is far more accurate than ISP IP geolocation (which often points to a
+    // distant gateway city).
     if let Some((lat, lng, src, acc)) = win_fix {
         crate::pinfo!("location: windows fix src={src:?} acc={acc:.0}m");
-        let high_conf = src == PositionSource::Satellite || (src == PositionSource::WiFi && acc <= 500.0);
+        let high_conf = matches!(
+            src,
+            PositionSource::Satellite | PositionSource::WiFi | PositionSource::Cellular
+        );
         if high_conf {
             return Located::At(lat, lng);
         }
-        // Coarse/default/IP Windows fix: cross-check with ipwho.is so a stale
-        // Windows cache or Default location (e.g. 200 km off) doesn't override
-        // the user's actual region.
+        // IP/default/unknown Windows fix: cross-check with ipwho.is so a stale
+        // Windows cache or Default location doesn't override the user's region.
         if let Some(ip) = ip_fix() {
             let drift_km = halo_core::prayer::distance_km(lat, lng, ip.lat, ip.lng);
             if src == PositionSource::IPAddress || src == PositionSource::Default || drift_km > 80.0 {

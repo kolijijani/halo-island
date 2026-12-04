@@ -118,6 +118,14 @@ pub enum HudKind {
     Brightness { level: f32 },
     /// Default microphone muted or unmuted.
     Mic { muted: bool },
+    /// Default audio output device switched.
+    AudioOutput { name: String },
+    /// Night Light toggled on or off.
+    NightLight { on: bool },
+    /// Power mode / Battery Saver changed.
+    PowerMode { label: String },
+    /// Do Not Disturb toggled on or off.
+    Dnd { on: bool },
 }
 
 impl HudKind {
@@ -143,6 +151,10 @@ impl HudKind {
             HudKind::LowBattery { percent } => ("Low battery".into(), format!("{percent}%")),
             HudKind::Brightness { level } => ("Brightness".into(), format!("{}%", (level * 100.0).round() as i32)),
             HudKind::Mic { muted } => ("Microphone".into(), if *muted { "Muted" } else { "Unmuted" }.into()),
+            HudKind::AudioOutput { name } => ("Audio output".into(), name.clone()),
+            HudKind::NightLight { on } => ("Night Light".into(), if *on { "On" } else { "Off" }.into()),
+            HudKind::PowerMode { label } => ("Power mode".into(), label.clone()),
+            HudKind::Dnd { on } => ("Do Not Disturb".into(), if *on { "On" } else { "Off" }.into()),
         }
     }
 }
@@ -341,6 +353,54 @@ impl PhoneDrop {
     }
 }
 
+/// Email add-on mode: polish an existing draft or generate a new email.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EmailMode {
+    #[default]
+    Rephrase,
+    Generate,
+}
+
+impl EmailMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            EmailMode::Rephrase => "Rephrase",
+            EmailMode::Generate => "Generate",
+        }
+    }
+}
+
+/// Email add-on tone preset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EmailTone {
+    #[default]
+    Formal,
+    Friendly,
+    Concise,
+    Polite,
+    Persuasive,
+}
+
+impl EmailTone {
+    pub const ALL: [EmailTone; 5] = [
+        EmailTone::Formal,
+        EmailTone::Friendly,
+        EmailTone::Concise,
+        EmailTone::Polite,
+        EmailTone::Persuasive,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EmailTone::Formal => "Formal",
+            EmailTone::Friendly => "Friendly",
+            EmailTone::Concise => "Concise",
+            EmailTone::Polite => "Polite",
+            EmailTone::Persuasive => "Persuasive",
+        }
+    }
+}
+
 /// Transient per-page UI state (scroll offsets, text being typed, …).
 #[derive(Clone, Debug, Default)]
 pub struct PageUiState {
@@ -359,6 +419,36 @@ pub struct PageUiState {
     pub license_device: Option<String>,
     /// In-app license conflict prompt: `(active_device, pending_code)`.
     pub license_conflict: Option<(String, Option<String>)>,
+    /// 1-Click Device Cleaner: start timestamp while running, `(freed_bytes, done_at)`, and live CLI log.
+    pub cleaning: Option<f64>,
+    pub cleaned_last: Option<(u64, f64)>,
+    pub cleaner_open: bool,
+    pub cleaner_log: Vec<String>,
+    /// Translate add-on UI state.
+    pub tr_input: String,
+    pub tr_output: String,
+    pub tr_source: String,
+    pub tr_target: String,
+    pub tr_detected: Option<String>,
+    pub tr_loading: bool,
+    pub tr_error: Option<String>,
+    pub tr_req_id: u64,
+    pub tr_pick_open: u8,
+    pub tr_lang_query: String,
+    pub tr_scroll: f32,
+    /// Email add-on UI state.
+    pub em_mode: EmailMode,
+    pub em_tone: EmailTone,
+    pub em_input: String,
+    pub em_output: String,
+    pub em_loading: bool,
+    pub em_error: Option<String>,
+    pub em_req_id: u64,
+    pub em_scroll: f32,
+    /// The Widgets tab's active multi-page card (0=Media, 1=Hardware, 2=Calendar, 3=Weather, 4=Overview).
+    pub widget_card: usize,
+    /// Show synced lyrics inside the Media widget card.
+    pub widget_lyrics: bool,
     /// The Widgets tab's clipboard search (Halo Pro).
     pub clip_query: String,
     /// The Weather widget's city picker: what's typed (None: closed), and
@@ -763,6 +853,21 @@ pub fn usage_notice(a: &Alert, accent: Color, until: f64) -> Notice {
     }
 }
 
+/// Startup island greeting animation ("hello" on every launch, "Welcome" on
+/// first install or after an app update).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GreetingKind {
+    Hello,
+    Welcome,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Greeting {
+    pub kind: GreetingKind,
+    pub started_at: f64,
+    pub duration: f64,
+}
+
 pub struct AppState {
     pub settings: Settings,
     pub store: Store,
@@ -780,6 +885,8 @@ pub struct AppState {
     /// (`halo_core::popups::Queue`).
     pub popups: halo_core::popups::Queue<HudKind>,
     pub notice: Option<Notice>,
+    /// Transient startup greeting ("hello" / "Welcome"); `None` at rest.
+    pub greeting: Option<Greeting>,
     /// The System page's readings and their last minute (empty while it's closed).
     pub system: halo_core::sysmon::Monitor,
     /// Show over games.
@@ -908,6 +1015,7 @@ impl AppState {
             hud: None,
             popups: Default::default(),
             notice: None,
+            greeting: None,
             system: halo_core::sysmon::Monitor::default(),
             game: GameState::default(),
             shelf_thumbs: HashMap::new(),
@@ -970,6 +1078,8 @@ impl AppState {
             PageKind::Games => !st.games_on(),
             PageKind::Stocks => !st.stocks_on(),
             PageKind::Caffeine => !st.caffeine_on(),
+            PageKind::Translate => !st.translate_on(),
+            PageKind::Email => !st.email_on(),
             PageKind::Widgets => !st.widgets_on(),
             PageKind::Downloads => !st.downloader_on(),
             PageKind::Record => !st.record_on(),
@@ -980,6 +1090,8 @@ impl AppState {
         if off {
             st.page = crate::pages::first_tab(&st);
         }
+        st.ui.tr_source = "auto".into();
+        st.ui.tr_target = "ms".into();
         st
     }
 
@@ -1047,6 +1159,14 @@ impl AppState {
     /// reminds of the day's last call.
     pub fn caffeine_on(&self) -> bool {
         self.addon(halo_core::addons::CAFFEINE.id) == AddonStatus::Ready
+    }
+
+    pub fn translate_on(&self) -> bool {
+        self.addon(halo_core::addons::TRANSLATE.id) == AddonStatus::Ready
+    }
+
+    pub fn email_on(&self) -> bool {
+        self.addon(halo_core::addons::EMAIL.id) == AddonStatus::Ready
     }
 
     /// The Widgets add-on is on: the Widgets tab shows, and Drink water,
@@ -1298,7 +1418,8 @@ impl AppState {
     pub fn popup_secs(kind: &HudKind) -> f64 {
         match kind {
             HudKind::CapsLock { .. } | HudKind::Volume { .. } | HudKind::Brightness { .. } => 1.6,
-            HudKind::Mic { .. } => 1.8,
+            HudKind::Mic { .. } | HudKind::NightLight { .. } | HudKind::Dnd { .. } => 1.8,
+            HudKind::AudioOutput { .. } | HudKind::PowerMode { .. } => 2.2,
             _ => 2.6,
         }
     }

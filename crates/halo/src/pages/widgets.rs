@@ -13,9 +13,10 @@
 
 use super::entrance::{alive, hover, rise, scaled, shine, still, Entrance};
 use super::PageKind;
-use crate::commands::Command;
+use crate::commands::{Command, MediaCmd};
 use crate::icons::Icon;
 use crate::state::CityFile;
+use halo_core::datetime::{days_from_civil, fmt_clock, fmt_duration, weekday_from_days};
 use halo_core::prayer::{self, world, PlaceList};
 use crate::gfx::{TextStyle, Weight};
 use crate::state::AppState;
@@ -24,11 +25,20 @@ use halo_core::geom::{palette, Color, Point, Rect};
 use halo_core::halo::{self, Widget};
 use halo_core::spring::bouncy_at;
 
-const HEIGHT: f32 = 196.0;
+const HEIGHT: f32 = 220.0;
+#[allow(dead_code)]
 const TILE_H: f32 = 58.0;
+#[allow(dead_code)]
 const TILE_GAP: f32 = 8.0;
+#[allow(dead_code)]
 const RIGHT_W: f32 = 230.0;
 const CLIP_H: f32 = 22.0;
+const DOTS_W: f32 = 20.0;
+const CARD_COUNT: usize = 5;
+const CARD_TILE: Color = Color::rgba(1.0, 1.0, 1.0, 0.055);
+const CYAN_ACC: Color = Color::hex(0x4CC2FF);
+const AMBER_ACC: Color = Color::hex(0xF5A623);
+const RED_ACC: Color = Color::hex(0xEB5757);
 
 pub fn height(_st: &AppState) -> f32 {
     HEIGHT
@@ -37,24 +47,527 @@ pub fn height(_st: &AppState) -> f32 {
 /// While the tab is open, the Weather widget's next try after a failure
 /// (the app reads it then, `App::widgets_shown`).
 pub fn next_wake(st: &AppState) -> Option<f64> {
-    let at = st.weather.retry_at.filter(|_| st.settings.widgets.contains(&Widget::Weather))?;
+    let at = st.weather.retry_at.filter(|_| st.settings.widgets.contains(&Widget::Weather) || matches!(st.ui.widget_card, 2 | 4))?;
     Some(st.now + (at - st.unix).max(0) as f64 + 0.05)
 }
 
 pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
-    let right = Rect::new(area.right() - RIGHT_W, area.y, RIGHT_W, area.h);
-    let left = Rect::new(area.x, area.y, (right.x - 18.0 - area.x).max(0.0), area.h);
+    let dots_r = Rect::new(area.right() - DOTS_W, area.y, DOTS_W, area.h);
+    let content = Rect::new(area.x, area.y, (dots_r.x - 8.0 - area.x).max(0.0), area.h);
+    let card = st.ui.widget_card.min(CARD_COUNT - 1);
     if st.ui.weather_pick.is_some() {
-        draw_city_picker(ui, st, left);
+        draw_city_picker(ui, st, content);
     } else {
-        draw_tiles(ui, st, left);
+        match card {
+            0 => draw_media_card(ui, st, content),
+            1 => draw_calendar_card(ui, st, content),
+            2 => draw_weather_card(ui, st, content),
+            3 => draw_hw_card(ui, st, content),
+            _ => draw_pills_and_tools_card(ui, st, content),
+        }
     }
-    draw_water(ui, st, Rect::new(right.x, right.y, right.w, 52.0));
-    draw_clips(ui, st, Rect::new(right.x, right.y + 62.0, right.w, right.h - 62.0));
+    draw_pagination_dots(ui, st, dots_r);
+}
+
+// ------------------------------------------------------------ pagination dots
+
+fn draw_pagination_dots(ui: &mut Ui, st: &mut AppState, r: Rect) {
+    const GAP: f32 = 7.0;
+    const ACTIVE_H: f32 = 14.0;
+    const DOT_D: f32 = 5.5;
+    let total_h = ACTIVE_H + (CARD_COUNT - 1) as f32 * DOT_D + (CARD_COUNT - 1) as f32 * GAP;
+    let mut y = r.center().y - total_h / 2.0;
+    let cx = r.center().x;
+    let cur = st.ui.widget_card.min(CARD_COUNT - 1);
+    for i in 0..CARD_COUNT {
+        let active = i == cur;
+        let h = if active { ACTIVE_H } else { DOT_D };
+        let hit = Rect::new(r.x, y - 3.5, r.w, h + 7.0);
+        let b = ui.button(wid_n("widgets.dot", i as u64), hit);
+        if b.clicked {
+            st.ui.widget_card = i;
+            st.ui.weather_pick = None;
+        }
+        let pill = Rect::new(cx - DOT_D / 2.0, y, DOT_D, h);
+        let col = if active {
+            Color::white(0.95)
+        } else if b.hovered {
+            Color::white(0.55)
+        } else {
+            Color::white(0.24)
+        };
+        ui.c.fill_rrect(pill, DOT_D / 2.0, col);
+        y += h + GAP;
+    }
+}
+
+// ------------------------------------------------------------ card 0: media (ref 792 / 827 / 837)
+
+fn draw_media_card(ui: &mut Ui, st: &mut AppState, r: Rect) {
+    let Some(m) = st.media.clone() else {
+        let e = Entrance::of(ui, st, PageKind::Widgets);
+        super::empty_state(ui, r, Icon::Music, "Nothing playing", "Start music or video to control it here", e);
+        return;
+    };
+    let accent = m.art_color.unwrap_or(Color::hex(0xE07A4F));
+    let playing = m.is_playing();
+    let pos = m.timeline.position_at(st.now);
+    let dur = m.timeline.duration_s;
+    let title = if m.title.trim().is_empty() { "Unknown title" } else { m.title.trim() };
+    let artist = if m.artist.trim().is_empty() { m.album.trim() } else { m.artist.trim() };
+    let app = m.app_name.trim();
+
+    if st.ui.widget_lyrics {
+        // Lyrics mode (ref 827): compact circular art + Title · Artist header, 3-line lyrics, seekbar, circular buttons + lyrics toggle
+        let mini_r = Rect::new(r.x + 6.0, r.y + 2.0, 24.0, 24.0);
+        if let Some(img) = &m.art {
+            ui.c.image(img, mini_r, 12.0);
+        } else {
+            ui.c.fill_circle(mini_r.center(), 12.0, CARD_TILE);
+            ui.c.icon(Icon::Music, Rect::from_center(mini_r.center(), 12.0, 12.0), accent);
+        }
+        let hdr = if artist.is_empty() { title.to_string() } else { format!("{title}  \u{b7}  {artist}") };
+        ui.c.text(&hdr, Rect::new(mini_r.right() + 10.0, r.y + 4.0, r.w - 48.0, 20.0), &TextStyle::body().weight(Weight::Semibold).color(palette::TEXT));
+
+        let (prev_l, curr_l, next_l) = if let Some(lrc) = &st.lyrics.lyrics {
+            let idx = lrc.line_index_at(pos);
+            let get = |i: Option<usize>| i.and_then(|k| lrc.lines.get(k)).map(|l| l.text.as_str()).unwrap_or("");
+            match idx {
+                Some(i) => (if i > 0 { get(Some(i - 1)) } else { "" }, get(Some(i)), get(Some(i + 1))),
+                None => ("", get(Some(0)), get(Some(1))),
+            }
+        } else {
+            ("", "No synced lyrics for this track", "")
+        };
+        ui.c.text(prev_l, Rect::new(r.x + 12.0, r.y + 38.0, r.w - 24.0, 18.0), &TextStyle::body().center().color(palette::TEXT_FAINT));
+        ui.c.text(curr_l, Rect::new(r.x + 12.0, r.y + 62.0, r.w - 24.0, 26.0), &TextStyle::new(19.0).weight(Weight::Bold).center().color(palette::TEXT));
+        ui.c.text(next_l, Rect::new(r.x + 12.0, r.y + 92.0, r.w - 24.0, 18.0), &TextStyle::body().center().color(palette::TEXT_DIM));
+    } else {
+        // Standard mode (ref 792 & 837): 84x84 rounded art + play badge, title/artist/source, 6-bar equalizer
+        let art_r = Rect::new(r.x + 6.0, r.y + 4.0, 84.0, 84.0);
+        match &m.art {
+            Some(img) => {
+                ui.c.image(img, art_r, 18.0);
+                ui.c.stroke_rrect(art_r, 18.0, Color::white(0.10), 1.0);
+            }
+            None => {
+                ui.c.fill_rrect(art_r, 18.0, accent.with_alpha(0.28));
+                ui.c.fill_circle(art_r.center(), 24.0, Color::rgba(0.0, 0.0, 0.0, 0.25));
+                ui.c.fill_circle(art_r.center(), 7.0, Color::rgba(0.0, 0.0, 0.0, 0.45));
+            }
+        }
+        // Corner play badge on album art
+        let badge_c = Point::new(art_r.right() - 16.0, art_r.bottom() - 16.0);
+        ui.c.fill_circle(badge_c, 12.0, Color::hex(0x12151C));
+        ui.c.icon(if playing { Icon::Play } else { Icon::Pause }, Rect::from_center(badge_c, 11.0, 11.0), accent);
+
+        // 6-bar equalizer top-right
+        let eq_x = r.right() - 48.0;
+        let eq_cy = r.y + 44.0;
+        let eq_live = if playing { alive(ui, st, PageKind::Widgets) } else { None };
+        let base_h = [14.0f32, 9.0, 20.0, 12.0, 17.0, 10.0];
+        for (i, &bh0) in base_h.iter().enumerate() {
+            let bh = match eq_live {
+                Some((t, k)) => 5.0 + (bh0 - 4.0) * (1.0 - k + k * (0.35 + 0.65 * (0.5 + 0.5 * (t * 5.6 + i as f32 * 0.95).sin()))),
+                None if playing => bh0,
+                None => 4.0,
+            };
+            ui.c.fill_rrect(Rect::new(eq_x + i as f32 * 6.5, eq_cy - bh / 2.0, 3.2, bh), 1.6, accent);
+        }
+
+        let tx = art_r.right() + 18.0;
+        let tw = (eq_x - 14.0 - tx).max(60.0);
+        ui.c.text(title, Rect::new(tx, r.y + 14.0, tw, 24.0), &TextStyle::new(18.0).weight(Weight::Bold).color(palette::TEXT));
+        ui.c.text(artist, Rect::new(tx, r.y + 40.0, tw, 20.0), &TextStyle::body().color(palette::TEXT_DIM));
+        if !app.is_empty() {
+            ui.c.text(&format!("Playing from {app}"), Rect::new(tx, r.y + 62.0, tw, 18.0), &TextStyle::caption().color(palette::TEXT_FAINT));
+        }
+    }
+
+    // Seekbar row: `1:42  [====o--------]  -2:19`
+    let bar_y = r.y + 122.0;
+    let time_w = 44.0;
+    let bar_r = Rect::new(r.x + time_w + 8.0, bar_y, (r.w - 2.0 * (time_w + 8.0)).max(60.0), 6.0);
+    let ts = TextStyle::caption().tabular().color(palette::TEXT_DIM);
+    if dur > 0.0 {
+        let prog = m.timeline.progress_at(st.now).clamp(0.0, 1.0);
+        let scrub = ui.progress_bar(wid("widgets.media.seek"), bar_r, prog, accent, m.can_seek);
+        if let Some(f) = scrub.released {
+            st.media_cmd(MediaCmd::Seek(f as f64 * dur));
+        }
+        let shown_p = scrub.held.unwrap_or(prog);
+        let knob = Point::new(bar_r.x + bar_r.w * shown_p, bar_r.center().y);
+        ui.c.fill_circle(knob, 7.0, accent.with_alpha(0.35));
+        ui.c.fill_circle(knob, 5.0, Color::white(0.98));
+        let rem = (dur - pos).max(0.0);
+        ui.c.text(&fmt_duration(pos), Rect::new(r.x, bar_y - 6.0, time_w, 18.0), &ts.right());
+        ui.c.text(&format!("-{}", fmt_duration(rem)), Rect::new(bar_r.right() + 8.0, bar_y - 6.0, time_w, 18.0), &ts);
+    } else {
+        ui.c.fill_rrect(bar_r, 3.0, palette::TRACK);
+    }
+
+    // Bottom transport row: Source badge pill (left), Prev / Play-Pause / Next circular buttons (center), Lyrics toggle (right)
+    let cy = r.bottom() - 34.0;
+    let cx = r.center().x;
+
+    if !app.is_empty() && !st.ui.widget_lyrics {
+        let initial = app.chars().next().unwrap_or('M').to_ascii_uppercase().to_string();
+        let pill_r = Rect::new(r.x + 6.0, cy - 18.0, 66.0, 36.0);
+        ui.c.fill_rrect(pill_r, 18.0, CARD_TILE);
+        let c1 = Point::new(pill_r.x + 18.0, cy);
+        ui.c.stroke_rrect(Rect::from_center(c1, 28.0, 28.0), 14.0, accent, 1.6);
+        ui.c.text(&initial, Rect::from_center(c1, 28.0, 28.0), &TextStyle::caption().weight(Weight::Bold).center());
+        ui.c.fill_circle(Point::new(c1.x + 9.0, c1.y + 9.0), 4.0, palette::GREEN);
+        let c2 = Point::new(pill_r.right() - 18.0, cy);
+        ui.c.icon(Icon::Music, Rect::from_center(c2, 15.0, 15.0), palette::TEXT_DIM);
+    }
+
+    for (id, dx, icon, en) in [
+        ("widgets.media.prev", -64.0f32, Icon::Prev, m.can_prev),
+        ("widgets.media.next", 64.0f32, Icon::Next, m.can_next),
+    ] {
+        let pt = Point::new(cx + dx, cy);
+        let b = ui.button(wid(id), Rect::from_center(pt, 36.0, 36.0));
+        ui.c.fill_circle(pt, 18.0, if b.hovered { Color::white(0.12) } else { CARD_TILE });
+        ui.c.icon(icon, Rect::from_center(pt, 15.0, 15.0), accent.with_alpha(if en { 0.95 } else { 0.4 }));
+        if b.clicked && en {
+            st.media_cmd(if dx < 0.0 { MediaCmd::Prev } else { MediaCmd::Next });
+        }
+    }
+
+    let play_pt = Point::new(cx, cy);
+    let pb = ui.button(wid("widgets.media.play"), Rect::from_center(play_pt, 48.0, 48.0));
+    ui.c.fill_circle(play_pt, 24.0, if pb.hovered { Color::white(0.15) } else { Color::white(0.08) });
+    ui.c.icon(if playing { Icon::Pause } else { Icon::Play }, Rect::from_center(play_pt, 18.0, 18.0), accent);
+    if pb.clicked && m.can_play_pause {
+        st.media_cmd(MediaCmd::PlayPause);
+    }
+
+    // Lyrics icon button bottom-right
+    let lyr_pt = Point::new(r.right() - 22.0, cy);
+    let lb = ui.button(wid("widgets.media.lyrics"), Rect::from_center(lyr_pt, 32.0, 32.0));
+    if lb.clicked {
+        st.ui.widget_lyrics = !st.ui.widget_lyrics;
+    }
+    ui.c.fill_circle(lyr_pt, 16.0, if st.ui.widget_lyrics { CYAN_ACC.with_alpha(0.22) } else if lb.hovered { Color::white(0.12) } else { CARD_TILE });
+    ui.c.icon(Icon::Lyrics, Rect::from_center(lyr_pt, 15.0, 15.0), if st.ui.widget_lyrics { CYAN_ACC } else { palette::TEXT_DIM });
+}
+
+// ------------------------------------------------------------ card 1: calendar (ref 808)
+
+fn draw_calendar_card(ui: &mut Ui, st: &AppState, r: Rect) {
+    let months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    let loc = &st.local;
+    let m_idx = (loc.month.saturating_sub(1) as usize).min(11);
+    let w_idx = (loc.weekday() as usize).min(6);
+
+    // Left dark rounded box
+    let left = Rect::new(r.x + 4.0, r.y + 4.0, 142.0, r.h - 8.0);
+    ui.c.fill_rrect(left, 16.0, CARD_TILE);
+    ui.c.text(months[m_idx], Rect::new(left.x + 8.0, left.y + 14.0, left.w - 16.0, 22.0), &TextStyle::new(16.0).weight(Weight::Bold).center().color(CYAN_ACC));
+    ui.c.text(&format!("{}", loc.year), Rect::new(left.x + 8.0, left.y + 36.0, left.w - 16.0, 18.0), &TextStyle::caption().tabular().center().color(palette::TEXT_DIM));
+    ui.c.text(&format!("{}", loc.day), Rect::new(left.x + 6.0, left.y + 62.0, left.w - 12.0, 76.0), &TextStyle::new(62.0).weight(Weight::Bold).tabular().center().color(palette::TEXT));
+    ui.c.text(days[w_idx], Rect::new(left.x + 8.0, left.bottom() - 34.0, left.w - 16.0, 20.0), &TextStyle::body().weight(Weight::Semibold).center().color(palette::TEXT_DIM));
+
+    // Right 7-column month grid
+    let gx = left.right() + 20.0;
+    let gw = (r.right() - 8.0 - gx).max(140.0);
+    let col_w = gw / 7.0;
+    let hdr = ["S", "M", "T", "W", "T", "F", "S"];
+    for (i, h) in hdr.iter().enumerate() {
+        ui.c.text(h, Rect::new(gx + i as f32 * col_w, r.y + 8.0, col_w, 18.0), &TextStyle::body().weight(Weight::Bold).center().color(Color::white(0.38)));
+    }
+    ui.c.fill_rect(Rect::new(gx + 4.0, r.y + 31.0, gw - 8.0, 1.0), Color::white(0.08));
+
+    let first_wd = weekday_from_days(days_from_civil(loc.year, loc.month, 1)) as usize;
+    let next_m = if loc.month == 12 { (loc.year + 1, 1) } else { (loc.year, loc.month + 1) };
+    let dim = (days_from_civil(next_m.0, next_m.1, 1) - days_from_civil(loc.year, loc.month, 1)).clamp(28, 31) as usize;
+    let row_h = (r.h - 40.0) / 6.0;
+    for d in 1..=dim {
+        let cell = first_wd + (d - 1);
+        let (col, row) = (cell % 7, cell / 7);
+        let cr = Rect::new(gx + col as f32 * col_w, r.y + 36.0 + row as f32 * row_h, col_w, row_h);
+        let today = d as u8 == loc.day;
+        let weekend = col == 0 || col == 6;
+        if today {
+            ui.c.fill_circle(cr.center(), 13.5, CYAN_ACC);
+        }
+        let col_txt = if today {
+            Color::white(1.0)
+        } else if weekend {
+            Color::white(0.42)
+        } else {
+            Color::white(0.95)
+        };
+        ui.c.text(&format!("{d}"), cr, &TextStyle::body().weight(Weight::Bold).tabular().center().color(col_txt));
+    }
+}
+
+// ------------------------------------------------------------ card 2: weather (ref 825)
+
+fn draw_weather_card(ui: &mut Ui, st: &mut AppState, r: Rect) {
+    let left_w = r.w * 0.47;
+    let left = Rect::new(r.x + 12.0, r.y + 8.0, left_w - 20.0, r.h - 16.0);
+    let place = st.weather_place().map(|(_, _, p)| p).unwrap_or_else(|| "Pick city".into());
+    let pb = ui.button(wid("widgets.weather.card_city"), Rect::new(left.x, left.y + 4.0, left.w, 22.0));
+    if pb.clicked {
+        st.ui.weather_pick = Some(String::new());
+        st.ui.weather_found = None;
+    }
+    ui.c.text(&place, Rect::new(left.x, left.y + 4.0, left.w, 22.0), &TextStyle::new(16.0).weight(Weight::Medium).color(if pb.hovered { CYAN_ACC } else { palette::TEXT_DIM }));
+
+    let (_, cond_str) = tile_text(st, Widget::Weather);
+    let temp_str = st.weather.last.as_ref().map(|(w, _)| format!("{:.0}°", w.temp_c)).unwrap_or_else(|| "—°".into());
+
+    // Sun + Cloud cyan emblem matching ref 825
+    let ic = Point::new(left.x + 36.0, left.y + 86.0);
+    let sun_c = Point::new(ic.x - 16.0, ic.y - 12.0);
+    ui.c.fill_circle(sun_c, 10.0, CYAN_ACC);
+    for k in 0..6 {
+        let a = k as f32 * std::f32::consts::TAU / 6.0;
+        let (s, co) = a.sin_cos();
+        ui.c.line(Point::new(sun_c.x + co * 13.0, sun_c.y + s * 13.0), Point::new(sun_c.x + co * 18.0, sun_c.y + s * 18.0), CYAN_ACC.with_alpha(0.65), 2.0);
+    }
+    ui.c.fill_circle(Point::new(ic.x - 2.0, ic.y + 4.0), 11.0, CYAN_ACC);
+    ui.c.fill_circle(Point::new(ic.x + 9.0, ic.y - 2.0), 14.0, CYAN_ACC);
+    ui.c.fill_circle(Point::new(ic.x + 21.0, ic.y + 5.0), 10.0, CYAN_ACC);
+    ui.c.fill_rrect(Rect::new(ic.x - 12.0, ic.y + 4.0, 43.0, 12.0), 6.0, CYAN_ACC);
+
+    ui.c.text(&temp_str, Rect::new(left.x + 76.0, left.y + 54.0, left.w - 72.0, 62.0), &TextStyle::new(50.0).weight(Weight::Bold).tabular().color(palette::TEXT));
+    ui.c.text(&cond_str, Rect::new(left.x, left.bottom() - 34.0, left.w, 24.0), &TextStyle::new(18.0).weight(Weight::Bold).color(palette::TEXT));
+
+    // Vertical divider
+    let div_x = r.x + left_w;
+    ui.c.fill_rect(Rect::new(div_x, r.y + 18.0, 1.0, r.h - 36.0), Color::white(0.10));
+
+    // Right 3 tiles: Wind, Feels Like, Humidity
+    let rx = div_x + 18.0;
+    let rw = (r.right() - 8.0 - rx).max(100.0);
+    let w = st.weather.last.as_ref().map(|(w, _)| *w);
+    let wind = w.and_then(|x| x.wind_kmh).map(|k| format!("{k:.0} km/h \u{2197}")).unwrap_or_else(|| "—".into());
+    let feels = w.and_then(|x| x.feels_like).map(|f| format!("{f:.0}°")).unwrap_or_else(|| "—".into());
+    let hum = w.and_then(|x| x.humidity).map(|h| format!("{h}%")).unwrap_or_else(|| "—".into());
+    let rows = [("Wind", wind, 0u8), ("Feels Like", feels, 1u8), ("Humidity", hum, 2u8)];
+    let gap = 8.0;
+    let th = (r.h - 12.0 - gap * 2.0) / 3.0;
+    for (i, (lbl, val, kind)) in rows.iter().enumerate() {
+        let tr = Rect::new(rx, r.y + 6.0 + i as f32 * (th + gap), rw, th);
+        ui.c.fill_rrect(tr, 12.0, CARD_TILE);
+        let gc = Point::new(tr.x + 20.0, tr.center().y);
+        match *kind {
+            0 => {
+                for l in 0..3 {
+                    let ly = gc.y - 5.0 + l as f32 * 5.0;
+                    let lw = if l == 1 { 14.0 } else { 10.0 };
+                    ui.c.line(Point::new(gc.x - 7.0, ly), Point::new(gc.x - 7.0 + lw, ly), CYAN_ACC.with_alpha(0.75), 1.8);
+                }
+            }
+            1 => {
+                ui.c.fill_rrect(Rect::new(gc.x - 2.0, gc.y - 8.0, 4.0, 12.0), 2.0, CYAN_ACC.with_alpha(0.75));
+                ui.c.fill_circle(Point::new(gc.x, gc.y + 5.0), 4.2, CYAN_ACC.with_alpha(0.85));
+            }
+            _ => {
+                ui.c.fill_circle(Point::new(gc.x, gc.y + 2.5), 5.0, CYAN_ACC.with_alpha(0.75));
+                ui.c.fill_circle(Point::new(gc.x, gc.y - 2.5), 2.8, CYAN_ACC.with_alpha(0.75));
+            }
+        }
+        ui.c.text(lbl, Rect::new(tr.x + 38.0, tr.y + 7.0, tr.w - 48.0, 16.0), &TextStyle::caption().color(palette::TEXT_DIM));
+        ui.c.text(val, Rect::new(tr.x + 38.0, tr.y + 24.0, tr.w - 48.0, 22.0), &TextStyle::new(16.0).weight(Weight::Bold).tabular().color(palette::TEXT));
+    }
+}
+
+// ------------------------------------------------------------ card 3: hardware monitor 2x3 (ref 800)
+
+fn draw_hw_card(ui: &mut Ui, st: &mut AppState, r: Rect) {
+    ui.c.text("Hardware Monitor", Rect::new(r.x + 4.0, r.y, r.w - 8.0, 22.0), &TextStyle::new(16.0).weight(Weight::Bold).color(palette::TEXT));
+
+    let reading = st.system.latest.as_ref();
+    let cpu = reading.and_then(|x| x.cpu.as_ref()).map(|c| c.load.clamp(0.0, 1.0));
+    let mem = reading.and_then(|x| x.memory.as_ref());
+    let gpu = reading.and_then(|x| x.gpu.as_ref()).map(|g| g.util.clamp(0.0, 1.0));
+    let net = reading.and_then(|x| x.network.as_ref());
+    let disk = reading
+        .and_then(|x| x.disk.as_ref())
+        .and_then(|d| d.active)
+        .or_else(|| reading.and_then(|x| x.system_drive()).map(|d| d.used_frac()))
+        .map(|a| a.clamp(0.0, 1.0));
+
+    let ram_frac = mem.map(|m| m.used_frac().clamp(0.0, 1.0)).unwrap_or(0.0);
+    let ram_txt = match mem {
+        Some(m) => format!("{:.1} / {:.1} GB", m.used as f64 / 1073741824.0, m.total as f64 / 1073741824.0),
+        None => "—".to_string(),
+    };
+    let up_mbps = net.map(|n| n.up_bps * 8.0 / 1_000_000.0).unwrap_or(0.0);
+    let dn_mbps = net.map(|n| n.down_bps * 8.0 / 1_000_000.0).unwrap_or(0.0);
+
+    // 2 columns x 3 rows matching ref 800: Left (CPU, RAM, GPU), Right (NET UP, NET DOWN, DISK)
+    let cells: [(&str, String, Option<f32>, Color, u8); 6] = [
+        ("CPU", cpu.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "—".into()), Some(cpu.unwrap_or(0.0)), CYAN_ACC, 0),
+        ("NET UP", if net.is_some() { format!("{up_mbps:.1} Mbps") } else { "—".into() }, None, CYAN_ACC, 3),
+        ("RAM", ram_txt, Some(ram_frac), AMBER_ACC, 1),
+        ("NET DOWN", if net.is_some() { format!("{dn_mbps:.1} Mbps") } else { "—".into() }, None, CYAN_ACC, 4),
+        ("GPU", gpu.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "—".into()), Some(gpu.unwrap_or(0.0)), RED_ACC, 2),
+        ("DISK", disk.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "—".into()), Some(disk.unwrap_or(0.0)), CYAN_ACC, 5),
+    ];
+
+    let top_y = r.y + 28.0;
+    let gap = 8.0;
+    let cw = (r.w - gap) / 2.0;
+    let ch = (r.bottom() - top_y - gap * 2.0) / 3.0;
+    for (i, (label, val, bar_frac, col, glyph)) in cells.iter().enumerate() {
+        let (c, row) = (i % 2, i / 2);
+        let tile = Rect::new(r.x + c as f32 * (cw + gap), top_y + row as f32 * (ch + gap), cw, ch);
+        ui.c.fill_rrect(tile, 12.0, CARD_TILE);
+        draw_hw_glyph(ui, Point::new(tile.x + 20.0, tile.center().y - 2.0), *glyph, *col);
+        ui.c.text(label, Rect::new(tile.x + 40.0, tile.y + 6.0, tile.w - 50.0, 15.0), &TextStyle::footnote().weight(Weight::Medium).color(palette::TEXT_DIM));
+        ui.c.text(val, Rect::new(tile.x + 40.0, tile.y + 21.0, tile.w - 50.0, 22.0), &TextStyle::new(16.5).weight(Weight::Bold).tabular().color(palette::TEXT));
+        if let Some(frac) = bar_frac {
+            let bar = Rect::new(tile.x + 40.0, tile.bottom() - 9.0, tile.w - 52.0, 3.5);
+            ui.c.fill_rrect(bar, 1.75, Color::white(0.12));
+            if *frac > 0.01 {
+                ui.c.fill_rrect(Rect::new(bar.x, bar.y, (bar.w * *frac).max(4.0), bar.h), 1.75, *col);
+            }
+        }
+    }
+}
+
+fn draw_hw_glyph(ui: &mut Ui, c: Point, kind: u8, col: Color) {
+    match kind {
+        0 => {
+            // CPU chip
+            let box_r = Rect::from_center(c, 13.0, 13.0);
+            ui.c.stroke_rrect(box_r, 2.5, col, 1.6);
+            ui.c.fill_rrect(Rect::from_center(c, 5.5, 5.5), 1.0, col);
+            for d in [-3.5f32, 0.0, 3.5] {
+                ui.c.line(Point::new(c.x + d, box_r.y - 3.0), Point::new(c.x + d, box_r.y), col, 1.4);
+                ui.c.line(Point::new(c.x + d, box_r.bottom()), Point::new(c.x + d, box_r.bottom() + 3.0), col, 1.4);
+                ui.c.line(Point::new(box_r.x - 3.0, c.y + d), Point::new(box_r.x, c.y + d), col, 1.4);
+                ui.c.line(Point::new(box_r.right(), c.y + d), Point::new(box_r.right() + 3.0, c.y + d), col, 1.4);
+            }
+        }
+        1 => {
+            // RAM module
+            let box_r = Rect::from_center(c, 16.0, 10.0);
+            ui.c.stroke_rrect(box_r, 2.0, col, 1.6);
+            for d in [-4.5f32, -1.5, 1.5, 4.5] {
+                ui.c.line(Point::new(c.x + d, c.y - 2.5), Point::new(c.x + d, c.y + 2.5), col, 1.4);
+            }
+        }
+        2 => {
+            // GPU card
+            let box_r = Rect::from_center(c, 16.0, 11.0);
+            ui.c.stroke_rrect(box_r, 2.0, col, 1.6);
+            ui.c.fill_circle(Point::new(c.x - 3.0, c.y), 2.8, col);
+            ui.c.line(Point::new(c.x + 2.5, c.y - 2.0), Point::new(c.x + 6.0, c.y - 2.0), col, 1.4);
+            ui.c.line(Point::new(c.x + 2.5, c.y + 2.0), Point::new(c.x + 6.0, c.y + 2.0), col, 1.4);
+        }
+        3 => {
+            // Up arrow
+            ui.c.line(Point::new(c.x, c.y + 7.0), Point::new(c.x, c.y - 7.0), col, 1.8);
+            ui.c.line(Point::new(c.x - 5.0, c.y - 2.0), Point::new(c.x, c.y - 7.0), col, 1.8);
+            ui.c.line(Point::new(c.x + 5.0, c.y - 2.0), Point::new(c.x, c.y - 7.0), col, 1.8);
+        }
+        4 => {
+            // Down arrow
+            ui.c.line(Point::new(c.x, c.y - 7.0), Point::new(c.x, c.y + 7.0), col, 1.8);
+            ui.c.line(Point::new(c.x - 5.0, c.y + 2.0), Point::new(c.x, c.y + 7.0), col, 1.8);
+            ui.c.line(Point::new(c.x + 5.0, c.y + 2.0), Point::new(c.x, c.y + 7.0), col, 1.8);
+        }
+        _ => {
+            // Disk stack
+            for dy in [-4.5f32, 0.0, 4.5] {
+                ui.c.stroke_rrect(Rect::from_center(Point::new(c.x, c.y + dy), 14.0, 4.2), 2.1, col, 1.4);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ card 4: compact pills (ref 789 / 809 / 814 / 819) + water & clips
+
+fn draw_pills_and_tools_card(ui: &mut Ui, st: &mut AppState, r: Rect) {
+    // Top row: Clock + Weather capsule (ref 809 / 814 / 819) on left + Water card on right
+    let top_h = 50.0;
+    let right_w = 220.0;
+    let cw_pill = Rect::new(r.x, r.y, (r.w - right_w - 10.0).max(160.0), top_h);
+    ui.c.fill_rrect(cw_pill, top_h / 2.0, Color::hex(0x0F1217));
+    ui.c.stroke_rrect(cw_pill, top_h / 2.0, Color::white(0.08), 1.0);
+
+    let time = fmt_clock(&st.local, st.settings.use_24h);
+    let mid_x = cw_pill.x + cw_pill.w * 0.48;
+    ui.c.text(&time, Rect::new(cw_pill.x + 14.0, cw_pill.y, mid_x - cw_pill.x - 20.0, cw_pill.h), &TextStyle::new(18.0).weight(Weight::Bold).tabular().center().color(palette::TEXT));
+    ui.c.fill_rect(Rect::new(mid_x, cw_pill.y + 11.0, 1.5, cw_pill.h - 22.0), Color::white(0.15));
+
+    // Cyan cloud icon + temperature + status dot (green normal / orange battery saver)
+    let cc = Point::new(mid_x + 26.0, cw_pill.center().y + 1.0);
+    ui.c.fill_circle(Point::new(cc.x - 5.0, cc.y - 3.0), 5.5, CYAN_ACC);
+    ui.c.fill_circle(Point::new(cc.x + 3.0, cc.y - 1.0), 6.5, CYAN_ACC);
+    ui.c.fill_rrect(Rect::new(cc.x - 8.0, cc.y + 1.0, 18.0, 5.5), 2.75, CYAN_ACC);
+
+    let temp = st.weather.last.as_ref().map(|(w, _)| format!("{:.0}°", w.temp_c)).unwrap_or_else(|| "—°".into());
+    ui.c.text(&temp, Rect::new(mid_x + 42.0, cw_pill.y, 48.0, cw_pill.h), &TextStyle::new(18.0).weight(Weight::Bold).tabular().color(palette::TEXT));
+    let dot_col = if st.power.saver || (st.power.has_battery && st.power.percent <= 20) { AMBER_ACC } else { palette::GREEN };
+    ui.c.fill_circle(Point::new(cw_pill.right() - 22.0, cw_pill.center().y), 5.5, dot_col);
+
+    draw_water(ui, st, Rect::new(r.right() - right_w, r.y, right_w, top_h));
+
+    // Middle row: 5-Tile Hardware Monitor Strip (ref 789: FPS | CPU | RAM | GPU | DISK)
+    let strip_y = r.y + top_h + 10.0;
+    let strip_h = 66.0;
+    let strip_r = Rect::new(r.x, strip_y, r.w, strip_h);
+    ui.c.fill_rrect(strip_r, strip_h / 2.0, Color::hex(0x0F1217));
+    ui.c.stroke_rrect(strip_r, strip_h / 2.0, Color::white(0.08), 1.0);
+
+    let reading = st.system.latest.as_ref();
+    let fps = st.game.rate.map(|x| format!("{:.0}", x.fps.round())).unwrap_or_else(|| "—".into());
+    let cpu = reading.and_then(|x| x.cpu.as_ref()).map(|c| c.load.clamp(0.0, 1.0));
+    let ram = reading.and_then(|x| x.memory.as_ref()).map(|m| m.used_frac().clamp(0.0, 1.0));
+    let gpu = reading.and_then(|x| x.gpu.as_ref()).map(|g| g.util.clamp(0.0, 1.0));
+    let disk = reading
+        .and_then(|x| x.disk.as_ref())
+        .and_then(|d| d.active)
+        .or_else(|| reading.and_then(|x| x.system_drive()).map(|d| d.used_frac()))
+        .map(|a| a.clamp(0.0, 1.0));
+
+    let slots: [(&str, String, Option<f32>, Color, u8); 5] = [
+        ("FPS", fps, None, CYAN_ACC, 9),
+        ("CPU", cpu.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "—".into()), Some(cpu.unwrap_or(0.0)), CYAN_ACC, 0),
+        ("RAM", ram.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "—".into()), Some(ram.unwrap_or(0.0)), AMBER_ACC, 1),
+        ("GPU", gpu.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "—".into()), Some(gpu.unwrap_or(0.0)), RED_ACC, 2),
+        ("DISK", disk.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "—".into()), Some(disk.unwrap_or(0.0)), CYAN_ACC, 5),
+    ];
+
+    let inner_pad = 10.0;
+    let gap = 7.0;
+    let sw = (strip_r.w - 2.0 * inner_pad - gap * 4.0) / 5.0;
+    for (i, (lbl, val, frac, col, glyph)) in slots.iter().enumerate() {
+        let tr = Rect::new(strip_r.x + inner_pad + i as f32 * (sw + gap), strip_r.y + 7.0, sw, strip_h - 14.0);
+        ui.c.fill_rrect(tr, 12.0, CARD_TILE);
+        let gc = Point::new(tr.x + 15.0, tr.center().y - 2.0);
+        if *glyph == 9 {
+            ui.c.icon(Icon::Gauge, Rect::from_center(gc, 15.0, 15.0), *col);
+        } else {
+            draw_hw_glyph(ui, gc, *glyph, *col);
+        }
+        ui.c.text(lbl, Rect::new(tr.x + 28.0, tr.y + 5.0, tr.w - 32.0, 13.0), &TextStyle::new(10.0).weight(Weight::Semibold).color(palette::TEXT_DIM));
+        ui.c.text(val, Rect::new(tr.x + 28.0, tr.y + 18.0, tr.w - 32.0, 20.0), &TextStyle::new(15.0).weight(Weight::Bold).tabular().color(palette::TEXT));
+        if let Some(f) = frac {
+            let bar = Rect::new(tr.x + 12.0, tr.bottom() - 7.5, tr.w - 24.0, 3.0);
+            ui.c.fill_rrect(bar, 1.5, Color::white(0.12));
+            if *f > 0.01 {
+                ui.c.fill_rrect(Rect::new(bar.x, bar.y, (bar.w * *f).max(4.0), bar.h), 1.5, *col);
+            }
+        }
+    }
+
+    // Bottom row: Clipboard history
+    let clips_y = strip_r.bottom() + 8.0;
+    draw_clips(ui, st, Rect::new(r.x, clips_y, r.w, (r.bottom() - clips_y).max(0.0)));
 }
 
 // ------------------------------------------------------------ widgets
 
+#[allow(dead_code)]
 fn draw_tiles(ui: &mut Ui, st: &mut AppState, r: Rect) {
     let list = st.settings.widgets.clone();
     let e = Entrance::of(ui, st, PageKind::Widgets);
@@ -120,6 +633,7 @@ fn draw_tiles(ui: &mut Ui, st: &mut AppState, r: Rect) {
 }
 
 /// A tile's colour: the sky's for the weather, a calendar's red, and so on.
+#[allow(dead_code)]
 fn tile_tint(st: &AppState, w: Widget) -> Color {
     match w {
         Widget::Weather => match st.weather.last.as_ref().map(|(w, _)| w.code) {
@@ -138,6 +652,7 @@ fn tile_tint(st: &AppState, w: Widget) -> Color {
 /// A tile's face: the surface, a glow of its colour from the top right, a
 /// highlight along the top edge (light from above), and under the pointer
 /// a brighter face and an outline in its colour.
+#[allow(dead_code)]
 fn tile_face(ui: &mut Ui, t: Rect, tint: Color, hover: f32) {
     ui.c.fill_rrect(t, 12.0, Color::lerp(palette::SURFACE, palette::SURFACE_HOVER, hover * 0.6));
     // ponytail: the glow is two flat discs placed clear of the rounded corner, not a radial gradient; add a gradient brush if it looks banded.
@@ -152,6 +667,7 @@ fn tile_face(ui: &mut Ui, t: Rect, tint: Color, hover: f32) {
 
 /// The weather as a drawing: a sun whose rays turn, a cloud that drifts or
 /// rain that falls, for a few seconds as the tab opens (`entrance::alive`).
+#[allow(dead_code)]
 fn weather_glyph(ui: &mut Ui, st: &AppState, c: Point, live: Option<(f32, f32)>) {
     let (t, k) = live.unwrap_or((0.0, 0.0));
     let code = st.weather.last.as_ref().map(|(w, _)| w.code);
@@ -199,6 +715,7 @@ fn weather_glyph(ui: &mut Ui, st: &AppState, c: Point, live: Option<(f32, f32)>)
 
 /// A small clock face at the PC's time, its hands sweeping round from
 /// twelve as the tab opens (`k`).
+#[allow(dead_code)]
 fn clock_face(ui: &mut Ui, st: &AppState, c: Point, k: f32, tint: Color) {
     if k <= 0.0 {
         return;
@@ -219,6 +736,7 @@ fn clock_face(ui: &mut Ui, st: &AppState, c: Point, k: f32, tint: Color) {
 }
 
 /// A calendar leaf: a red top on a light page.
+#[allow(dead_code)]
 fn calendar_glyph(ui: &mut Ui, c: Point, tint: Color) {
     let page = Rect::from_center(c, 22.0, 22.0);
     ui.c.fill_rrect(page, 5.0, Color::white(0.12));
@@ -357,6 +875,7 @@ fn draw_city_picker(ui: &mut Ui, st: &mut AppState, r: Rect) {
 
 /// The moon, lit by `age` (0 new, 0.5 full): a disc and the dark part's
 /// ellipse over it.
+#[allow(dead_code)]
 fn moon(ui: &mut Ui, c: Point, r: f32, age: f64) {
     ui.c.fill_circle(c, r, Color::white(0.18));
     let lit = halo::moon_lit(age) as f32;
@@ -589,7 +1108,7 @@ mod tests {
         assert_eq!(weather(&st), ("—".into(), "Timed out".into()));
         st.weather.came(Err(Failure::Unreachable), 30, 30, 600);
         assert_eq!(weather(&st).1, "Can't reach it");
-        st.weather.came(Ok(halo::Weather { temp_c: 27.4, code: 2 }), 60, 30, 600);
+        st.weather.came(Ok(halo::Weather { temp_c: 27.4, code: 2, ..Default::default() }), 60, 30, 600);
         st.unix = 60;
         assert_eq!(weather(&st), ("27°C".into(), "Cloudy".into()));
     }

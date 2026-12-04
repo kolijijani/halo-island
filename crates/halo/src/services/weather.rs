@@ -37,7 +37,7 @@ pub fn locate_by_ip(sink: EventSink) {
     let spawned = std::thread::Builder::new().name("halo-weather-ip".into()).spawn(move || {
         let _com = MtaGuard::new();
         let got = (|| {
-            let client = Client::private(USER_AGENT).map_err(|_| Failure::Unreachable)?;
+            let client = Client::uncompressed(USER_AGENT).map_err(|_| Failure::Unreachable)?;
             let r = client.get(halo_core::halo::IP_PLACE_URL, TIMEOUT).map_err(|e| crate::services::net::failure(&e))?;
             halo_core::net::answered(r.status)?;
             halo_core::halo::parse_ip_place(&r.body).ok_or(Failure::Malformed)

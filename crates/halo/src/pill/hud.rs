@@ -292,7 +292,13 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, _t: HudTag, body: Rect) -> bool {
         }
         HudKind::LowBattery { percent } => power(ui, body, Icon::Battery, palette::RED, "Low battery", percent, false, &p),
         HudKind::Bluetooth { name, connected, battery, audio } => bluetooth(ui, st, body, &name, connected, battery, audio, &p),
-        k @ (HudKind::CapsLock { .. } | HudKind::Wifi { .. } | HudKind::Mic { .. }) => toggle(ui, st, body, &k, &p),
+        k @ (HudKind::CapsLock { .. }
+        | HudKind::Wifi { .. }
+        | HudKind::Mic { .. }
+        | HudKind::AudioOutput { .. }
+        | HudKind::NightLight { .. }
+        | HudKind::PowerMode { .. }
+        | HudKind::Dnd { .. }) => toggle(ui, st, body, &k, &p),
     }
     true
 }
@@ -447,7 +453,7 @@ fn toggle(ui: &mut Ui, st: &AppState, body: Rect, k: &HudKind, p: &Pose) {
     let icon = crate::activities::toggle_glyph(k).0;
     let fill = match k {
         HudKind::Mic { muted: true } => palette::RED,
-        HudKind::Mic { muted: false } => palette::GREEN,
+        HudKind::Mic { muted: false } | HudKind::PowerMode { .. } => palette::GREEN,
         _ => st.accent,
     };
     disc(ui, c, DISC / 2.0, icon, DISC_GLYPH, fill, ink_on(fill), p);

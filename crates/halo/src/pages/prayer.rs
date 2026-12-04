@@ -30,7 +30,6 @@ use crate::ui::{wid, wid_n, PillStyle, Ui, PILL_SMALL};
 use halo_core::geom::{palette, Color, Point, Rect};
 use halo_core::hijri;
 use halo_core::prayer::{self, world, DayTimes, Method, Place, Prayer, PrayerMoment, Site, World};
-use halo_core::addons::SOUNDS;
 use halo_core::settings::PrayerFollow;
 use halo_core::svgpath::Seg;
 use std::f32::consts::PI;
@@ -99,8 +98,7 @@ const FOOT_H: f32 = 28.0;
 const SEARCH_H: f32 = 32.0;
 const RESULT_H: f32 = 26.0;
 const RESULTS: usize = 8;
-// ponytail: the upstream Quran reader is gone with the rebrand; open nothing.
-const QURAN: &str = "";
+const QURAN: &str = "https://quran.com/";
 /// The picker's row for whose times and Hijri dates, at its bottom.
 const FOLLOW_H: f32 = 28.0;
 const FOLLOWS: [(PrayerFollow, &str); 1] = [(PrayerFollow::Jakim, "Malaysia")];
@@ -238,25 +236,30 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
         if !QURAN.is_empty() { st.cmd(Command::OpenUrl(QURAN.into())); }
     }
 
-    let names = SOUNDS.map(|s| s.1);
-    let sel = SOUNDS.iter().position(|s| s.0 == st.settings.prayer.sound).unwrap_or(2);
+    const PILL_SOUNDS: [(halo_core::settings::PrayerSound, &str); 3] = [
+        (halo_core::settings::PrayerSound::Adzan, "Adzan"),
+        (halo_core::settings::PrayerSound::Tone, "Tone"),
+        (halo_core::settings::PrayerSound::Silent, "Silent"),
+    ];
+    let names = PILL_SOUNDS.map(|s| s.1);
+    let sel = PILL_SOUNDS.iter().position(|s| s.0 == st.settings.prayer.sound).unwrap_or(0);
     // Never over the two pills when the column narrows.
     let sx = gx.max(x + change_w + 8.0 + read_w + COL_GAP);
     let pw = super::settings::picker_width(ui, &names);
-    let voice = st.settings.prayer.sound.adzan();
+    let can_preview = st.settings.prayer.sound != halo_core::settings::PrayerSound::Silent;
     // The countdown's switch at the right: its words shorten when the
     // picker and its play button need the room.
-    let end = sx + pw + if voice { 6.0 + 24.0 } else { 0.0 } + 12.0;
+    let end = sx + pw + if can_preview { 6.0 + 24.0 } else { 0.0 } + 12.0;
     let long = "10 min before";
     let lw = |t: &str, ui: &mut Ui| ui.c.measure(t, &TextStyle::body(), 200.0).0.ceil() + 10.0 + 30.0;
     let before = if area.right() - lw(long, ui) >= end { long } else { "10 min" };
     let bw = lw(before, ui);
     if let Some(i) = super::settings::picker(ui, "prayer.sound", sx, fy + 2.0, 24.0, &names, sel) {
-        st.settings.prayer.sound = SOUNDS[i].0;
+        st.settings.prayer.sound = PILL_SOUNDS[i].0;
         st.cmd(Command::SaveSettings);
     }
-    // Hear the voice picked (again: stop), on the adzan's own player.
-    if voice {
+    // Hear the adzan or tone picked (again: stop).
+    if can_preview {
         let r = Rect::new(sx + pw + 6.0, fy + 2.0, 24.0, 24.0);
         let icon = if st.prayer.adzan { Icon::Stop } else { Icon::Play };
         if ui.pill(wid("prayer.preview"), r, "", Some(icon), PillStyle::Utility).clicked {

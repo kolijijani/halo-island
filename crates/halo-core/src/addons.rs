@@ -25,9 +25,9 @@ pub const MIRROR: &str = "https://raw.githubusercontent.com/kolijijani/halo-isla
 
 /// Each mirrored file: its release tag and name, and its path in the repository.
 const MIRRORED: [(&str, &str, &str); 6] = [
-    ("addon-sholat-3", "places.json", "addons/sholat/places.json"),
-    ("addon-sholat-3", "adzan.m4a", "addons/sholat/adzan.m4a"),
-    ("addon-sholat-3", "NOTICE.txt", "addons/sholat/NOTICE.txt"),
+    ("addon-sholat-4", "places.json", "addons/sholat/places.json"),
+    ("addon-sholat-4", "adzan.mp3", "addons/sholat/adzan.mp3"),
+    ("addon-sholat-4", "NOTICE.txt", "addons/sholat/NOTICE.txt"),
     ("addon-ja-1", JA_READINGS_FILE, "crates/halo-core/data/ja-readings.dic.zst"),
     ("addon-ja-1", "NOTICE.txt", "addons/ja/NOTICE.txt"),
     ("addon-downloader-1", "NOTICE.txt", "addons/downloader/NOTICE.txt"),
@@ -177,11 +177,11 @@ pub const PRAYER_TIMES: Addon = Addon {
     title: "Prayer times",
     blurb: "Today's times for your city and a reminder in the island.",
     mac_blurb: None,
-    tag: "addon-sholat-3",
+    tag: "addon-sholat-4",
     files: &[
         AddonFile { name: "places.json", size: 79_687, sha256: "4d2e1cd6c277b97273f415cf0460579db143fe92ac88f6e4bddb79cdf8cbf69b", url: None },
-        AddonFile { name: "adzan.m4a", size: 878_695, sha256: "6b8097fa7dfa43bd61ce65894396518ea65dd9d940e56b251ffc4ae5e78c7420", url: None },
-        AddonFile { name: "NOTICE.txt", size: 967, sha256: "f73117285be65ea432411cbf80f4db05bac74c1477b36e829b8fa3a5e7bdcfd1", url: None },
+        AddonFile { name: "adzan.mp3", size: 4_114_842, sha256: "f75249b8ebd4ec8c31cacbdf8ea9dc9dd3bbbf992cb9e10903e0c0a5fe486abf", url: None },
+        AddonFile { name: "NOTICE.txt", size: 2_303, sha256: "3b65efad0b8198e8bb4ee6ea07a56d4738a14f039812370d1434bc46ffbe4c4d", url: None },
     ],
     pro: false,
 };
@@ -393,11 +393,35 @@ pub const AI_USAGE: Addon = Addon {
     pro: true,
 };
 
+/// Translate: live Google Translate for 100+ languages directly in the island
+/// (built-in, zero offline files).
+pub const TRANSLATE: Addon = Addon {
+    id: "translate",
+    title: "Translate",
+    blurb: "Live translation across 100+ languages with auto-detect and instant copy.",
+    mac_blurb: None,
+    tag: "",
+    files: &[],
+    pro: false,
+};
+
+/// Email: rephrase drafts, fix grammar, or generate emails by tone
+/// directly in the island (built-in, zero offline files).
+pub const EMAIL: Addon = Addon {
+    id: "email",
+    title: "Email",
+    blurb: "Rephrase drafts, fix grammar, or generate emails with custom tone.",
+    mac_blurb: None,
+    tag: "",
+    files: &[],
+    pro: false,
+};
+
 /// Every add-on, in the order the Add-ons page lists them.
 /// Health (steps from a phone) left after 0.2.30: Halo Island has no phone or
 /// watch connection to read them from. A settings file that still has it on
 /// is left as it is; no add-on answers to that id.
-pub const ALL: [&Addon; 10] = [&PRAYER_TIMES, &JAPANESE_READINGS, &SCRIPT_READER, &SYSTEM, &STOCKS, &CAFFEINE, &WIDGETS, &SCREEN_RECORDER, &AI_USAGE, &DOWNLOADER];
+pub const ALL: [&Addon; 12] = [&PRAYER_TIMES, &JAPANESE_READINGS, &SCRIPT_READER, &SYSTEM, &STOCKS, &CAFFEINE, &TRANSLATE, &EMAIL, &WIDGETS, &SCREEN_RECORDER, &AI_USAGE, &DOWNLOADER];
 
 /// The adzan voices besides the add-on's own (`adzan.m4a`): each its own
 /// file on `addon-sholat-4`, downloaded only once someone picks it in
@@ -459,7 +483,7 @@ pub fn adzan_file(sound: crate::settings::PrayerSound, subuh: bool) -> Option<(&
         _ if !sound.adzan() => None,
         _ if subuh => Some((&ADZAN_SUBUH, ADZAN_SUBUH.files[0].name)),
         PrayerSound::Makkah => Some((&ADZAN_MAKKAH, ADZAN_MAKKAH.files[0].name)),
-        _ => Some((&PRAYER_TIMES, "adzan.m4a")),
+        _ => Some((&PRAYER_TIMES, "adzan.mp3")),
     }
 }
 
@@ -672,13 +696,13 @@ mod tests {
         for credit in ["adzan-makkah.m4a", "adzan-subuh.m4a", "CC BY 3.0", "Besim Azemi", "3omar Faruq"] {
             assert!(text.contains(credit), "{credit}");
         }
-                // The older tags stay as they are: older versions download them.
-        assert_eq!(PRAYER_TIMES.tag, "addon-sholat-3");
+        // The older tags stay as they are: older versions download them.
+        assert_eq!(PRAYER_TIMES.tag, "addon-sholat-4");
         assert_eq!(FETCHED.len(), ALL.len() + VOICES.len());
         assert_eq!(Status::Unavailable(404).line(&ADZAN_MAKKAH, false), "Its files aren't published yet. Nothing was installed; try again after the next update.");
         // Which recording plays: Subuh its own for any voice, the tone and silence none.
         use crate::settings::PrayerSound;
-        assert_eq!(adzan_file(PrayerSound::Adzan, false).map(|f| f.1), Some("adzan.m4a"));
+        assert_eq!(adzan_file(PrayerSound::Adzan, false).map(|f| f.1), Some("adzan.mp3"));
         assert_eq!(adzan_file(PrayerSound::Makkah, false).map(|f| f.1), Some("adzan-makkah.m4a"));
         assert_eq!(adzan_file(PrayerSound::Adzan, true).map(|f| f.1), Some("adzan-subuh.m4a"));
         assert_eq!(adzan_file(PrayerSound::Makkah, true).map(|f| f.1), Some("adzan-subuh.m4a"));
@@ -698,9 +722,8 @@ mod tests {
         // The pinned fingerprints must match addons/sholat/, which is what the release holds.
         let repo: [(&str, &[u8]); 3] = [
             ("places.json", include_bytes!("../../../addons/sholat/places.json")),
-            ("adzan.m4a", include_bytes!("../../../addons/sholat/adzan.m4a")),
-            // As the tag holds it: addons/sholat/NOTICE.txt went on to credit the voices.
-            ("NOTICE.txt", include_bytes!("../../../addons/sholat/sholat-3/NOTICE.txt")),
+            ("adzan.mp3", include_bytes!("../../../addons/sholat/adzan.mp3")),
+            ("NOTICE.txt", include_bytes!("../../../addons/sholat/NOTICE.txt")),
         ];
         assert_eq!(PRAYER_TIMES.files.len(), repo.len());
         for (f, (name, bytes)) in PRAYER_TIMES.files.iter().zip(repo) {
@@ -753,7 +776,7 @@ mod tests {
     #[test]
     fn a_download_is_judged_honestly() {
         use crate::net::Failure;
-        let notice: &[u8] = include_bytes!("../../../addons/sholat/sholat-3/NOTICE.txt");
+        let notice: &[u8] = include_bytes!("../../../addons/sholat/NOTICE.txt");
         let f = PRAYER_TIMES.files.iter().find(|f| f.name == "NOTICE.txt").unwrap();
         assert_eq!(verdict(f, true, Ok((200, notice))), Verdict::Good);
         // Timeout and offline wait and try again, saying which.
@@ -785,10 +808,7 @@ mod tests {
             for f in a.files {
                 let url = a.mirror_url(f).unwrap_or_else(|| panic!("{} {}: no mirror", a.id, f.name));
                 let path = url.strip_prefix(&format!("{MIRROR}/")).unwrap();
-                // The mirror's commit holds sholat-3's notice; the repository's
-                // went on to credit the voices, and keeps that copy aside.
-                let local = if path == "addons/sholat/NOTICE.txt" { "addons/sholat/sholat-3/NOTICE.txt" } else { path };
-                let bytes = std::fs::read(here.join(local)).unwrap();
+                let bytes = std::fs::read(here.join(path)).unwrap();
                 assert!(f.matches(&bytes), "{path} isn't the pinned {}", f.name);
             }
         }
@@ -800,8 +820,8 @@ mod tests {
     #[test]
     fn files_come_from_the_release() {
         let a = Addon::find("sholat").unwrap();
-        assert_eq!(a.url(&a.files[1]), "https://github.com/kolijijani/halo-island/releases/download/addon-sholat-3/adzan.m4a");
-        assert_eq!(a.size(), 959_349);
+        assert_eq!(a.url(&a.files[1]), "https://github.com/kolijijani/halo-island/releases/download/addon-sholat-4/adzan.mp3");
+        assert_eq!(a.size(), 4_196_832);
         assert!(Addon::find("nope").is_none());
     }
 
@@ -810,8 +830,8 @@ mod tests {
         let a = &PRAYER_TIMES;
         assert_eq!(Status::Off.line(a, false), a.blurb);
         assert_eq!(Status::Off.line(a, true), a.blurb, "no Mac line of its own: the same");
-        assert_eq!(Status::Downloading { done: 500_000, total: a.size() }.line(a, false), "Downloading · 500 KB of 959 KB");
-        assert_eq!(Status::Ready.line(a, false), "On · 959 KB on this PC");
+        assert_eq!(Status::Downloading { done: 500_000, total: a.size() }.line(a, false), "Downloading · 500 KB of 4.2 MB");
+        assert_eq!(Status::Ready.line(a, false), "On · 4.2 MB on this PC");
         assert!(!Status::Off.is_on() && Status::Waiting(crate::net::Failure::Offline).is_on() && Status::Failed.is_on());
         assert_eq!(Status::Downloading { done: 1, total: 4 }.progress(), Some(0.25));
         assert_eq!(Status::Downloading { done: 0, total: 0 }.progress(), Some(0.0));
@@ -822,7 +842,7 @@ mod tests {
     fn add_ons_are_listed_in_order_each_with_its_own_id() {
         // The Add-ons page's order: the free ones, then Studio Pro's.
         let ids: Vec<&str> = ALL.iter().map(|a| a.id).collect();
-        assert_eq!(ids, ["sholat", "ja", "script", "system", "stocks", "caffeine", "widgets", "recorder", "ai", "downloader"]);
+        assert_eq!(ids, ["sholat", "ja", "script", "system", "stocks", "caffeine", "translate", "widgets", "recorder", "ai", "downloader"]);
         // Health left the app.
         assert_eq!(Addon::find("health"), None);
         for (i, a) in ALL.iter().enumerate() {

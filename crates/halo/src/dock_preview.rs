@@ -372,12 +372,15 @@ impl DockPreview {
         }) {
             self.hovered = None;
         }
+        let size_changed = next_at.2 != self.at.2 || next_at.3 != self.at.3 || mon.dpi != self.dpi;
         if rect_changed {
             self.at = next_at;
             self.dpi = mon.dpi;
-            if let Some(gfx) = self.gfx.as_mut() {
-                gfx.set_dpi(mon.dpi as f32);
-                let _ = gfx.set_surface(next_at.2, next_at.3);
+            if size_changed {
+                if let Some(gfx) = self.gfx.as_mut() {
+                    gfx.set_dpi(mon.dpi as f32);
+                    let _ = gfx.set_surface(next_at.2, next_at.3);
+                }
             }
             unsafe {
                 let _ = SetWindowPos(
@@ -387,11 +390,15 @@ impl DockPreview {
                     next_at.1,
                     next_at.2,
                     next_at.3,
-                    SWP_NOACTIVATE,
+                    if size_changed {
+                        SWP_NOACTIVATE
+                    } else {
+                        SWP_NOACTIVATE | SWP_NOSIZE
+                    },
                 );
             }
         }
-        if hwnds_changed || rect_changed {
+        if hwnds_changed || size_changed {
             self.thumbs_dirty = true;
             self.dirty = true;
         } else if meta_changed {

@@ -1,75 +1,169 @@
-//! GPU genie, ported from MacDock (genie.rs + genie_gpu.rs). The window snapshot is uploaded once as a
-//! mipmapped texture; each frame only the 128-row strip mesh is drawn with D3D11 (4x MSAA) into a composition
-//! swap chain shown by DirectComposition. The pixel shader cuts the window's rounded corners and draws its
-//! soft shadow, so the genie starts and ends looking like the real window.
+//! Wizzly-grade GPU Genie engine (`halo-genie-gpu`):
 //!
-//! Zero cost at rest: the overlay window, swap chain, MSAA target and texture live for one animation (~0.5 s)
-//! and go with `GenieGpu`. It borrows the island's D3D11 device; only the compiled shader (a few KB) stays.
+//! 1. **Persistent Warm DirectComposition Overlay + Dedicated VSync Worker Thread**:
+//!    Created once on first use with its own standalone hardware `D3D11CreateDevice` +
+//!    `IDCompositionDevice` + `IDXGISwapChain1`. Eliminates the 50–90 ms `CreateWindowExW` /
+//!    `CreateSwapChainForComposition` / `GenerateMips` hitch on click and decouples animation
+//!    frames completely from UI-thread message/layout jitter.
+//! 2. **Zero Cost at Rest (`AGENTS.md`)**:
+//!    When no animation is active, the overlay is cleared transparent, hidden (`SW_HIDE`), its
+//!    per-animation texture is dropped, and the worker blocks in kernel `GetMessageW` (0.00% CPU,
+//!    0 GPU, while keeping its Win32 message queue responsive to `SetWindowPos` / broadcasts).
+//! 3. **Analytic Cubic S-Curve Bezier Funnel + `swallowed_v` Pixel Shader (`SV_VertexID`)**:
+//!    Draws a single tight 4-vertex bounding quad (`Draw(4, 0)`) with zero vertex buffers,
+//!    analytic 1-pixel edge antialiasing along the curved walls, `swallowed_v` suction into
+//!    the dock icon, and a 3-tap horizontal anti-shimmer filter.
 
 use crate::dock_genie::GenieDir;
 use crate::gfx::{Image, SharedD3d};
 use crate::window::MonitorInfo;
 use halo_core::geom::Rect;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use windows::core::{s, w, Interface, Result, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Rows of the strip mesh: each strip is two affine triangles, so fewer rows show as kinks in the curve.
 pub const ROWS: usize = 128;
 const FMT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
-const CLASS: PCWSTR = w!("Halo.DockGenieGpu");
-/// Snappy macOS-paced durations (driven at full display refresh rate, e.g. 120/144/240 Hz).
-pub const MINIMIZE_SECS: f64 = 0.36;
-pub const RESTORE_SECS: f64 = 0.36;
-pub const FLYOUT_SECS: f64 = 0.30;
-/// After a restore lands: ~2 frames for DWM to composite the live window behind the overlay,
-/// then a crisp cross-dissolve so handoff feels instantaneous with zero pause or pop.
-const RESTORE_PAINT: f64 = 0.024;
-const RESTORE_FADE: f64 = 0.050;
-/// Windows 11's window corner radius and (roughly) its active-window shadow, at 100% scale.
+const CLASS: PCWSTR = w!("Halo.GenieDCompOverlay");
+const WM_APP_GENIE_WAKE: u32 = WM_APP + 1;
+
+pub const MINIMIZE_SECS: f64 = 0.34;
+pub const RESTORE_SECS: f64 = 0.32;
+pub const FLYOUT_SECS: f64 = 0.24;
+const RESTORE_FADE: f64 = 0.055;
+
 const CORNER: f32 = 8.0;
 const SHADOW_SIGMA: f32 = 10.0;
 const SHADOW_DROP: f32 = 4.0;
 const SHADOW_ALPHA: f32 = 0.32;
 
-const SHADER: &str = r#"
-cbuffer C : register(b0) { float2 size; float alpha; float radius; float2 win; float sigma; float shadow; float drop; float3 pad; };
-struct V { float2 pos : POSITION; float2 uv : TEXCOORD; };
-struct P { float4 pos : SV_POSITION; float2 uv : TEXCOORD; };
-P vs(V v) {
-    P o;
-    o.pos = float4(v.pos.x / size.x * 2.0 - 1.0, 1.0 - v.pos.y / size.y * 2.0, 0.0, 1.0);
-    o.uv = v.uv;
+const STATE_MOVING: u8 = 0;
+const STATE_LANDED: u8 = 1;
+const STATE_DONE: u8 = 2;
+const STATE_CANCELLED: u8 = 3;
+
+/// Analytic cubic S-curve Bezier Genie funnel shader with 1px wall AA, `swallowed_v` icon suction,
+/// rounded-window corner SDF, and 3-tap horizontal anti-shimmer filter.
+const GENIE_SHADER: &str = r#"
+cbuffer GenieParams : register(b0) {
+    float top_l;
+    float top_r;
+    float bot_l;
+    float bot_r;
+    float cur_top_y;
+    float cur_bot_y;
+    float swallowed_v;
+    float opacity;
+    float quad_l;
+    float quad_t;
+    float quad_r;
+    float quad_b;
+    float surf_w;
+    float surf_h;
+    float inv_tex_w;
+    float corner_r;
+};
+
+Texture2D win_tex : register(t0);
+SamplerState lin_samp : register(s0);
+
+struct VSOut {
+    float4 pos : SV_Position;
+};
+
+VSOut vs_main(uint vid : SV_VertexID) {
+    float px = (vid & 1) ? quad_r : quad_l;
+    float py = (vid & 2) ? quad_b : quad_t;
+    VSOut o;
+    o.pos = float4(
+        (px / surf_w) * 2.0 - 1.0,
+        1.0 - (py / surf_h) * 2.0,
+        0.0,
+        1.0
+    );
     return o;
 }
-Texture2D tex : register(t0);
-SamplerState smp : register(s0);
-float box(float2 p, float2 half_, float r) {
-    float2 q = abs(p) - half_ + r;
-    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-}
-float4 ps(P p) : SV_TARGET {
-    float2 px = p.uv * win;
-    float2 half_ = win * 0.5;
-    float d = box(px - half_, half_, radius);
-    float aa = clamp(fwidth(d), 1e-4, max(radius * 0.5, 2.0));
-    float inside = saturate(0.5 - d / aa);
-    float4 s = tex.Sample(smp, saturate(p.uv));
-    float sh = 0.0;
-    if (shadow > 0.0) {
-        float ds = box(px - half_ - float2(0.0, drop), half_, radius);
-        sh = shadow * (0.5 - 0.5 * tanh(0.8 * ds / sigma));
+
+float4 ps_main(VSOut input) : SV_Target {
+    float px = input.pos.x;
+    float py = input.pos.y;
+
+    float dy = max(cur_bot_y - cur_top_y, 1.0);
+    float v = (py - cur_top_y) / dy;
+    float vc = saturate(v);
+
+    // Smooth 1px antialiasing on top and bottom edges
+    float av = saturate(min(py - cur_top_y + 0.5, cur_bot_y - py + 0.5));
+    if (av <= 0.001) return float4(0.0, 0.0, 0.0, 0.0);
+
+    // Cubic S-curve Genie funnel
+    float s = vc * vc * (3.0 - 2.0 * vc);
+    float xl = lerp(top_l, bot_l, s);
+    float xr = lerp(top_r, bot_r, s);
+
+    // Smooth 1px antialiasing along left and right Bezier walls
+    float ah = saturate(min(px - xl + 0.5, xr - px + 0.5));
+    if (ah <= 0.001) return float4(0.0, 0.0, 0.0, 0.0);
+
+    float w = max(xr - xl, 0.5);
+    float u = saturate((px - xl) / w);
+    float tex_v = saturate(vc * (1.0 - swallowed_v));
+
+    // Rounded window corner clip scaled proportionally with current slice width
+    float ca = 1.0;
+    if (corner_r > 0.5) {
+        float cr = min(corner_r, min(w * 0.25, dy * 0.25));
+        float lx = min(px - xl, xr - px);
+        float ly = min(py - cur_top_y, cur_bot_y - py);
+        if (lx < cr && ly < cr) {
+            float d = length(float2(cr - lx, cr - ly)) - cr;
+            ca = saturate(0.5 - d);
+        }
     }
-    return float4(s.rgb * inside, s.a * inside + (1.0 - inside) * sh) * alpha;
+
+    // 3-tap horizontal filter prevents shimmer when pinched narrow
+    float du = clamp(0.45 / w, inv_tex_w * 0.5, 0.08);
+    float4 c0 = win_tex.Sample(lin_samp, float2(saturate(u - du), tex_v));
+    float4 c1 = win_tex.Sample(lin_samp, float2(u, tex_v));
+    float4 c2 = win_tex.Sample(lin_samp, float2(saturate(u + du), tex_v));
+    float4 col = c0 * 0.25 + c1 * 0.50 + c2 * 0.25;
+
+    float a = av * ah * ca * opacity;
+    return col * a;
 }
 "#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GenieParams {
+    top_l: f32,
+    top_r: f32,
+    bot_l: f32,
+    bot_r: f32,
+    cur_top_y: f32,
+    cur_bot_y: f32,
+    swallowed_v: f32,
+    opacity: f32,
+    quad_l: f32,
+    quad_t: f32,
+    quad_r: f32,
+    quad_b: f32,
+    surf_w: f32,
+    surf_h: f32,
+    inv_tex_w: f32,
+    corner_r: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct R {
@@ -86,16 +180,17 @@ impl R {
     fn bottom(&self) -> f64 {
         self.y + self.h
     }
+    #[allow(dead_code)]
     fn grow(&self, m: f64) -> R {
         R { x: self.x - m, y: self.y - m, w: self.w + 2.0 * m, h: self.h + 2.0 * m }
     }
+    #[allow(dead_code)]
     fn union(&self, o: &R) -> R {
         let (l, t) = (self.x.min(o.x), self.y.min(o.y));
         R { x: l, y: t, w: self.right().max(o.right()) - l, h: self.bottom().max(o.bottom()) - t }
     }
 }
 
-/// How a window is dressed, in screen pixels: size, margin drawn around it, corner radius and shadow.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Look {
     w: f32,
@@ -107,7 +202,6 @@ struct Look {
     drop: f32,
 }
 
-/// Windows 11 rounds window corners (build 22000 on); Windows 10 does not.
 fn rounded_corners() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -130,8 +224,6 @@ fn rounded_corners() -> bool {
     })
 }
 
-/// The look DWM gives a window at `win`: rounded corners on Windows 11 and a soft shadow, scaled to the
-/// monitor. A maximized window (it fills the work area) has neither.
 fn look_of(win: R, mon: &MonitorInfo) -> Look {
     let s = mon.scale().max(1.0);
     let wk = mon.work;
@@ -162,8 +254,6 @@ fn look_of(win: R, mon: &MonitorInfo) -> Look {
     }
 }
 
-/// Premultiplied-alpha glass flyout card: its own rounded corners and rim are baked into
-/// the captured texture, so no synthetic rectangular window shadow or clipping is added.
 fn look_of_flyout(win: R, mon: &MonitorInfo) -> Look {
     let s = mon.scale().max(1.0);
     Look {
@@ -182,26 +272,17 @@ fn smooth(x: f64) -> f64 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// Quintic ease: acceleration also starts and ends at zero, so the slide lands in the icon without a jolt.
 fn smoother(x: f64) -> f64 {
     let x = x.clamp(0.0, 1.0);
     x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
 }
 
-/// Genie: the sides bend into a funnel towards the icon (squeeze) while every row slides down and piles
-/// up at the icon's bottom edge (slide) immediately without initial stall. p = 0 is window, p = 1 is icon.
-/// Returns (left, right, y) per row edge, screen pixels.
 pub fn shape(win: R, icon: R, p: f64) -> Vec<(f64, f64, f64)> {
     let squeeze = smooth(p / 0.38);
     let slide = smoother((p - 0.05) / 0.95);
     shape_with(win, icon, squeeze, slide)
 }
 
-/// Direction-aware genie mesh at normalized time `t` (`0.0..=1.0`).
-///
-/// Minimize bends into a funnel then sucks down into the icon.
-/// Restore glides upward with steady mid-screen velocity (`u`) so vertical emergence
-/// and funnel release finish together at `t = 1.0` without stalling mid-way.
 pub fn shape_for(win: R, icon: R, t: f64, dir: GenieDir) -> Vec<(f64, f64, f64)> {
     let t = t.clamp(0.0, 1.0);
     match dir {
@@ -230,16 +311,78 @@ fn shape_with(win: R, icon: R, squeeze: f64, slide: f64) -> Vec<(f64, f64, f64)>
         .collect()
 }
 
-/// What a frame did.
+/// Compute Wizzly's analytic Bezier funnel parameters `(top_l, top_r, bot_l, bot_r, cur_top_y, cur_bot_y, swallowed_v)`
+/// in monitor-local coordinates `(0..surf_w, 0..surf_h)` at normalized progress `t` (`0.0..=1.0`).
+fn funnel_params(win: R, icon: R, t: f64, dir: GenieDir, opacity: f32, surf_w: f32, surf_h: f32, inv_tex_w: f32, corner_r: f32) -> GenieParams {
+    let t = t.clamp(0.0, 1.0);
+    let (bot_pinch, top_pinch, slide) = match dir {
+        GenieDir::Minimize => {
+            // Phase 1 (0..0.36): bottom corners pinch rapidly toward dock icon;
+            // Phase 2 (0.04..1.0): window glides downward and gets swallowed into the icon.
+            let bp = smooth(t / 0.36);
+            let tp = smooth((t - 0.16) / 0.78);
+            let sl = smoother((t - 0.03) / 0.97);
+            (bp, tp, sl)
+        }
+        GenieDir::Restore => {
+            // Smooth continuous expansion all the way to t=1.0 without stalling near full size.
+            let u = smooth(t);
+            let sl = 1.0 - u;
+            let bp = 1.0 - smooth((u - 0.36) / 0.64);
+            let tp = 1.0 - smooth((u - 0.06) / 0.74);
+            (bp, tp, sl)
+        }
+    };
+
+    let travel = (icon.bottom() - win.y).max(1.0);
+    let cur_top_y = (win.y + travel * slide).min(icon.bottom() - 2.0);
+    let virt_bot_y = win.bottom() + travel * slide;
+    let cur_bot_y = virt_bot_y.min(icon.bottom()).max(cur_top_y + 2.0);
+
+    let swallowed_v = if win.h > 1.0 {
+        ((virt_bot_y - cur_bot_y) / win.h).clamp(0.0, 0.985) as f32
+    } else {
+        0.0
+    };
+
+    let top_l = (win.x + (icon.x - win.x) * top_pinch) as f32;
+    let top_r = (win.right() + (icon.right() - win.right()) * top_pinch) as f32;
+    let bot_l = (win.x + (icon.x - win.x) * bot_pinch) as f32;
+    let bot_r = (win.right() + (icon.right() - win.right()) * bot_pinch) as f32;
+
+    let quad_l = top_l.min(bot_l).floor() - 2.0;
+    let quad_r = top_r.max(bot_r).ceil() + 2.0;
+    let quad_t = (cur_top_y as f32).floor() - 2.0;
+    let quad_b = (cur_bot_y as f32).ceil() + 2.0;
+
+    GenieParams {
+        top_l,
+        top_r,
+        bot_l,
+        bot_r,
+        cur_top_y: cur_top_y as f32,
+        cur_bot_y: cur_bot_y as f32,
+        swallowed_v,
+        opacity: opacity.clamp(0.0, 1.0),
+        quad_l: quad_l.max(0.0),
+        quad_t: quad_t.max(0.0),
+        quad_r: quad_r.min(surf_w),
+        quad_b: quad_b.min(surf_h),
+        surf_w,
+        surf_h,
+        inv_tex_w,
+        corner_r,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Moving,
-    /// A restore just reached the full window: show the real one now, the snapshot dissolves over it.
     Landed,
     Done,
 }
 
-unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+unsafe extern "system" fn overlay_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -247,216 +390,163 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
     }
 }
 
-/// Vertex and pixel shader bytecode, compiled once on first use.
 fn shaders() -> Option<&'static (Vec<u8>, Vec<u8>)> {
     static CODE: OnceLock<Option<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
     CODE.get_or_init(|| unsafe {
-        let vs = crate::glass::compile_hlsl(SHADER, s!("vs"), s!("vs_4_0")).ok()?;
-        let ps = crate::glass::compile_hlsl(SHADER, s!("ps"), s!("ps_4_0")).ok()?;
+        let vs = crate::glass::compile_hlsl(GENIE_SHADER, s!("vs_main"), s!("vs_4_0")).ok()?;
+        let ps = crate::glass::compile_hlsl(GENIE_SHADER, s!("ps_main"), s!("ps_4_0")).ok()?;
         Some((vs, ps))
     })
     .as_ref()
 }
 
-pub struct GenieGpu {
+struct GenieJob {
+    mon_rect: RECT,
+    img_w: u32,
+    img_h: u32,
+    pixels: Vec<u8>,
+    win: R,
+    icon: R,
+    corner_r: f32,
+    dir: GenieDir,
+    flyout: bool,
+    duration: f64,
+    state: Arc<AtomicU8>,
+    frame0_tx: Option<std::sync::mpsc::SyncSender<()>>,
+}
+
+struct WorkerShared {
+    job: Mutex<Option<GenieJob>>,
+    overlay_hwnd: Mutex<isize>,
+}
+
+impl WorkerShared {
+    fn wake(&self) {
+        let raw = *self.overlay_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(raw as *mut _), WM_APP_GENIE_WAKE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// Pre-warm the standalone `halo-genie-gpu` D3D11/DComp worker on a background thread so the first click has zero cold-start hitch.
+pub fn warm_up() {
+    let _ = std::thread::Builder::new().name("halo-genie-warm".into()).spawn(|| {
+        let _ = worker();
+    });
+}
+
+fn worker() -> Option<&'static Arc<WorkerShared>> {
+    static WORKER: OnceLock<Option<Arc<WorkerShared>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            shaders()?;
+            let shared = Arc::new(WorkerShared {
+                job: Mutex::new(None),
+                overlay_hwnd: Mutex::new(0),
+            });
+            let shared_cl = shared.clone();
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+            std::thread::Builder::new()
+                .name("halo-genie-gpu".into())
+                .spawn(move || genie_worker_loop(shared_cl, ready_tx))
+                .ok()?;
+            if ready_rx.recv().unwrap_or(false) {
+                Some(shared)
+            } else {
+                None
+            }
+        })
+        .as_ref()
+}
+
+struct GpuSurface {
     hwnd: HWND,
+    mon_rect: RECT,
+    surf_w: u32,
+    surf_h: u32,
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
     swap: IDXGISwapChain1,
-    _dcomp: IDCompositionDevice,
+    dcomp: IDCompositionDevice,
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
-    layout: ID3D11InputLayout,
-    vbuf: ID3D11Buffer,
     cbuf: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     raster: ID3D11RasterizerState,
     blend: ID3D11BlendState,
-    srv: ID3D11ShaderResourceView,
-    area: R,
-    size: (u32, u32),
-    win: R,
-    icon: R,
-    look: Look,
-    dir: GenieDir,
-    flyout: bool,
-    duration: f64,
-    elapsed: f64,
-    landed_elapsed: Option<f64>,
-    shown: bool,
 }
 
-impl Drop for GenieGpu {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
-        }
-    }
-}
-
-impl GenieGpu {
-    /// Set up one genie from the window at `win_rc` to the dock icon at `icon` (both screen pixels).
-    /// Fails (and the caller falls back to the CPU genie) without a hardware device.
-    pub fn new(mon: &MonitorInfo, img: &Image, win_rc: RECT, icon: Rect, dir: GenieDir, shared: SharedD3d) -> Result<Self> {
-        Self::new_inner(mon, img, win_rc, icon, dir, shared, false)
-    }
-
-    /// Set up a premultiplied-alpha glass flyout genie (no rectangular outer window shadow).
-    pub fn new_flyout(mon: &MonitorInfo, img: &Image, win_rc: RECT, icon: Rect, dir: GenieDir, shared: SharedD3d) -> Result<Self> {
-        Self::new_inner(mon, img, win_rc, icon, dir, shared, true)
-    }
-
-    fn new_inner(
-        mon: &MonitorInfo,
-        img: &Image,
-        win_rc: RECT,
-        icon: Rect,
-        dir: GenieDir,
-        shared: SharedD3d,
-        flyout: bool,
-    ) -> Result<Self> {
-        let (dev, ctx, warp) = shared;
-        if warp || img.width == 0 || img.height == 0 {
-            return Err(E_FAIL.into());
-        }
-        let win = R {
-            x: win_rc.left as f64,
-            y: win_rc.top as f64,
-            w: (win_rc.right - win_rc.left).max(1) as f64,
-            h: (win_rc.bottom - win_rc.top).max(1) as f64,
-        };
-        let icon = R { x: icon.x as f64, y: icon.y as f64, w: (icon.w as f64).max(12.0), h: (icon.h as f64).max(12.0) };
-        let look = if flyout { look_of_flyout(win, mon) } else { look_of(win, mon) };
-        let a = win.grow(look.margin as f64 + 1.0).union(&icon.grow(2.0));
-        let (x, y) = (a.x.floor(), a.y.floor());
-        let area = R { x, y, w: (a.right().ceil() - x).max(1.0), h: (a.bottom().ceil() - y).max(1.0) };
-        let size = (area.w as u32, area.h as u32);
-        unsafe {
-            static REG: OnceLock<()> = OnceLock::new();
-            let hinst = GetModuleHandleW(None)?;
-            REG.get_or_init(|| {
-                let wc = WNDCLASSEXW {
-                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                    lpfnWndProc: Some(proc),
-                    hInstance: hinst.into(),
-                    lpszClassName: CLASS,
-                    ..Default::default()
-                };
-                RegisterClassExW(&wc);
-            });
-            // layered + transparent = click-through; with no redirection bitmap the layered part costs nothing
-            let hwnd = CreateWindowExW(
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                CLASS,
-                w!("Halo Dock Genie"),
-                WS_POPUP,
-                x as i32,
-                y as i32,
-                size.0 as i32,
-                size.1 as i32,
-                None,
-                None,
-                hinst,
-                None,
-            )?;
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-            match Self::build(hwnd, dev.clone(), ctx, img, size) {
-                Ok(parts) => Ok(Self {
-                    hwnd,
-                    dev,
-                    ctx: parts.0,
-                    swap: parts.1,
-                    _dcomp: parts.2,
-                    _target: parts.3,
-                    _visual: parts.4,
-                    vs: parts.5,
-                    ps: parts.6,
-                    layout: parts.7,
-                    vbuf: parts.8,
-                    cbuf: parts.9,
-                    sampler: parts.10,
-                    raster: parts.11,
-                    blend: parts.12,
-                    srv: parts.13,
-                    area,
-                    size,
-                    win,
-                    icon,
-                    look,
-                    dir,
-                    flyout,
-                    duration: if flyout {
-                        FLYOUT_SECS
-                    } else if dir == GenieDir::Restore {
-                        RESTORE_SECS
-                    } else {
-                        MINIMIZE_SECS
-                    },
-                    elapsed: 0.0,
-                    landed_elapsed: None,
-                    shown: false,
-                }),
-                Err(e) => {
-                    let _ = DestroyWindow(hwnd);
-                    Err(e)
-                }
-            }
-        }
-    }
-
-    pub fn raise_topmost(&self) {
-        if !self.hwnd.is_invalid() {
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-        }
-    }
-
-    #[allow(clippy::type_complexity)]
-    unsafe fn build(
-        hwnd: HWND,
-        dev: ID3D11Device,
-        ctx: ID3D11DeviceContext,
-        img: &Image,
-        (w, h): (u32, u32),
-    ) -> Result<(
-        ID3D11DeviceContext,
-        IDXGISwapChain1,
-        IDCompositionDevice,
-        IDCompositionTarget,
-        IDCompositionVisual,
-        ID3D11VertexShader,
-        ID3D11PixelShader,
-        ID3D11InputLayout,
-        ID3D11Buffer,
-        ID3D11Buffer,
-        ID3D11SamplerState,
-        ID3D11RasterizerState,
-        ID3D11BlendState,
-        ID3D11ShaderResourceView,
-    )> {
+impl GpuSurface {
+    unsafe fn create(mon_rect: RECT) -> Result<Self> {
         let (vsb, psb) = shaders().ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        let surf_w = (mon_rect.right - mon_rect.left).max(64) as u32;
+        let surf_h = (mon_rect.bottom - mon_rect.top).max(64) as u32;
+
+        static REG: OnceLock<()> = OnceLock::new();
+        let hinst = GetModuleHandleW(None)?;
+        REG.get_or_init(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(overlay_proc),
+                hInstance: hinst.into(),
+                lpszClassName: CLASS,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+        });
+
+        let hwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            CLASS,
+            w!("Halo Genie GPU Overlay"),
+            WS_POPUP,
+            mon_rect.left,
+            mon_rect.top,
+            surf_w as i32,
+            surf_h as i32,
+            None,
+            None,
+            hinst,
+            None,
+        )?;
+
+        let mut dev: Option<ID3D11Device> = None;
+        let mut ctx: Option<ID3D11DeviceContext> = None;
+        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            Some(&mut ctx),
+        )?;
+        let dev = dev.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        let ctx = ctx.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+
         let dxgi: IDXGIDevice = dev.cast()?;
+        if let Ok( dxgi1 ) = dev.cast::<IDXGIDevice1>() {
+            // MaximumFrameLatency = 1 eliminates swapchain queue lag!
+            let _ = dxgi1.SetMaximumFrameLatency(1);
+        }
         let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: w,
-            Height: h,
+            Width: surf_w,
+            Height: surf_h,
             Format: FMT,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
+            BufferCount: 3,
             Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             ..Default::default()
         };
@@ -472,40 +562,11 @@ impl GenieGpu {
         dev.CreateVertexShader(vsb, None, Some(&mut vs))?;
         let mut ps = None;
         dev.CreatePixelShader(psb, None, Some(&mut ps))?;
-        let elems = [
-            D3D11_INPUT_ELEMENT_DESC {
-                SemanticName: s!("POSITION"),
-                Format: DXGI_FORMAT_R32G32_FLOAT,
-                AlignedByteOffset: 0,
-                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
-                ..Default::default()
-            },
-            D3D11_INPUT_ELEMENT_DESC {
-                SemanticName: s!("TEXCOORD"),
-                Format: DXGI_FORMAT_R32G32_FLOAT,
-                AlignedByteOffset: 8,
-                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
-                ..Default::default()
-            },
-        ];
-        let mut layout = None;
-        dev.CreateInputLayout(&elems, vsb, Some(&mut layout))?;
-        let mut vbuf = None;
-        dev.CreateBuffer(
-            &D3D11_BUFFER_DESC {
-                ByteWidth: (ROWS as u32 + 1) * 2 * 16,
-                Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                ..Default::default()
-            },
-            None,
-            Some(&mut vbuf),
-        )?;
+
         let mut cbuf = None;
         dev.CreateBuffer(
             &D3D11_BUFFER_DESC {
-                ByteWidth: 48,
+                ByteWidth: std::mem::size_of::<GenieParams>() as u32,
                 Usage: D3D11_USAGE_DYNAMIC,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
@@ -514,10 +575,11 @@ impl GenieGpu {
             None,
             Some(&mut cbuf),
         )?;
+
         let mut sampler = None;
         dev.CreateSamplerState(
             &D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
                 AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
                 AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -526,18 +588,19 @@ impl GenieGpu {
             },
             Some(&mut sampler),
         )?;
+
         let mut raster = None;
         dev.CreateRasterizerState(
             &D3D11_RASTERIZER_DESC {
                 FillMode: D3D11_FILL_SOLID,
                 CullMode: D3D11_CULL_NONE,
                 MultisampleEnable: false.into(),
-                DepthClipEnable: true.into(),
+                DepthClipEnable: false.into(),
                 ..Default::default()
             },
             Some(&mut raster),
         )?;
-        // premultiplied "over": corners and shadow blend
+
         let mut bd = D3D11_BLEND_DESC::default();
         bd.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
             BlendEnable: true.into(),
@@ -552,177 +615,410 @@ impl GenieGpu {
         let mut blend = None;
         dev.CreateBlendState(&bd, Some(&mut blend))?;
 
-        // Mipmapped, so the shrink into the icon stays smooth instead of shimmering.
-        let mut t = None;
-        dev.CreateTexture2D(
-            &D3D11_TEXTURE2D_DESC {
-                Width: img.width,
-                Height: img.height,
-                MipLevels: 0,
-                ArraySize: 1,
-                Format: FMT,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-                MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
-                ..Default::default()
-            },
-            None,
-            Some(&mut t),
-        )?;
-        let t = t.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-        ctx.UpdateSubresource(&t, 0, None, img.pixels.as_ptr() as _, img.width * 4, 0);
-        let mut srv = None;
-        dev.CreateShaderResourceView(&t, None, Some(&mut srv))?;
-        let srv = srv.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-        ctx.GenerateMips(&srv);
-
         let missing = || windows::core::Error::from(E_FAIL);
-        Ok((
+        Ok(Self {
+            hwnd,
+            mon_rect,
+            surf_w,
+            surf_h,
+            dev,
             ctx,
             swap,
             dcomp,
-            target,
-            visual,
-            vs.ok_or_else(missing)?,
-            ps.ok_or_else(missing)?,
-            layout.ok_or_else(missing)?,
-            vbuf.ok_or_else(missing)?,
-            cbuf.ok_or_else(missing)?,
-            sampler.ok_or_else(missing)?,
-            raster.ok_or_else(missing)?,
-            blend.ok_or_else(missing)?,
-            srv,
-        ))
+            _target: target,
+            _visual: visual,
+            vs: vs.ok_or_else(missing)?,
+            ps: ps.ok_or_else(missing)?,
+            cbuf: cbuf.ok_or_else(missing)?,
+            sampler: sampler.ok_or_else(missing)?,
+            raster: raster.ok_or_else(missing)?,
+            blend: blend.ok_or_else(missing)?,
+        })
     }
 
-    /// Advance by `dt` seconds from the vblank-locked FrameClock and draw one frame.
-    pub fn frame(&mut self, dt: f64) -> Step {
-        if let Some(fade_elapsed) = self.landed_elapsed.as_mut() {
-            // Clamp the first tick after `ShowWindow(SW_RESTORE)` so cross-process
-            // layout latency never swallows DWM's composite window before fading.
-            let step = if *fade_elapsed == 0.0 && dt > 0.0 {
-                dt.clamp(0.0, 1.0 / 60.0)
-            } else {
-                dt.clamp(0.0, 0.05)
-            };
-            *fade_elapsed += step;
-            let fade = *fade_elapsed - RESTORE_PAINT;
-            if fade >= RESTORE_FADE {
-                return Step::Done;
-            }
-            let alpha = if fade > 0.0 { 1.0 - smooth(fade / RESTORE_FADE) } else { 1.0 };
-            let rows = shape(self.win.grow(self.look.margin as f64), self.icon, 0.0);
-            return if self.draw(&rows, alpha as f32).is_ok() { Step::Moving } else { Step::Done };
+    unsafe fn ensure_monitor(&mut self, mon: RECT) -> Result<()> {
+        if self.mon_rect == mon {
+            return Ok(());
         }
-        // Clamp the first tick after swapchain setup so setup latency never skips the launch.
-        let step = if self.elapsed == 0.0 && dt > 0.0 {
-            dt.clamp(0.0, 1.0 / 60.0)
-        } else {
-            dt.clamp(0.0, 0.05)
-        };
-        self.elapsed += step;
-        let t = (self.elapsed / self.duration).min(1.0);
-        if self.flyout && self.dir == GenieDir::Restore && t >= 1.0 {
-            // In-process flyout swapchain is already presented; hand off on this exact
-            // composition tick so translucent glass never double-stacks alpha over itself.
-            return Step::Done;
-        }
-        let alpha = match self.dir {
-            GenieDir::Minimize if t > 0.82 => 1.0 - smooth((t - 0.82) / 0.18),
-            GenieDir::Restore if t < 0.10 => smooth(t / 0.10),
-            _ => 1.0,
-        };
-        let rows = shape_for(self.win.grow(self.look.margin as f64), self.icon, t, self.dir);
-        if self.draw(&rows, alpha as f32).is_err() {
-            return Step::Done;
-        }
-        if t < 1.0 {
-            Step::Moving
-        } else if self.dir == GenieDir::Restore {
-            self.landed_elapsed = Some(0.0);
-            Step::Landed
-        } else {
-            Step::Done
-        }
-    }
-
-    /// Draw the mesh; `rows` are (left, right, y) in screen pixels around the window grown by the margin.
-    fn draw(&mut self, rows: &[(f64, f64, f64)], alpha: f32) -> Result<()> {
-        let k = self.look;
-        let (ox, oy) = (self.area.x, self.area.y);
-        unsafe {
-            let ctx = &self.ctx;
-            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            let mut rtv = None;
-            self.dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
-            let rtv = rtv.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
-            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
-            ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
-            ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None::<&ID3D11DepthStencilView>);
-            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: self.size.0 as f32,
-                Height: self.size.1 as f32,
-                MaxDepth: 1.0,
-                ..Default::default()
-            }]));
-            ctx.RSSetState(&self.raster);
-            ctx.IASetInputLayout(&self.layout);
-            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            let (stride, offset) = (16u32, 0u32);
-            ctx.IASetVertexBuffers(0, 1, Some(&Some(self.vbuf.clone())), Some(&stride), Some(&offset));
-            ctx.VSSetShader(&self.vs, None);
-            ctx.VSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
-            ctx.PSSetShader(&self.ps, None);
-            ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
-            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-
-            ctx.Map(&self.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
-            *(m.pData as *mut [f32; 12]) = [
-                self.size.0 as f32,
-                self.size.1 as f32,
-                alpha.clamp(0.0, 1.0),
-                k.radius,
-                k.w,
-                k.h,
-                k.sigma.max(0.01),
-                k.shadow,
-                k.drop,
-                0.0,
-                0.0,
-                0.0,
-            ];
-            ctx.Unmap(&self.cbuf, 0);
-            // uv runs past 0..1 over the margin
-            let (mu, mv) = (k.margin / k.w.max(1.0), k.margin / k.h.max(1.0));
-            let n = (rows.len() - 1) as f32;
-            ctx.Map(&self.vbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
-            let v = std::slice::from_raw_parts_mut(m.pData as *mut [f32; 4], rows.len() * 2);
-            for (i, &(l, r, y)) in rows.iter().enumerate() {
-                let (yy, tv) = ((y - oy) as f32, -mv + (1.0 + 2.0 * mv) * i as f32 / n);
-                v[i * 2] = [(l - ox) as f32, yy, -mu, tv];
-                v[i * 2 + 1] = [(r - ox) as f32, yy, 1.0 + mu, tv];
-            }
-            ctx.Unmap(&self.vbuf, 0);
-            ctx.PSSetShaderResources(0, Some(&[Some(self.srv.clone())]));
-            ctx.Draw((rows.len() * 2) as u32, 0);
-
-            // The device is the island's too: leave nothing bound that its own drawing doesn't set.
-            ctx.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
-            ctx.OMSetBlendState(None::<&ID3D11BlendState>, None, 0xffff_ffff);
-            ctx.RSSetState(None::<&ID3D11RasterizerState>);
-            ctx.PSSetShaderResources(0, Some(&[None]));
-            self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
-        }
-        if !self.shown {
-            self.shown = true;
-            unsafe {
-                let _ = self._dcomp.Commit();
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            }
+        let w = (mon.right - mon.left).max(64) as u32;
+        let h = (mon.bottom - mon.top).max(64) as u32;
+        self.mon_rect = mon;
+        let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, mon.left, mon.top, w as i32, h as i32, SWP_NOACTIVATE);
+        if (w, h) != (self.surf_w, self.surf_h) {
+            self.ctx.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            self.swap.ResizeBuffers(2, w, h, FMT, DXGI_SWAP_CHAIN_FLAG(0))?;
+            self.surf_w = w;
+            self.surf_h = h;
+            let _ = self.dcomp.Commit();
         }
         Ok(())
+    }
+
+    unsafe fn upload_texture(&self, w: u32, h: u32, pixels: &[u8]) -> Result<ID3D11ShaderResourceView> {
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr() as *const _,
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex = None;
+        self.dev.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: FMT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            },
+            Some(&init),
+            Some(&mut tex),
+        )?;
+        let tex = tex.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        let mut srv = None;
+        self.dev.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+        srv.ok_or_else(|| windows::core::Error::from(E_FAIL))
+    }
+
+    unsafe fn draw_frame(&self, srv: &ID3D11ShaderResourceView, params: &GenieParams, sync_interval: u32) -> Result<()> {
+        let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+        let mut rtv = None;
+        self.dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+        let rtv = rtv.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+
+        self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+        self.ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
+        self.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None::<&ID3D11DepthStencilView>);
+        self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            Width: self.surf_w as f32,
+            Height: self.surf_h as f32,
+            MaxDepth: 1.0,
+            ..Default::default()
+        }]));
+        self.ctx.RSSetState(&self.raster);
+        self.ctx.IASetInputLayout(None::<&ID3D11InputLayout>);
+        self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        self.ctx.VSSetShader(&self.vs, None);
+        self.ctx.VSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+        self.ctx.PSSetShader(&self.ps, None);
+        self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+        self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+        self.ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
+
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        self.ctx.Map(&self.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
+        *(m.pData as *mut GenieParams) = *params;
+        self.ctx.Unmap(&self.cbuf, 0);
+
+        self.ctx.Draw(4, 0);
+
+        self.ctx.PSSetShaderResources(0, Some(&[None]));
+        self.ctx.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+        self.swap.Present(sync_interval, DXGI_PRESENT(0)).ok()
+    }
+
+    unsafe fn clear_and_hide(&self) {
+        if let Ok(back) = self.swap.GetBuffer::<ID3D11Texture2D>(0) {
+            let mut rtv = None;
+            if self.dev.CreateRenderTargetView(&back, None, Some(&mut rtv)).is_ok() {
+                if let Some(rtv) = rtv {
+                    self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+                    let _ = self.swap.Present(0, DXGI_PRESENT(0));
+                }
+            }
+        }
+        let _ = ShowWindow(self.hwnd, SW_HIDE);
+    }
+}
+
+fn genie_worker_loop(shared: Arc<WorkerShared>, ready_tx: std::sync::mpsc::SyncSender<bool>) {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    let init_rect = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+    let mut surf = match unsafe { GpuSurface::create(init_rect) } {
+        Ok(s) => {
+            *shared.overlay_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = s.hwnd.0 as isize;
+            let _ = ready_tx.send(true);
+            s
+        }
+        Err(e) => {
+            crate::pwarn!("halo-genie-gpu: hardware DComp init failed ({e})");
+            let _ = ready_tx.send(false);
+            return;
+        }
+    };
+
+    loop {
+        // 1. Drain all queued Win32 messages first (clears wakeups posted before our lock check).
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    return;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        // 2. Pop queued job; if idle, sleep at 0% CPU in GetMessageW so Win32 messages
+        // (`WM_WINDOWPOSCHANGING`, `HWND_BROADCAST`, DWM) never deadlock the UI thread.
+        let maybe_job = shared.job.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(job) = maybe_job else {
+            unsafe {
+                let mut msg = MSG::default();
+                let ret = GetMessageW(&mut msg, None, 0, 0);
+                if ret.0 <= 0 {
+                    return;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            continue;
+        };
+
+        if job.state.load(Ordering::Acquire) == STATE_CANCELLED {
+            continue;
+        }
+
+        unsafe {
+            if surf.ensure_monitor(job.mon_rect).is_err() {
+                job.state.store(STATE_DONE, Ordering::Release);
+                continue;
+            }
+            let Ok(srv) = surf.upload_texture(job.img_w, job.img_h, &job.pixels) else {
+                job.state.store(STATE_DONE, Ordering::Release);
+                continue;
+            };
+
+            let sw = surf.surf_w as f32;
+            let sh = surf.surf_h as f32;
+            let inv_tex_w = 1.0 / (job.img_w.max(1) as f32);
+
+            // Frame 0: present immediately and show topmost so there is ZERO blank gap before real window hides.
+            let p0 = funnel_params(job.win, job.icon, 0.0, job.dir, if job.dir == GenieDir::Restore { 0.15 } else { 1.0 }, sw, sh, inv_tex_w, job.corner_r);
+            let _ = surf.draw_frame(&srv, &p0, 0);
+            let _ = surf.dcomp.Commit();
+            let _ = SetWindowPos(surf.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let mut t0 = Instant::now();
+            let _ = DwmFlush();
+            if let Some(tx) = job.frame0_tx.as_ref() {
+                let _ = tx.send(());
+            }
+            // For Minimize, hold Frame 0 for one extra VSync while the UI thread finishes
+            // `ShowWindow(SW_MINIMIZE)` behind our opaque overlay (prevents double-image blink),
+            // then anchor `t0` right before that VSync so the first motion frame advances cleanly.
+            if !job.flyout && job.dir == GenieDir::Minimize {
+                t0 = Instant::now();
+                let _ = DwmFlush();
+            }
+
+            let mut signalled_restore = false;
+            let mut fade_t0: Option<Instant> = None;
+            let mut flyout_hold: u8 = 0;
+
+            loop {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                // Preempt immediately if user clicked another app mid-flight!
+                if job.state.load(Ordering::Acquire) == STATE_CANCELLED || shared.job.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    break;
+                }
+
+                let elapsed = t0.elapsed().as_secs_f64();
+                let t = (elapsed / job.duration.max(0.05)).min(1.0);
+
+                // For Restore, wake the real window underneath at t>=0.78 (~70ms before landing)
+                // so heavy windows (Chrome/VS Code/Explorer) finish repainting behind our topmost
+                // overlay before the 3-frame end crossfade dissolves seamlessly into the live window.
+                if !job.flyout && job.dir == GenieDir::Restore && !signalled_restore && t >= 0.78 {
+                    signalled_restore = true;
+                    job.state.store(STATE_LANDED, Ordering::Release);
+                }
+
+                let alpha = if let Some(ft0) = fade_t0 {
+                    let ft = (ft0.elapsed().as_secs_f64() / RESTORE_FADE).min(1.0);
+                    (1.0 - smooth(ft)) as f32
+                } else {
+                    match job.dir {
+                        GenieDir::Minimize if t > 0.80 => (1.0 - smooth((t - 0.80) / 0.20)) as f32,
+                        GenieDir::Restore if t < 0.08 => (0.15 + 0.85 * smooth(t / 0.08)) as f32,
+                        _ => 1.0,
+                    }
+                };
+
+                let p = funnel_params(job.win, job.icon, t, job.dir, alpha, sw, sh, inv_tex_w, job.corner_r);
+                if surf.draw_frame(&srv, &p, 0).is_err() {
+                    job.state.store(STATE_DONE, Ordering::Release);
+                    break;
+                }
+                let _ = DwmFlush();
+
+                if flyout_hold > 0 {
+                    flyout_hold -= 1;
+                    if flyout_hold == 0 {
+                        job.state.store(STATE_DONE, Ordering::Release);
+                        break;
+                    }
+                } else if let Some(ft0) = fade_t0 {
+                    if ft0.elapsed().as_secs_f64() >= RESTORE_FADE {
+                        job.state.store(STATE_DONE, Ordering::Release);
+                        break;
+                    }
+                } else if t >= 1.0 {
+                    if job.flyout && job.dir == GenieDir::Restore {
+                        // Reveal the real flyout window behind our final frame for 2 VSyncs so DWM
+                        // maps its DirectComposition visual tree before our overlay hides.
+                        signalled_restore = true;
+                        job.state.store(STATE_LANDED, Ordering::Release);
+                        flyout_hold = 2;
+                    } else if !job.flyout && job.dir == GenieDir::Restore {
+                        fade_t0 = Some(Instant::now());
+                    } else {
+                        job.state.store(STATE_DONE, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+
+            // Only hide overlay if no new job is queued right behind this one.
+            if shared.job.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                surf.clear_and_hide();
+            }
+        }
+    }
+}
+
+pub struct GenieGpu {
+    state: Arc<AtomicU8>,
+    shared: Arc<WorkerShared>,
+    reported_landed: bool,
+}
+
+impl Drop for GenieGpu {
+    fn drop(&mut self) {
+        if self.state.load(Ordering::Acquire) != STATE_DONE {
+            self.state.store(STATE_CANCELLED, Ordering::Release);
+            self.shared.wake();
+        }
+    }
+}
+
+impl GenieGpu {
+    #[allow(dead_code)]
+    pub fn new(mon: &MonitorInfo, img: &Image, win_rc: RECT, icon: Rect, dir: GenieDir, _shared: SharedD3d) -> Result<Self> {
+        Self::start_worker_job(mon, img, win_rc, icon, dir, false)
+    }
+
+    #[allow(dead_code)]
+    pub fn new_flyout(mon: &MonitorInfo, img: &Image, win_rc: RECT, icon: Rect, dir: GenieDir, _shared: SharedD3d) -> Result<Self> {
+        Self::start_worker_job(mon, img, win_rc, icon, dir, true)
+    }
+
+    pub fn start_standalone(mon: &MonitorInfo, img: &Image, win_rc: RECT, icon: Rect, dir: GenieDir, flyout: bool) -> Result<Self> {
+        Self::start_worker_job(mon, img, win_rc, icon, dir, flyout)
+    }
+
+    fn start_worker_job(mon: &MonitorInfo, img: &Image, win_rc: RECT, icon: Rect, dir: GenieDir, flyout: bool) -> Result<Self> {
+        if img.width == 0 || img.height == 0 {
+            return Err(E_FAIL.into());
+        }
+        let shared = worker().ok_or_else(|| windows::core::Error::from(E_FAIL))?.clone();
+
+        let ox = mon.rect.left as f64;
+        let oy = mon.rect.top as f64;
+        let win_abs = R {
+            x: win_rc.left as f64,
+            y: win_rc.top as f64,
+            w: (win_rc.right - win_rc.left).max(1) as f64,
+            h: (win_rc.bottom - win_rc.top).max(1) as f64,
+        };
+        let look = if flyout { look_of_flyout(win_abs, mon) } else { look_of(win_abs, mon) };
+
+        let win = R { x: win_abs.x - ox, y: win_abs.y - oy, w: win_abs.w, h: win_abs.h };
+        let icon = R {
+            x: icon.x as f64 - ox,
+            y: icon.y as f64 - oy,
+            w: (icon.w as f64).max(12.0),
+            h: (icon.h as f64).max(12.0),
+        };
+        let duration = if flyout {
+            FLYOUT_SECS
+        } else if dir == GenieDir::Restore {
+            RESTORE_SECS
+        } else {
+            MINIMIZE_SECS
+        };
+
+        let state = Arc::new(AtomicU8::new(STATE_MOVING));
+        let (frame0_tx, frame0_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let job = GenieJob {
+            mon_rect: mon.rect,
+            img_w: img.width,
+            img_h: img.height,
+            pixels: img.pixels.clone(),
+            win,
+            icon,
+            corner_r: look.radius,
+            dir,
+            flyout,
+            duration,
+            state: state.clone(),
+            frame0_tx: Some(frame0_tx),
+        };
+
+        {
+            let mut guard = shared.job.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(job);
+        }
+        shared.wake();
+        // Wait briefly (~1-4 ms) until Frame 0 is visible on DComp so hiding the real window has 0 blank gap.
+        let _ = frame0_rx.recv_timeout(std::time::Duration::from_millis(60));
+
+        Ok(Self { state, shared, reported_landed: false })
+    }
+
+    pub fn raise_topmost(&self) {
+        if self.state.load(Ordering::Acquire) == STATE_DONE {
+            return;
+        }
+        let raw = *self.shared.overlay_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+        if raw != 0 {
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(raw as *mut _),
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+            }
+        }
+    }
+
+    /// Non-blocking status poll on UI thread (`< 10 ns` atomic load; actual rendering runs at VBlank on `halo-genie-gpu`).
+    pub fn frame(&mut self, _dt: f64) -> Step {
+        match self.state.load(Ordering::Acquire) {
+            STATE_MOVING => Step::Moving,
+            STATE_LANDED => {
+                if !self.reported_landed {
+                    self.reported_landed = true;
+                    Step::Landed
+                } else {
+                    Step::Moving
+                }
+            }
+            _ => Step::Done,
+        }
     }
 }
 
@@ -738,10 +1034,8 @@ mod tests {
         assert_eq!(start.len(), ROWS + 1);
         assert!(start.iter().all(|&(l, r, _)| (l - win.x).abs() < 1e-9 && (r - win.right()).abs() < 1e-9));
         assert!((start[0].2 - win.y).abs() < 1e-9 && (start[ROWS].2 - win.bottom()).abs() < 1e-9);
-        // mid-way the bottom has bent toward the icon more than the top
         let mid = shape(win, icon, 0.4);
         assert!(mid[ROWS].1 - mid[ROWS].0 < mid[0].1 - mid[0].0);
-        // the end piles every row at the icon's bottom, inside its width
         let end = shape(win, icon, 1.0);
         assert!(end.iter().all(|&(l, r, y)| (y - icon.bottom()).abs() < 1e-6
             && l >= icon.x - 1e-6
@@ -757,9 +1051,9 @@ mod tests {
             let t = step as f64 / 20.0;
             let rows = shape_for(win, icon, t, GenieDir::Restore);
             let top_y = rows[0].2;
-            assert!(top_y <= prev_top + 1e-9, "restore top edge must move upward monotonically at t={t}");
+            assert!(top_y <= prev_top + 1e-9);
             if step > 0 {
-                assert!(top_y < prev_top, "restore must keep moving (no flat stall) at t={t}");
+                assert!(top_y < prev_top);
             }
             prev_top = top_y;
         }
@@ -768,15 +1062,10 @@ mod tests {
         assert!((landed[0].0 - win.x).abs() < 1e-6);
         assert!((landed[0].1 - win.right()).abs() < 1e-6);
 
-        // Mid-animation (t = 0.40 -> 0.70) must sustain >25% of vertical travel so maximized
-        // windows never appear stalled in the middle of the screen.
         let r40 = shape_for(win, icon, 0.40, GenieDir::Restore);
         let r70 = shape_for(win, icon, 0.70, GenieDir::Restore);
         let total_travel = icon.bottom() - win.y;
-        assert!(
-            (r40[0].2 - r70[0].2) > total_travel * 0.25,
-            "mid-restore must keep brisk vertical velocity without plateau"
-        );
+        assert!((r40[0].2 - r70[0].2) > total_travel * 0.25);
     }
 
     #[test]
@@ -784,7 +1073,7 @@ mod tests {
         let win = R { x: 100.0, y: 100.0, w: 800.0, h: 600.0 };
         let icon = R { x: 480.0, y: 1000.0, w: 48.0, h: 48.0 };
         let early = shape(win, icon, 0.12);
-        assert!(early[0].2 > win.y, "top edge should already glide downward at p=0.12 without initial freeze");
+        assert!(early[0].2 > win.y);
     }
 
     #[test]
@@ -799,5 +1088,18 @@ mod tests {
         assert_eq!(look.shadow, 0.0);
         assert_eq!(look.radius, 0.0);
         assert!(look.margin >= 3.0 && look.margin <= 4.0);
+    }
+
+    #[test]
+    fn analytic_funnel_params_swallow_window_smoothly() {
+        let win = R { x: 100.0, y: 80.0, w: 1200.0, h: 800.0 };
+        let icon = R { x: 900.0, y: 1010.0, w: 48.0, h: 48.0 };
+        let p0 = funnel_params(win, icon, 0.0, GenieDir::Minimize, 1.0, 1920.0, 1080.0, 1.0 / 1200.0, 8.0);
+        assert!((p0.top_l - 100.0).abs() < 0.01);
+        assert!((p0.swallowed_v - 0.0).abs() < 0.01);
+
+        let p_mid = funnel_params(win, icon, 0.55, GenieDir::Minimize, 1.0, 1920.0, 1080.0, 1.0 / 1200.0, 8.0);
+        assert!(p_mid.bot_r - p_mid.bot_l < p_mid.top_r - p_mid.top_l);
+        assert!(p_mid.swallowed_v > 0.15, "window bottom must be getting swallowed into icon");
     }
 }

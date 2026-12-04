@@ -5,6 +5,7 @@ use crate::updates::UpdateLine;
 use halo_core::settings::Settings;
 use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+#[cfg(test)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -46,15 +47,16 @@ impl Tray {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuCmd {
-    ToggleSystemHistory,
-    TogglePronunciation,
+    ToggleDock,
+    ToggleDockHideTaskbar,
+    ToggleDesktopWidgets,
     ToggleSounds,
     TogglePinned,
     /// "Move island to the centre": back from where it was dragged.
     CentreIsland,
-    /// "Advanced settings…": the Settings window.
+    /// "Settings…": the Settings window.
     ShowSettings,
-    /// A line under Halo Pro: the Settings window on Halo Pro (the key).
+    /// "Halo Pro…" / "Activate Halo Pro…": Settings window on Halo Pro.
     ShowPro,
     /// "What's New": the island's About sheet with this version's lines.
     WhatsNew,
@@ -70,6 +72,7 @@ pub enum MenuCmd {
 
 pub enum MenuItem {
     Item { label: String, cmd: MenuCmd, checked: bool },
+    #[allow(dead_code)]
     Sub { label: String, items: Vec<MenuItem> },
     Separator,
 }
@@ -82,24 +85,17 @@ fn item(label: &str, cmd: MenuCmd, checked: bool) -> MenuItem {
 /// (`crate::updates::menu_line`).
 pub fn menu_items(s: &Settings, pinned: bool, recorder: bool, update: UpdateLine) -> Vec<MenuItem> {
     let mut items = vec![
-        item("Advanced settings…", MenuCmd::ShowSettings, false),
+        item("Settings…", MenuCmd::ShowSettings, false),
         MenuItem::Separator,
         item("Keep island open", MenuCmd::TogglePinned, pinned),
-        MenuItem::Separator,
-        item("Lyrics pronunciation (romaji, pinyin, Korean)", MenuCmd::TogglePronunciation, s.lyrics_pronunciation),
+        item("Bottom Dock", MenuCmd::ToggleDock, s.dock_enabled && s.pro),
+        item("Desktop Widgets", MenuCmd::ToggleDesktopWidgets, s.dock_widgets),
         item("Sounds", MenuCmd::ToggleSounds, s.sounds),
         MenuItem::Separator,
         item("What's New", MenuCmd::WhatsNew, false),
         // Which version and build this is, as the Mac menu says it.
         item(&crate::version::about_label(), MenuCmd::About, false),
-        // Halo Pro last: the way to its key, then what it unlocks, a line
-        // each. Plain items, not greyed ones: Windows hover-highlights a
-        // greyed item but keeps its grey text, which can't be read on the
-        // highlight (least of all in high contrast). Enabled, they take the
-        // menu's own text and selection colours in every theme and under
-        // the keyboard, and each opens Settings › Halo Pro.
-        MenuItem::Separator,
-        MenuItem::Sub { label: "Halo Pro".into(), items: pro_items(s.pro) },
+        item(if s.pro { "Halo Pro…" } else { "Activate Halo Pro…" }, MenuCmd::ShowPro, false),
         MenuItem::Separator,
         item(&format!("Quit {}", crate::version::APP_NAME), MenuCmd::Quit, false),
     ];
@@ -108,10 +104,10 @@ pub fn menu_items(s: &Settings, pinned: bool, recorder: bool, update: UpdateLine
         let at = items.iter().position(|i| matches!(i, MenuItem::Item { cmd: MenuCmd::TogglePinned, .. })).map_or(items.len(), |i| i + 1);
         items.insert(at, item("Move island to the centre", MenuCmd::CentreIsland, false));
     }
-    // Only while the System add-on is on, with Halo Pro: its page's history, under Sounds.
-    if s.system_on() && s.pro {
-        let at = items.iter().position(|i| matches!(i, MenuItem::Item { cmd: MenuCmd::ToggleSounds, .. })).unwrap_or(items.len());
-        items.insert(at, item("Keep System page history", MenuCmd::ToggleSystemHistory, s.system_history));
+    // Quick taskbar toggle right under Bottom Dock while Dock is active.
+    if s.dock_enabled && s.pro {
+        let at = items.iter().position(|i| matches!(i, MenuItem::Item { cmd: MenuCmd::ToggleDock, .. })).map_or(items.len(), |i| i + 1);
+        items.insert(at, item("Auto-hide Windows taskbar", MenuCmd::ToggleDockHideTaskbar, s.dock_hide_taskbar));
     }
     // Only once the separate recorder app is installed: until then the
     // island doesn't mention recording at all.
@@ -133,16 +129,8 @@ pub fn menu_items(s: &Settings, pinned: bool, recorder: bool, update: UpdateLine
     items
 }
 
-/// The Halo Pro submenu: Activate (or that it's on), a line, then what it
-/// unlocks; every item opens Settings › Halo Pro.
-fn pro_items(pro: bool) -> Vec<MenuItem> {
-    let head = if pro { "Halo Pro is on…" } else { "Activate Halo Pro…" };
-    let mut items = vec![item(head, MenuCmd::ShowPro, false), MenuItem::Separator];
-    items.extend(PRO_LINES.iter().map(|l| item(l, MenuCmd::ShowPro, false)));
-    items
-}
-
-/// What Halo Pro unlocks, one line each, as the menu's Halo Pro item says.
+/// What Halo Pro unlocks, one line each.
+#[allow(dead_code)]
 pub const PRO_LINES: [&str; 7] = [
     "Pro: all 5 widgets",
     "500 clipboard items",
@@ -264,29 +252,18 @@ mod tests {
         assert!(!crate::window::app_icon(true).is_invalid() && !crate::window::app_icon(false).is_invalid());
     }
 
-    /// Every Halo Pro line is a plain item that opens Settings › Halo Pro:
-    /// none greyed, so hover and keyboard focus keep the menu's own
-    /// readable colours (high contrast too).
     #[test]
-    fn halo_pros_lines_are_readable_items_that_open_its_settings() {
+    fn halo_pro_is_a_single_readable_item_that_opens_its_settings() {
         for pro in [false, true] {
             let items = menu_items(&Settings { pro, ..Settings::default() }, false, false, UpdateLine::None);
-            let Some(MenuItem::Sub { items, .. }) = items.into_iter().find(|i| matches!(i, MenuItem::Sub { label, .. } if label == "Halo Pro")) else {
-                panic!("no Halo Pro submenu");
-            };
-            let lines: Vec<(String, MenuCmd)> = items
-                .into_iter()
-                .filter_map(|i| match i {
-                    MenuItem::Item { label, cmd, checked } => {
-                        assert!(!checked);
-                        Some((label, cmd))
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(lines.len(), 1 + PRO_LINES.len());
-            assert_eq!(lines[0].0, if pro { "Halo Pro is on…" } else { "Activate Halo Pro…" });
-            assert!(lines.iter().all(|(_, cmd)| *cmd == MenuCmd::ShowPro));
+            let pro_item = items.into_iter().find_map(|i| match i {
+                MenuItem::Item { label, cmd: MenuCmd::ShowPro, checked } => {
+                    assert!(!checked);
+                    Some(label)
+                }
+                _ => None,
+            });
+            assert_eq!(pro_item.as_deref(), Some(if pro { "Halo Pro…" } else { "Activate Halo Pro…" }));
         }
     }
 
@@ -303,9 +280,9 @@ mod tests {
         let at = |cmd: MenuCmd| labels.iter().position(|l| l.1 == cmd);
         let about = at(MenuCmd::About).expect("no About line");
         assert!(labels[about].0.starts_with(&format!("About Halo Island {}", crate::version::VERSION)), "{}", labels[about].0);
-        // Right above Quit, under What's New.
-        assert_eq!(at(MenuCmd::Quit), Some(about + 1));
         assert_eq!(at(MenuCmd::WhatsNew), Some(about - 1));
+        assert_eq!(at(MenuCmd::ShowPro), Some(about + 1));
+        assert_eq!(at(MenuCmd::Quit), Some(about + 2));
     }
 
     #[test]
@@ -333,7 +310,7 @@ mod tests {
         };
         let items = cmds(UpdateLine::Check);
         let about = items.iter().position(|c| *c == MenuCmd::About).expect("no About line");
-        assert_eq!(&items[about..], &[MenuCmd::About, MenuCmd::CheckForUpdates, MenuCmd::Quit]);
+        assert_eq!(&items[about..], &[MenuCmd::About, MenuCmd::CheckForUpdates, MenuCmd::ShowPro, MenuCmd::Quit]);
         // Not while a version is on offer (its line comes first), nor with the checks off.
         assert!(!cmds(UpdateLine::Offer("0.2.5".into())).contains(&MenuCmd::CheckForUpdates));
         assert!(!cmds(UpdateLine::None).contains(&MenuCmd::CheckForUpdates));
@@ -357,17 +334,17 @@ mod tests {
     }
 
     #[test]
-    fn system_history_is_in_the_menu_only_while_system_is_on() {
-        let has = |s: &Settings| menu_items(s, false, false, UpdateLine::None).iter().position(|i| matches!(i, MenuItem::Item { cmd: MenuCmd::ToggleSystemHistory, .. }));
+    fn dock_hide_taskbar_shows_only_while_dock_is_on() {
+        let has = |s: &Settings| menu_items(s, false, false, UpdateLine::None).iter().position(|i| matches!(i, MenuItem::Item { cmd: MenuCmd::ToggleDockHideTaskbar, .. }));
         let mut s = Settings::default();
-        assert_eq!(has(&s), None, "System is off by default");
-        s.set_addon(halo_core::addons::SYSTEM.id, true);
-        assert_eq!(has(&s), None, "the long history is Halo Pro's");
+        s.dock_enabled = false;
+        assert_eq!(has(&s), None);
+        s.dock_enabled = true;
+        assert_eq!(has(&s), None, "Dock requires Halo Pro");
         s.pro = true;
-        let at = has(&s).expect("no System history item");
-        // Right above Sounds, where it always was.
+        let at = has(&s).expect("no Auto-hide Windows taskbar item");
         let items = menu_items(&s, false, false, UpdateLine::None);
-        assert!(matches!(&items[at + 1], MenuItem::Item { cmd: MenuCmd::ToggleSounds, .. }));
+        assert!(matches!(&items[at - 1], MenuItem::Item { cmd: MenuCmd::ToggleDock, .. }));
     }
 
     #[test]

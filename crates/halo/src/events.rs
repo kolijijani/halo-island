@@ -18,6 +18,7 @@ pub const WM_APP_FRAME: u32 = WM_APP + 2;
 pub const WM_APP_TRAY: u32 = WM_APP + 3;
 pub const WM_APP_APPBAR: u32 = WM_APP + 4;
 pub const WM_APP_DOCK_CLICK: u32 = WM_APP + 5;
+pub const WM_APP_DOCK_WIN_KEY: u32 = WM_APP + 6;
 
 /// An HWND that can cross threads (only used for PostMessage).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +54,7 @@ impl EventSink {
         }
     }
 
+    #[allow(dead_code)]
     pub fn hwnd(&self) -> SendHwnd {
         self.hwnd
     }
@@ -127,6 +129,8 @@ pub enum AppEvent {
     Bluetooth { name: String, connected: bool, battery: Option<u8>, audio: bool },
     /// Initial already-connected Bluetooth audio device discovered silently at startup.
     BluetoothSeed { name: String, battery: Option<u8> },
+    /// Snapshot of all connected Bluetooth devices reporting a battery level `(name, percent, kind)`.
+    BluetoothBatteries(Vec<(String, u8, u8)>),
     /// Wi-Fi joined, left or another network (`services::network`).
     Wifi(halo_core::popups::Wifi),
     /// A full-screen app took over (or left) the island's monitor. `true` is
@@ -200,7 +204,20 @@ pub enum AppEvent {
     /// Start with Windows is on (true) or off, read for the Settings page.
     Autostart(bool),
     /// Free-form log line from a service thread.
+    #[allow(dead_code)]
     Log(String),
     /// The Glass theme's screen copy has new pixels (or stopped).
     Backdrop,
+    /// Live progress line from 1-Click Device Cleaner.
+    CleanerStep(String),
+    /// 1-Click Device Cleaner finished with total freed bytes.
+    Cleaned(u64),
+    /// Background pre-sampled window thumbnail for zero-latency Dock Genie & hover preview.
+    DockWindowThumb { hwnd: isize, capture: (Image, [i32; 4]) },
+    WidgetOptimizeDone { freed_mb: u64 },
+    /// Folder chosen via native folder picker to pin to the Dock (`folder:<path>`).
+    DockPinFolder(String),
+    /// Live translation result `(translated_text, detected_source_lang)`.
+    Translated { req_id: u64, result: Result<(String, Option<String>), String> },
+    EmailDone { req_id: u64, result: Result<String, String> },
 }

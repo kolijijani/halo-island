@@ -334,6 +334,10 @@ pub enum Key {
     HudWifi,
     HudBrightness,
     HudMic,
+    HudAudioOutput,
+    HudNightLight,
+    HudPowerMode,
+    HudDnd,
     RememberPage,
     StartPage,
     ResetTabOrder,
@@ -347,6 +351,7 @@ pub enum Key {
     AutoBreaks,
     AutoFocus,
     PrayerSound,
+    PrayerVolume,
     PrayerCountdown,
     PrayerPause,
     PrayerFollow,
@@ -373,10 +378,10 @@ pub enum Key {
     DockShowDownloads,
     DockShowTray,
     DockWidgets,
-    DockWidgetPosition,
-    DockWidgetSlot(u8),
     DockWidgetReset,
+    #[allow(dead_code)]
     DockPinned(u8),
+    #[allow(dead_code)]
     DockResetPinned,
     WizardPreset(u8),
     WizardPrayer,
@@ -434,6 +439,10 @@ pub enum Block {
     WizardHeader(u8),
     /// Quick Setup usage tips ("Cara Guna").
     WizardTips,
+    /// Active desktop widgets list (`X / 10`) with quick remove.
+    WidgetActive,
+    /// Categorized visual preview gallery for desktop widgets (`2x2`, `4x2`).
+    WidgetGallery(halo_core::settings::DesktopWidgetSize),
     /// Quick Setup navigation bar (Back / Next / Finish).
     WizardFooter(u8),
 }
@@ -459,6 +468,10 @@ fn preview_hud(key: Key) -> Option<crate::state::HudKind> {
         Key::HudWifi => HudKind::Wifi { connected: true, ssid: Some("Home Wi-Fi".into()), internet: true },
         Key::HudBrightness => HudKind::Brightness { level: 0.72 },
         Key::HudMic => HudKind::Mic { muted: true },
+        Key::HudAudioOutput => HudKind::AudioOutput { name: "Speakers (Realtek)".into() },
+        Key::HudNightLight => HudKind::NightLight { on: true },
+        Key::HudPowerMode => HudKind::PowerMode { label: "Battery Saver".into() },
+        Key::HudDnd => HudKind::Dnd { on: true },
         _ => return None,
     })
 }
@@ -594,6 +607,7 @@ fn news_name(setting: &str) -> String {
     halo_core::news::preset_index(setting).map_or_else(|| "Your own feed".to_string(), |i| halo_core::news::PRESETS[i].0.to_string())
 }
 
+#[allow(dead_code)]
 fn dock_pinned_label(spec: &str) -> String {
     const APPS_PREFIX: &str = "shell:AppsFolder\\";
     let s = spec.trim();
@@ -734,6 +748,12 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
             if st.widgets_on() {
                 blocks.extend(halo_free(s));
             }
+            if s.pro {
+                blocks.push(Block::Group(
+                    Some("Between PCs"),
+                    vec![switch(Key::CloudSync, "Cloud sync", Some("Settings and data through OneDrive; off any time"), s.cloud_sync)],
+                ));
+            }
             blocks
         }
         Section::Appearance => {
@@ -745,7 +765,18 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
             if cfg!(windows) {
                 rest.push(switch(Key::Mascot, "Halo Mascot", Some("Halo's eyes rest in place of the clock"), s.mascot));
             }
-            vec![Block::NotchTypes, Block::Themes, Block::Group(None, rest)]
+            let mut blocks = vec![Block::NotchTypes, Block::Themes, Block::Group(None, rest)];
+            if s.pro {
+                let c = s.custom_look.unwrap_or_default();
+                let mut look = vec![switch(Key::CustomLook, "Theme builder", Some("Classic in your own colours"), s.custom_look.is_some())];
+                if s.custom_look.is_some() {
+                    look.push(item(Key::LookColours, "Colours", Some("Ground and ink"), Ctl::Stepper(format!("{}", halo_core::halo::SWATCHES.iter().position(|w| *w == (c.ground, c.ink)).map_or(0, |i| i + 1)))));
+                    look.push(item(Key::LookRadius, "Corners", None, Ctl::Stepper(format!("{:.0}", c.radius))));
+                    look.push(item(Key::LookGlass, "Glass", Some("How much of the screen shows through"), Ctl::Stepper(format!("{:.0} %", c.glass * 100.0))));
+                }
+                blocks.push(Block::Group(Some("Premium theme"), look));
+            }
+            blocks
         }
         Section::Island => {
             // The Mac's island goes where the notch is; the game readout is Windows'.
@@ -884,92 +915,28 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
             ]
         }
         Section::Widgets => {
-            #[cfg(windows)]
-            let widget_labels: Vec<&'static str> = crate::dock_widgets::WIDGET_CATALOG
-                .iter()
-                .map(|(_, lbl)| *lbl)
-                .collect();
-            #[cfg(not(windows))]
-            let widget_labels: Vec<&'static str> = vec!["Analog Clock", "Calendar & Date", "Battery", "System", "Disabled (Hidden)"];
-
-            let slot_choice = |idx: usize| -> Option<usize> {
-                let id = s.dock_widget_items.get(idx).map(String::as_str).unwrap_or(match idx {
-                    0 => "clock",
-                    1 => "date",
-                    2 => "battery",
-                    3 => "system",
-                    _ => "none",
-                });
-                #[cfg(windows)]
-                {
-                    Some(crate::dock_widgets::widget_catalog_index(id))
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = id;
-                    Some(0)
-                }
-            };
-            let pos_idx = match s.dock_widget_position.as_str() {
-                "top-right" => Some(0),
-                "top-left" => Some(1),
-                "bottom-right" => Some(2),
-                "bottom-left" => Some(3),
-                _ => None,
-            };
+            use halo_core::settings::DesktopWidgetSize;
             vec![
                 Block::Group(
-                    Some("Desktop widgets (2×2)"),
+                    Some("Desktop widgets"),
                     vec![
                         switch(
                             Key::DockWidgets,
                             "Enable Desktop Widgets",
-                            Some("2×2 Liquid Glass tiles sitting on your desktop wallpaper — drag any tile to move"),
+                            Some("Independent Liquid Glass widgets on desktop — snap to grid (max 10)"),
                             s.dock_widgets,
                         ),
                         item(
-                            Key::DockWidgetPosition,
-                            "Screen corner",
-                            Some("Snap the 2×2 widget grid to a corner (or drag freely on the desktop)"),
-                            Ctl::Choice(vec!["Top Right", "Top Left", "Bottom Right", "Bottom Left"], pos_idx),
-                        ),
-                    ],
-                ),
-                Block::Group(
-                    Some("Customize 2×2 tiles"),
-                    vec![
-                        item(
-                            Key::DockWidgetSlot(0),
-                            "Top Left tile",
-                            Some("Choose any Halo Island widget or disable this slot"),
-                            Ctl::Choice(widget_labels.clone(), slot_choice(0)),
-                        ),
-                        item(
-                            Key::DockWidgetSlot(1),
-                            "Top Right tile",
-                            Some("Choose any Halo Island widget or disable this slot"),
-                            Ctl::Choice(widget_labels.clone(), slot_choice(1)),
-                        ),
-                        item(
-                            Key::DockWidgetSlot(2),
-                            "Bottom Left tile",
-                            Some("Choose any Halo Island widget or disable this slot"),
-                            Ctl::Choice(widget_labels.clone(), slot_choice(2)),
-                        ),
-                        item(
-                            Key::DockWidgetSlot(3),
-                            "Bottom Right tile",
-                            Some("Choose any Halo Island widget or disable this slot"),
-                            Ctl::Choice(widget_labels, slot_choice(3)),
-                        ),
-                        item(
                             Key::DockWidgetReset,
-                            "Reset layout",
-                            Some("Restore default Clock, Calendar, Battery and System tiles"),
+                            "Reset default widgets",
+                            Some("Restore default Clock, Calendar, Battery and System widgets"),
                             Ctl::Button("Reset"),
                         ),
                     ],
                 ),
+                Block::WidgetActive,
+                Block::WidgetGallery(DesktopWidgetSize::Small2x2),
+                Block::WidgetGallery(DesktopWidgetSize::Wide4x2),
             ]
         }
         Section::Music => vec![
@@ -993,6 +960,10 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
                 switch(Key::HudCaps, "Caps Lock", Some("When it turns on or off"), s.hud_caps),
                 switch(Key::HudWifi, "Wi-Fi", Some("When you join or leave a network"), s.hud_wifi),
                 switch(Key::HudMic, "Microphone", Some("When your microphone is muted or unmuted"), s.hud_mic),
+                switch(Key::HudAudioOutput, "Audio output", Some("When the playback device switches"), s.hud_audio_output),
+                switch(Key::HudNightLight, "Night Light", Some("When Night Light turns on or off"), s.hud_night_light),
+                switch(Key::HudPowerMode, "Power mode", Some("When Battery Saver or power mode changes"), s.hud_power_mode),
+                switch(Key::HudDnd, "Do Not Disturb", Some("When Do Not Disturb turns on or off"), s.hud_dnd),
             ],
         )],
         Section::Tabs => {
@@ -1068,6 +1039,7 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
                     Some("When it's time"),
                     vec![
                         item(Key::PrayerSound, "Sound", Some(sound_line.as_str()), Ctl::Choice(names(&SOUNDS), chosen(&SOUNDS, p.sound))),
+                        item(Key::PrayerVolume, "Azan & Tone volume", Some("Loudness of the adzan and prayer tone"), Ctl::Stepper(format!("{}%", (p.volume.clamp(0.0, 1.0) * 100.0).round() as u32))),
                         switch(Key::PrayerPause, "Pause music for the adzan", None, p.pause_music),
                         item(Key::PrayerCountdown, "Countdown before each prayer", Some("On the closed island"), Ctl::Stepper(countdown)),
                     ],
@@ -1102,26 +1074,7 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
             ]
         }
         Section::HaloPro => {
-            let mut blocks = vec![Block::ProKey];
-            if s.pro {
-                let c = s.custom_look.unwrap_or_default();
-                let mut look = vec![switch(Key::CustomLook, "Theme builder", Some("Classic in your own colours"), s.custom_look.is_some())];
-                if s.custom_look.is_some() {
-                    look.push(item(Key::LookColours, "Colours", Some("Ground and ink"), Ctl::Stepper(format!("{}", halo_core::halo::SWATCHES.iter().position(|w| *w == (c.ground, c.ink)).map_or(0, |i| i + 1)))));
-                    look.push(item(Key::LookRadius, "Corners", None, Ctl::Stepper(format!("{:.0}", c.radius))));
-                    look.push(item(Key::LookGlass, "Glass", Some("How much of the screen shows through"), Ctl::Stepper(format!("{:.0} %", c.glass * 100.0))));
-                }
-                blocks.push(Block::Group(Some("Premium theme"), look));
-                blocks.push(Block::Group(
-                    Some("Between PCs"),
-                    vec![switch(Key::CloudSync, "Cloud sync", Some("Settings and data through OneDrive; off any time"), s.cloud_sync)],
-                ));
-                blocks.push(Block::Note("Also on: game overlay, System's long history, 500-item clipboard with search, all 5 widgets."));
-            } else {
-                blocks.push(Block::Note("Pro: game overlay, System history + watts, Phone Drop anywhere, 500-item clipboard,"));
-                blocks.push(Block::Note("all 5 widgets (adds world clock, moon, countdown), theme builder, cloud sync."));
-            }
-            blocks
+            vec![Block::ProKey]
         }
         Section::About => vec![
             Block::Version,
@@ -1161,8 +1114,13 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::General, "Clipboard", Key::Clips),
     (Section::General, "Widget slots", Key::Widget(0)),
     (Section::General, "Add a widget", Key::AddWidget),
+    (Section::General, "Cloud sync", Key::CloudSync),
     (Section::Appearance, "Idle look", Key::IdleLook),
     (Section::Appearance, "Halo Mascot", Key::Mascot),
+    (Section::Appearance, "Theme builder", Key::CustomLook),
+    (Section::Appearance, "Colours", Key::LookColours),
+    (Section::Appearance, "Corners", Key::LookRadius),
+    (Section::Appearance, "Glass", Key::LookGlass),
     (Section::Island, "Opens after", Key::HoverDelay),
     (Section::Island, "Closes", Key::CloseDelay),
     (Section::Island, "Width when open", Key::Width),
@@ -1183,12 +1141,7 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::Dock, "Downloads stack", Key::DockShowDownloads),
     (Section::Dock, "System tray & Control Center", Key::DockShowTray),
     (Section::Widgets, "Enable Desktop Widgets", Key::DockWidgets),
-    (Section::Widgets, "Screen corner", Key::DockWidgetPosition),
-    (Section::Widgets, "Top Left tile", Key::DockWidgetSlot(0)),
-    (Section::Widgets, "Top Right tile", Key::DockWidgetSlot(1)),
-    (Section::Widgets, "Bottom Left tile", Key::DockWidgetSlot(2)),
-    (Section::Widgets, "Bottom Right tile", Key::DockWidgetSlot(3)),
-    (Section::Widgets, "Reset layout", Key::DockWidgetReset),
+    (Section::Widgets, "Reset default widgets", Key::DockWidgetReset),
     (Section::Music, "Synced lyrics", Key::Lyrics),
     (Section::Music, "Lyrics pronunciation", Key::Pronunciation),
     (Section::Music, "Timing", Key::LyricsOffset),
@@ -1200,6 +1153,10 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::Popups, "Caps Lock", Key::HudCaps),
     (Section::Popups, "Wi-Fi", Key::HudWifi),
     (Section::Popups, "Microphone", Key::HudMic),
+    (Section::Popups, "Audio output", Key::HudAudioOutput),
+    (Section::Popups, "Night Light", Key::HudNightLight),
+    (Section::Popups, "Power mode", Key::HudPowerMode),
+    (Section::Popups, "Do Not Disturb", Key::HudDnd),
     (Section::Tabs, "Open where you left off", Key::RememberPage),
     (Section::Tabs, "Opens on", Key::StartPage),
     (Section::Tabs, "Music", Key::Tab(PageKind::Media)),
@@ -1216,6 +1173,8 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::Tabs, "Prayer", Key::Tab(PageKind::Prayer)),
     (Section::Tabs, "Stocks", Key::Tab(PageKind::Stocks)),
     (Section::Tabs, "Caffeine", Key::Tab(PageKind::Caffeine)),
+    (Section::Tabs, "Translate", Key::Tab(PageKind::Translate)),
+    (Section::Tabs, "Email", Key::Tab(PageKind::Email)),
     (Section::Tabs, "Downloads", Key::Tab(PageKind::Downloads)),
     (Section::Tabs, "Notifications", Key::Tab(PageKind::Notifications)),
     (Section::Tabs, "Reset to default", Key::ResetTabOrder),
@@ -1227,6 +1186,7 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::Focus, "Focus sessions", Key::AutoFocus),
     (Section::Prayer, "Follow", Key::PrayerCalendar),
     (Section::Prayer, "Sound", Key::PrayerSound),
+    (Section::Prayer, "Azan & Tone volume", Key::PrayerVolume),
     (Section::Prayer, "Pause music for the adzan", Key::PrayerPause),
     (Section::Prayer, "Countdown before each prayer", Key::PrayerCountdown),
     (Section::Prayer, "Follow my location", Key::PrayerFollow),
@@ -1237,11 +1197,6 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::Caffeine, "Day limit", Key::CaffeineDayLimit),
     (Section::Ai, "Heads-up notices", Key::AiNotices),
     (Section::Ai, "Close to the limit at", Key::AiNear),
-    (Section::HaloPro, "Theme builder", Key::CustomLook),
-    (Section::HaloPro, "Colours", Key::LookColours),
-    (Section::HaloPro, "Corners", Key::LookRadius),
-    (Section::HaloPro, "Glass", Key::LookGlass),
-    (Section::HaloPro, "Cloud sync", Key::CloudSync),
     (Section::About, "What's new", Key::ReleaseNotes),
     (Section::About, "Lyrics", Key::LyricsCredit),
     (Section::About, "Data folder", Key::DataFolder),
@@ -1441,54 +1396,9 @@ pub fn apply(st: &mut AppState, key: Key, act: Act) {
         Key::DockShowDownloads => s.dock_show_downloads = !s.dock_show_downloads,
         Key::DockShowTray => s.dock_show_tray = !s.dock_show_tray,
         Key::DockWidgets => s.dock_widgets = !s.dock_widgets,
-        Key::DockWidgetPosition => match act {
-            Act::Pick(0) => {
-                s.dock_widget_position = "top-right".into();
-                s.dock_widget_offset = None;
-            }
-            Act::Pick(1) => {
-                s.dock_widget_position = "top-left".into();
-                s.dock_widget_offset = None;
-            }
-            Act::Pick(2) => {
-                s.dock_widget_position = "bottom-right".into();
-                s.dock_widget_offset = None;
-            }
-            Act::Pick(3) => {
-                s.dock_widget_position = "bottom-left".into();
-                s.dock_widget_offset = None;
-            }
-            _ => return,
-        },
-        Key::DockWidgetSlot(slot) => {
-            #[cfg(windows)]
-            if let Act::Pick(choice) = act {
-                if let Some(&(id, _)) = crate::dock_widgets::WIDGET_CATALOG.get(choice) {
-                    let slot = slot as usize;
-                    let defaults = ["clock", "date", "battery", "system"];
-                    while s.dock_widget_items.len() < 4 {
-                        let i = s.dock_widget_items.len();
-                        s.dock_widget_items.push(defaults[i].into());
-                    }
-                    if slot < s.dock_widget_items.len() {
-                        s.dock_widget_items[slot] = id.into();
-                    }
-                } else {
-                    return;
-                }
-            } else {
-                return;
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = slot;
-                return;
-            }
-        }
         Key::DockWidgetReset => {
-            s.dock_widget_items = vec!["clock".into(), "date".into(), "battery".into(), "system".into()];
-            s.dock_widget_position = "top-right".into();
-            s.dock_widget_offset = None;
+            s.desktop_widgets.clear();
+            s.dock_widgets = true;
         }
         Key::DockPinned(i) => {
             if !s.dock_pinned.is_empty() {
@@ -1551,6 +1461,10 @@ pub fn apply(st: &mut AppState, key: Key, act: Act) {
         Key::HudCaps => s.hud_caps = !s.hud_caps,
         Key::HudWifi => s.hud_wifi = !s.hud_wifi,
         Key::HudMic => s.hud_mic = !s.hud_mic,
+        Key::HudAudioOutput => s.hud_audio_output = !s.hud_audio_output,
+        Key::HudNightLight => s.hud_night_light = !s.hud_night_light,
+        Key::HudPowerMode => s.hud_power_mode = !s.hud_power_mode,
+        Key::HudDnd => s.hud_dnd = !s.hud_dnd,
         Key::ResetTabOrder => s.tab_order.clear(),
         Key::RememberPage => s.remember_page = !s.remember_page,
         Key::StartPage => {
@@ -1598,6 +1512,10 @@ pub fn apply(st: &mut AppState, key: Key, act: Act) {
             Act::Pick(i) if i < SOUNDS.len() => s.prayer.sound = SOUNDS[i].0,
             _ => return,
         },
+        Key::PrayerVolume => {
+            let pct = ((s.prayer.volume.clamp(0.0, 1.0) * 100.0).round() as i32 + step * 10).clamp(0, 100);
+            s.prayer.volume = pct as f32 / 100.0;
+        }
         Key::PrayerCountdown => s.prayer.remind_before_min = step_min(s.prayer.remind_before_min, step, 0, 60),
         Key::PrayerPause => s.prayer.pause_music = !s.prayer.pause_music,
         Key::PrayerFollow => s.prayer.follow_location = !s.prayer.follow_location,
@@ -2315,6 +2233,8 @@ fn block_h(st: &AppState, b: &Block) -> f32 {
         Block::ProKey => pro_key_h(st),
         Block::WizardHeader(_) => 68.0,
         Block::WizardTips => GROUP_TITLE_H + 3.0 * ROW_H_SUB + 30.0,
+        Block::WidgetActive => widget_active_h(st),
+        Block::WidgetGallery(size) => widget_gallery_h(*size),
         Block::WizardFooter(_) => 44.0,
     }
 }
@@ -2373,6 +2293,8 @@ fn draw_block(ui: &mut Ui, st: &mut AppState, b: &Block, bi: usize, at: Rect, vi
         }
         Block::WizardHeader(step) => nav = draw_wizard_header(ui, st, *step, r, view, sf),
         Block::WizardTips => draw_wizard_tips(ui, r, sf),
+        Block::WidgetActive => draw_widget_active(ui, st, r, view, sf),
+        Block::WidgetGallery(size) => draw_widget_gallery(ui, st, *size, r, view, sf),
         Block::WizardFooter(step) => nav = draw_wizard_footer(ui, st, *step, r, view),
     }
     (next, nav)
@@ -2498,56 +2420,78 @@ fn draw_pro_key(ui: &mut Ui, st: &mut AppState, r: Rect, view: Rect) {
     };
     let badge = state.badge();
     let badge_st = TextStyle::caption().weight(Weight::Bold);
-    let bw = ui.c.measure(badge, &badge_st, 300.0).0.ceil() + 16.0;
-    ui.c.text("Halo Pro", Rect::new(r.x, r.y, r.w, 22.0), &TextStyle::headline());
-    let hx = r.x + ui.c.measure("Halo Pro", &TextStyle::headline(), 300.0).0.ceil() + 10.0;
-    let br = Rect::new(hx, r.y + 2.0, bw, 18.0);
-    ui.c.fill_rrect(br, 9.0, fill);
-    ui.c.text(badge, br, &badge_st.color(ink).center());
-    ui.c.text(state.line(), Rect::new(r.x, r.y + 22.0, r.w, 17.0), &TextStyle::footnote().color(palette::TEXT_DIM));
+    let bw = ui.c.measure(badge, &badge_st, 300.0).0.ceil() + 18.0;
+    let px = 1.0 / ui.c.scale().max(0.5);
 
-    // What the license says: a line each, label on the left.
+    // Header: tinted icon badge + title/status on the left, status pill on the right.
+    let icon_r = Rect::new(r.x, r.y + 3.0, 32.0, 32.0);
+    let icon_tint = match state {
+        State::Trial => palette::ORANGE,
+        State::Key | State::Licensed => palette::YELLOW,
+        State::Expired | State::Revoked => palette::RED,
+        State::Free | State::NoServer => palette::TEXT_DIM,
+    };
+    ui.c.fill_rrect(icon_r, 8.0, icon_tint.with_alpha(0.16));
+    ui.c.stroke_rrect(icon_r, 8.0, icon_tint.with_alpha(0.32), 1.0);
+    ui.c.icon(Icon::Lock, icon_r.inset(8.0, 8.0), icon_tint);
+
+    let tx = icon_r.right() + 12.0;
+    let tw = (r.right() - bw - 10.0 - tx).max(40.0);
+    ui.c.text("Halo Pro License", Rect::new(tx, r.y, tw, 20.0), &TextStyle::headline());
+    ui.c.text(state.line(), Rect::new(tx, r.y + 20.0, tw, 17.0), &TextStyle::footnote().color(palette::TEXT_DIM));
+
+    let br = Rect::new(r.right() - bw, r.y + 8.0, bw, 20.0);
+    ui.c.fill_rrect(br, 10.0, fill);
+    ui.c.text(badge, br, &badge_st.color(ink).center());
+
+    // Hairline divider between header and details.
+    ui.c.fill_rect(Rect::new(r.x, r.y + 46.0, r.w, px), RULE);
+
+    // What the license says: clean key-value grid, label on the left.
     let offset = halo_core::halo_account::offset_minutes(&st.local, st.unix) as i64 * 60;
     let mut rows: Vec<(&str, String)> = Vec::new();
     match (&grant, state) {
         (Some(g), _) => {
             rows.push(("Plan", if g.kind == "trial" { "Trial Pro".into() } else { "Halo Pro".into() }));
-            rows.push(("Ends", match g.exp {
+            rows.push(("Expires", match g.exp {
                 Some(e) => format!("{} \u{b7} {}", license::countdown(Some(e), st.unix), license::end_date(e, offset)),
-                None => "No end (permanent)".into(),
+                None => "Never (Lifetime)".into(),
             }));
-            rows.push(("Started", license::end_date(g.iat, offset)));
-            rows.push(("License", format!("{}\u{2026}", g.lic.chars().take(8).collect::<String>())));
+            rows.push(("Activated", license::end_date(g.iat, offset)));
+            rows.push(("License ID", format!("{}\u{2026}", g.lic.chars().take(8).collect::<String>())));
         }
         (None, State::Key) => {
-            rows.push(("Plan", "Halo Pro, built-in key".into()));
-            rows.push(("Ends", "No end (permanent)".into()));
+            rows.push(("Plan", "Halo Pro (Built-in Key)".into()));
+            rows.push(("Expires", "Never (Lifetime)".into()));
             rows.push(("Key", "HALO-\u{2022}\u{2022}\u{2022}\u{2022}-\u{2022}\u{2022}\u{2022}\u{2022}".into()));
         }
         _ => {}
     }
-    let device = st.ui.license_device.as_deref().map(license::short_device).unwrap_or_else(|| "not made yet".into());
-    rows.push(("This PC", format!("{device} \u{b7} {}", if grant.is_some() { "this license's seat is here" } else { "a code takes this PC's seat when activated" })));
-    rows.push(("Seats", if grant.is_some() { "1 PC at a time: this one".into() } else { "1 PC at a time per code".into() }));
+    let device = st.ui.license_device.as_deref().map(license::short_device).unwrap_or_else(|| "Not generated yet".into());
+    rows.push(("This PC", device));
+    rows.push(("Seat Limit", if grant.is_some() { "1 active PC (this device)".into() } else { "1 active PC per license".into() }));
     let label_st = TextStyle::footnote().color(palette::TEXT_DIM);
     let value_st = TextStyle::footnote().weight(Weight::Semibold).tabular();
-    let mut y = r.y + 46.0;
+    let mut y = r.y + 56.0;
     for (label, value) in &rows {
-        let mut vw = (r.w - 90.0).max(0.0);
+        let mut vw = (r.w - 96.0).max(0.0);
         // This PC's id, whole, for whoever looks it up in the license portal.
         if let Some(hash) = st.ui.license_device.clone().filter(|_| *label == "This PC") {
             let cw = ui.pill_width("Copy ID", false, true);
-            let cr = Rect::new(r.right() - cw, y - 2.0, cw, PILL_SMALL);
+            let cr = Rect::new(r.right() - cw, y - 3.0, cw, PILL_SMALL);
             if ui.pill(wid("settingswin.pro.copy"), cr, "Copy ID", None, PillStyle::Utility).clicked && visible(cr, view).is_some() {
                 st.cmd(Command::ClipBack(hash));
             }
-            vw = (cr.x - 8.0 - r.x - 90.0).max(0.0);
+            vw = (cr.x - 8.0 - r.x - 96.0).max(0.0);
         }
-        ui.c.text(label, Rect::new(r.x, y, 90.0, 17.0), &label_st);
-        ui.c.text(value, Rect::new(r.x + 90.0, y, vw, 17.0), &value_st);
+        ui.c.text(label, Rect::new(r.x, y, 96.0, 18.0), &label_st);
+        ui.c.text(value, Rect::new(r.x + 96.0, y, vw, 18.0), &value_st);
         y += PRO_ROW_H;
     }
-    y += 6.0;
+
+    // Hairline divider before key input / action bar.
+    ui.c.fill_rect(Rect::new(r.x, y + 4.0, r.w, px), RULE);
+    y += 16.0;
 
     // The key field and Activate, or Deactivate.
     let label = if pro { "Deactivate" } else { "Activate" };
@@ -2555,8 +2499,8 @@ fn draw_pro_key(ui: &mut Ui, st: &mut AppState, r: Rect, view: Rect) {
     let field = Rect::new(r.x, y, (r.w - bw - PILL_GAP).max(0.0), PILL_SMALL + 4.0);
     let mut buf = std::mem::take(&mut st.ui.pro_key_input);
     let resp = if pro {
-        let what = if grant.is_some() { "Deactivate removes the license from this PC. Its code activates it again, here or on another PC." } else { "Deactivate removes the key from this PC; type it again to come back." };
-        ui.c.text(what, field.inset(2.0, 0.0), &TextStyle::footnote().color(palette::TEXT_DIM));
+        let what = if grant.is_some() { "Deactivate releases this PC's seat so the code can be used elsewhere." } else { "Deactivate removes the key from this PC." };
+        ui.c.text(what, Rect::new(field.x, field.y + 4.0, field.w, field.h), &TextStyle::footnote().color(palette::TEXT_DIM));
         Default::default()
     } else {
         ui.text_input(wid("settingswin.pro.key"), field, &mut buf, "HALO-XXXXX-XXXXX-XXXXX-XXXXX", 64)
@@ -2605,7 +2549,7 @@ fn draw_pro_key(ui: &mut Ui, st: &mut AppState, r: Rect, view: Rect) {
 }
 
 /// One line of the Halo Pro page's license details (room for Copy ID's pill).
-const PRO_ROW_H: f32 = 24.0;
+const PRO_ROW_H: f32 = 26.0;
 
 /// How tall the Halo Pro page's top block is: its head, a line per detail,
 /// the field and its message.
@@ -2613,7 +2557,7 @@ fn pro_key_h(st: &AppState) -> f32 {
     let grant = st.ui.license.as_ref().is_some_and(|l| l.is_ok());
     let key = !st.settings.pro_key.is_empty() && halo_core::license::valid(&st.settings.pro_key);
     let details = if grant { 4 } else if key { 3 } else { 0 } + 2;
-    28.0 + 46.0 + details as f32 * PRO_ROW_H + 6.0 + PILL_SMALL + 30.0
+    28.0 + 56.0 + details as f32 * PRO_ROW_H + 16.0 + PILL_SMALL + 30.0
 }
 
 /// A license server's code: HALO- and four groups of five (no 0, 1, I, L, O).
@@ -3177,6 +3121,161 @@ fn draw_picker_card(
 }
 
 /// Independent notch type picker (Notch / Pill) with live preview of the current theme.
+const WIDGET_CARD_H: f32 = 132.0;
+const WIDGET_CARD_GAP: f32 = 10.0;
+const WIDGET_ACTIVE_ROW_H: f32 = 38.0;
+
+fn widget_active_h(st: &AppState) -> f32 {
+    let n = st.settings.desktop_widgets.len();
+    let body = if n == 0 { 42.0 } else { n as f32 * WIDGET_ACTIVE_ROW_H };
+    GROUP_TITLE_H + body
+}
+
+fn widget_gallery_h(size: halo_core::settings::DesktopWidgetSize) -> f32 {
+    #[cfg(windows)]
+    let count = crate::dock_widgets::widgets_for_size(size).len();
+    #[cfg(not(windows))]
+    let count = {
+        let _ = size;
+        0usize
+    };
+    let rows = count.div_ceil(2).max(1);
+    GROUP_TITLE_H + rows as f32 * WIDGET_CARD_H + rows.saturating_sub(1) as f32 * WIDGET_CARD_GAP
+}
+
+fn draw_widget_active(ui: &mut Ui, st: &mut AppState, r: Rect, view: Rect, sf: &Surfaces) {
+    let count = st.settings.desktop_widgets.len();
+    let cap = halo_core::settings::MAX_DESKTOP_WIDGETS;
+    let title = format!("Active on desktop ({count} / {cap})");
+    ui.c.text(&title, Rect::new(r.x + 2.0, r.y, r.w, GROUP_TITLE_H - 6.0), &TextStyle::footnote().weight(Weight::Semibold).color(palette::TEXT_DIM));
+    let card = Rect::new(r.x, r.y + GROUP_TITLE_H, r.w, (r.h - GROUP_TITLE_H).max(0.0));
+    fill_group(ui, card, sf.group);
+
+    if count == 0 {
+        ui.c.text(
+            "No widgets on desktop yet — pick a size category below to add one.",
+            card.inset(ROW_PAD, 0.0),
+            &TextStyle::footnote().color(palette::TEXT_FAINT),
+        );
+        return;
+    }
+
+    let px = 1.0 / ui.c.scale().max(0.5);
+    let mut remove_idx: Option<usize> = None;
+    for (i, w) in st.settings.desktop_widgets.iter().enumerate() {
+        let row = Rect::new(card.x, card.y + i as f32 * WIDGET_ACTIVE_ROW_H, card.w, WIDGET_ACTIVE_ROW_H);
+        if i > 0 {
+            ui.c.fill_rect(Rect::new(row.x + ROW_PAD, row.y, row.w - ROW_PAD, px), RULE);
+        }
+        #[cfg(windows)]
+        let label = crate::dock_widgets::WIDGET_GALLERY
+            .iter()
+            .find(|e| e.id == w.kind && e.size == w.size)
+            .map(|e| e.name)
+            .unwrap_or_else(|| crate::dock_widgets::widget_catalog_label(&w.kind));
+        #[cfg(not(windows))]
+        let label = w.kind.as_str();
+
+        // Size badge
+        let badge = Rect::new(row.x + ROW_PAD, row.y + (row.h - 20.0) * 0.5, 36.0, 20.0);
+        ui.c.fill_rrect(badge, 6.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+        ui.c.text(w.size.label(), badge, &TextStyle::new(10.0).weight(Weight::Semibold).color(palette::TEXT_DIM).align(crate::gfx::Align::Center));
+
+        // Widget name
+        ui.c.text(
+            label,
+            Rect::new(badge.right() + 10.0, row.y, row.w - 140.0, row.h),
+            &TextStyle::body().color(palette::TEXT),
+        );
+
+        // Remove pill
+        let rw = ui.pill_width("Remove", false, true).max(66.0);
+        let rr = Rect::new(row.right() - ROW_PAD - rw, row.y + (row.h - PILL_SMALL) * 0.5, rw, PILL_SMALL);
+        if ui.pill(wid_n("settingswin.widget.rem", w.id as u64), rr, "Remove", None, PillStyle::Utility).clicked && visible(rr, view).is_some() {
+            remove_idx = Some(i);
+        }
+    }
+
+    if let Some(idx) = remove_idx {
+        st.settings.desktop_widgets.remove(idx);
+        st.cmd(Command::SaveSettings);
+    }
+}
+
+fn draw_widget_gallery(ui: &mut Ui, st: &mut AppState, size: halo_core::settings::DesktopWidgetSize, r: Rect, view: Rect, sf: &Surfaces) {
+    use halo_core::settings::{DesktopWidgetItem, DesktopWidgetSize, MAX_DESKTOP_WIDGETS};
+    let title = match size {
+        DesktopWidgetSize::Small2x2 => "2×2 Square Widgets",
+        DesktopWidgetSize::Wide4x2 => "4×2 Wide Widgets",
+    };
+    ui.c.text(title, Rect::new(r.x + 2.0, r.y, r.w, GROUP_TITLE_H - 6.0), &TextStyle::footnote().weight(Weight::Semibold).color(palette::TEXT_DIM));
+
+    #[cfg(windows)]
+    {
+        let entries = crate::dock_widgets::widgets_for_size(size);
+        let at_limit = st.settings.desktop_widgets.len() >= MAX_DESKTOP_WIDGETS;
+        let accent = st.accent;
+        let col_w = (r.w - WIDGET_CARD_GAP) * 0.5;
+        let top_y = r.y + GROUP_TITLE_H;
+        let mut add_kind: Option<&'static str> = None;
+
+        for (i, entry) in entries.iter().enumerate() {
+            let col = (i % 2) as f32;
+            let row = (i / 2) as f32;
+            let card = Rect::new(
+                r.x + col * (col_w + WIDGET_CARD_GAP),
+                top_y + row * (WIDGET_CARD_H + WIDGET_CARD_GAP),
+                col_w,
+                WIDGET_CARD_H,
+            );
+            if visible(card, view).is_none() {
+                continue;
+            }
+            fill_group(ui, card, sf.group);
+
+            // Visual preview area
+            let preview_r = Rect::new(card.x + 10.0, card.y + 8.0, card.w - 20.0, 74.0);
+            ui.c.fill_rrect(preview_r, 10.0, Color::rgba(0.0, 0.0, 0.0, 0.22));
+            crate::dock_widgets::draw_widget_preview(ui.c, preview_r, entry.id, entry.size, accent);
+
+            // Footer: name + subtitle + Add pill
+            let btn_lbl = if at_limit { "Max 10" } else { "+ Add" };
+            let bw = ui.pill_width(btn_lbl, false, true).max(60.0);
+            let br = Rect::new(card.right() - 10.0 - bw, card.bottom() - 10.0 - PILL_SMALL, bw, PILL_SMALL);
+            let tx = card.x + 12.0;
+            let tw = (br.x - tx - 8.0).max(40.0);
+            ui.c.text(entry.name, Rect::new(tx, preview_r.bottom() + 6.0, tw, 17.0), &TextStyle::body().weight(Weight::Semibold).color(palette::TEXT));
+            ui.c.text(entry.subtitle, Rect::new(tx, preview_r.bottom() + 23.0, tw, 14.0), &TextStyle::footnote().color(palette::TEXT_DIM));
+
+            let style = if at_limit { PillStyle::Utility } else { PillStyle::Primary(accent) };
+            let id_seed = ((size as u64) << 16) | (i as u64);
+            if ui.pill(wid_n("settingswin.widget.add", id_seed), br, btn_lbl, None, style).clicked && !at_limit {
+                add_kind = Some(entry.id);
+            }
+        }
+
+        if let Some(kind) = add_kind {
+            if st.settings.desktop_widgets.len() < MAX_DESKTOP_WIDGETS {
+                let next_id = st.settings.desktop_widgets.iter().map(|w| w.id).max().unwrap_or(0).saturating_add(1);
+                let (x, y) = crate::dock_widgets::next_widget_spawn_pos(&st.settings.desktop_widgets, size);
+                st.settings.desktop_widgets.push(DesktopWidgetItem {
+                    id: next_id,
+                    kind: kind.into(),
+                    size,
+                    x,
+                    y,
+                });
+                st.settings.dock_widgets = true;
+                st.cmd(Command::SaveSettings);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ui, st, view, sf);
+    }
+}
+
 fn draw_notch_types(ui: &mut Ui, st: &mut AppState, r: Rect, view: Rect, sf: &Surfaces, m: &mut Motion) {
     ui.c.text("Notch type", Rect::new(r.x + 2.0, r.y, r.w, GROUP_TITLE_H - 6.0), &TextStyle::footnote().weight(Weight::Semibold).color(palette::TEXT_DIM));
     let accent = st.accent;

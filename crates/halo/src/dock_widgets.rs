@@ -10,9 +10,12 @@ use std::time::Instant;
 use halo_core::datetime::LocalDateTime;
 use halo_core::geom::{Color, Point, Rect};
 use halo_core::look::Look;
+use halo_core::settings::{DesktopWidgetItem, DesktopWidgetSize, MAX_DESKTOP_WIDGETS};
 use windows::core::{w, PCWSTR, Result};
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::NetworkManagement::IpHelper::{GetBestInterface, GetIfEntry2, MIB_IF_ROW2};
+use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NdisPhysicalMedium802_3, NdisPhysicalMediumNative802_11};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -22,7 +25,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::clock;
-use crate::gfx::{Align, Canvas, Gfx, SharedD3d, TextStyle, Weight};
+use crate::gfx::{Align, Canvas, Gfx, Image, SharedD3d, TextStyle, Weight};
 use crate::window::MonitorInfo;
 
 pub const WIDGETS_CLASS: PCWSTR = w!("Halo.DockWidgets");
@@ -31,20 +34,617 @@ pub const WIDGET_TILE: f32 = 164.0;
 pub const WIDGET_GAP: f32 = 14.0;
 pub const WIDGET_RADIUS: f32 = 26.0;
 pub const WIDGET_MARGIN: f32 = 22.0;
+pub const WIDGET_PAD: f32 = 12.0;
 
-/// All selectable 2×2 Desktop Widget types (id, display label).
+/// Tile dimensions (width, height) in DIPs for a given widget size category.
+pub fn widget_tile_dip(size: DesktopWidgetSize) -> (f32, f32) {
+    match size {
+        DesktopWidgetSize::Small2x2 => (WIDGET_TILE, WIDGET_TILE),
+        DesktopWidgetSize::Wide4x2 => (2.0 * WIDGET_TILE + WIDGET_GAP, WIDGET_TILE),
+    }
+}
+
+/// Number of horizontal grid cells occupied by a widget size.
+pub const fn widget_grid_span(size: DesktopWidgetSize) -> i32 {
+    match size {
+        DesktopWidgetSize::Small2x2 => 1,
+        DesktopWidgetSize::Wide4x2 => 2,
+    }
+}
+
+/// Desktop grid layout metrics in physical pixels for `mon`.
+/// Returns `(origin_x, origin_y, step_px, cols, rows)`.
+fn desktop_grid_metrics(mon: &MonitorInfo) -> (i32, i32, i32, i32, i32) {
+    let scale = mon.scale().max(1.0);
+    let wa = mon.work;
+    let margin = (20.0 * scale).round() as i32;
+    let top = (16.0 * scale).round() as i32;
+    let gap = (WIDGET_GAP * scale).round() as i32;
+    let step = ((WIDGET_TILE + WIDGET_GAP) * scale).round() as i32;
+    let pad = (WIDGET_PAD * scale).round() as i32;
+    let usable_w = (wa.right - wa.left - 2 * margin + gap).max(step);
+    let usable_h = (wa.bottom - wa.top - top - margin + gap).max(step);
+    let cols = (usable_w / step).max(2);
+    let rows = (usable_h / step).max(1);
+    let origin_x = wa.left + margin - pad;
+    let origin_y = wa.top + top - pad;
+    (origin_x, origin_y, step, cols, rows)
+}
+
+/// Snap a physical pixel coordinate to the nearest unoccupied desktop grid slot.
+pub fn snap_pos_to_grid(
+    mon: &MonitorInfo,
+    pos: (i32, i32),
+    size: DesktopWidgetSize,
+    others: &[((i32, i32), DesktopWidgetSize)],
+) -> (i32, i32) {
+    let (ox, oy, step, cols, rows) = desktop_grid_metrics(mon);
+    let span = widget_grid_span(size);
+    let max_col = (cols - span).max(0);
+    let max_row = (rows - 1).max(0);
+
+    let to_cell = |p: (i32, i32), s: DesktopWidgetSize| -> (i32, i32, i32) {
+        let sp = widget_grid_span(s);
+        let c = (((p.0 - ox) as f32 / step as f32).round() as i32).clamp(0, (cols - sp).max(0));
+        let r = (((p.1 - oy) as f32 / step as f32).round() as i32).clamp(0, max_row);
+        (c, r, sp)
+    };
+
+    let occupied: Vec<(i32, i32, i32)> = others.iter().map(|&(p, s)| to_cell(p, s)).collect();
+    let overlaps = |c: i32, r: i32| -> bool {
+        occupied.iter().any(|&(oc, or, osp)| r == or && c < oc + osp && oc < c + span)
+    };
+
+    let (target_c, target_r, _) = to_cell(pos, size);
+    let mut best = (target_c, target_r);
+    if overlaps(target_c, target_r) {
+        let mut best_dist = i32::MAX;
+        for r in 0..=max_row {
+            for c in 0..=max_col {
+                if !overlaps(c, r) {
+                    let d = (c - target_c).abs() * 2 + (r - target_r).abs() * 2
+                        + if r == target_r { 0 } else { 1 };
+                    if d < best_dist {
+                        best_dist = d;
+                        best = (c, r);
+                    }
+                }
+            }
+        }
+    }
+
+    let scale = mon.scale().max(1.0);
+    let (tw, th) = widget_tile_dip(size);
+    let w_px = ((tw + 2.0 * WIDGET_PAD) * scale).ceil() as i32;
+    let h_px = ((th + 2.0 * WIDGET_PAD) * scale).ceil() as i32;
+    WidgetWindow::clamp_pos(mon, (ox + best.0 * step, oy + best.1 * step), w_px, h_px)
+}
+
+/// Default starter layout when a user first enables independent desktop widgets.
+pub fn default_desktop_widgets(mon: &MonitorInfo) -> Vec<DesktopWidgetItem> {
+    let (ox, oy, step, cols, _rows) = desktop_grid_metrics(mon);
+    let right_col = ox + (cols - 1) * step;
+    let left_col = ox + (cols - 2).max(0) * step;
+    let row0 = oy;
+    let row1 = oy + step;
+    vec![
+        DesktopWidgetItem { id: 1, kind: "clock".into(), size: DesktopWidgetSize::Small2x2, x: left_col, y: row0 },
+        DesktopWidgetItem { id: 2, kind: "date".into(), size: DesktopWidgetSize::Small2x2, x: right_col, y: row0 },
+        DesktopWidgetItem { id: 3, kind: "battery".into(), size: DesktopWidgetSize::Small2x2, x: left_col, y: row1 },
+        DesktopWidgetItem { id: 4, kind: "system".into(), size: DesktopWidgetSize::Small2x2, x: right_col, y: row1 },
+    ]
+}
+
+/// Categorized Desktop Widget entry for the visual Widget Menu.
+#[derive(Clone, Copy, Debug)]
+pub struct WidgetCatalogEntry {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub subtitle: &'static str,
+    pub size: DesktopWidgetSize,
+}
+
+/// All selectable Desktop Widgets, strictly grouped by size (2×2, 4×2).
+pub const WIDGET_GALLERY: &[WidgetCatalogEntry] = &[
+    // 2×2 Square widgets
+    WidgetCatalogEntry { id: "clock", name: "Analog Clock", subtitle: "Braun Swiss dial", size: DesktopWidgetSize::Small2x2 },
+    WidgetCatalogEntry { id: "digital_clock", name: "Digital Clock", subtitle: "Standby stacked time", size: DesktopWidgetSize::Small2x2 },
+    WidgetCatalogEntry { id: "date", name: "Calendar", subtitle: "Monthly mini grid", size: DesktopWidgetSize::Small2x2 },
+    WidgetCatalogEntry { id: "battery", name: "Battery", subtitle: "PC & Bluetooth devices", size: DesktopWidgetSize::Small2x2 },
+    WidgetCatalogEntry { id: "daylight", name: "Daylight", subtitle: "Sun horizon curve", size: DesktopWidgetSize::Small2x2 },
+    WidgetCatalogEntry { id: "network", name: "Network", subtitle: "Down / Up speed", size: DesktopWidgetSize::Small2x2 },
+    WidgetCatalogEntry { id: "focus", name: "Focus Timer", subtitle: "Pomodoro countdown", size: DesktopWidgetSize::Small2x2 },
+    WidgetCatalogEntry { id: "optimize_compact", name: "Quick Boost", subtitle: "1-click RAM clean", size: DesktopWidgetSize::Small2x2 },
+    WidgetCatalogEntry { id: "lyric_compact", name: "Mini Lyric", subtitle: "Compact now playing", size: DesktopWidgetSize::Small2x2 },
+    WidgetCatalogEntry { id: "fps", name: "FPS Stats", subtitle: "Live frame rate", size: DesktopWidgetSize::Small2x2 },
+    // 4×2 Wide widgets
+    WidgetCatalogEntry { id: "media", name: "Lyric · Sing", subtitle: "Apple Music live lyrics", size: DesktopWidgetSize::Wide4x2 },
+    WidgetCatalogEntry { id: "lyric_editorial", name: "Lyric · Poster", subtitle: "Editorial typography", size: DesktopWidgetSize::Wide4x2 },
+    WidgetCatalogEntry { id: "lyric_sleeve", name: "Lyric · Sleeve", subtitle: "Album art & lyrics", size: DesktopWidgetSize::Wide4x2 },
+    WidgetCatalogEntry { id: "clock_weather", name: "Swiss Clock+", subtitle: "Wide clock & weather", size: DesktopWidgetSize::Wide4x2 },
+    WidgetCatalogEntry { id: "weather", name: "Weather", subtitle: "5-hour forecast", size: DesktopWidgetSize::Wide4x2 },
+    WidgetCatalogEntry { id: "world_clock", name: "World Clock", subtitle: "KUL · TYO · LON", size: DesktopWidgetSize::Wide4x2 },
+    WidgetCatalogEntry { id: "prayer", name: "Prayer Times", subtitle: "Quiet daily timeline", size: DesktopWidgetSize::Wide4x2 },
+    WidgetCatalogEntry { id: "system", name: "System Bars", subtitle: "CPU, RAM & Disk", size: DesktopWidgetSize::Wide4x2 },
+    WidgetCatalogEntry { id: "battery_wide", name: "Batteries", subtitle: "All PC & Bluetooth", size: DesktopWidgetSize::Wide4x2 },
+    WidgetCatalogEntry { id: "optimize", name: "Device Boost", subtitle: "1-click RAM & cache", size: DesktopWidgetSize::Wide4x2 },
+    WidgetCatalogEntry { id: "tasks", name: "Tasks", subtitle: "Clean checklist", size: DesktopWidgetSize::Wide4x2 },
+];
+
+pub fn widgets_for_size(size: DesktopWidgetSize) -> Vec<&'static WidgetCatalogEntry> {
+    WIDGET_GALLERY.iter().filter(|e| e.size == size).collect()
+}
+
+/// Pick a clean non-overlapping grid-aligned spawn coordinate for a newly added desktop widget.
+pub fn next_widget_spawn_pos(existing: &[DesktopWidgetItem], size: DesktopWidgetSize) -> (i32, i32) {
+    let step = (WIDGET_TILE + WIDGET_GAP).round() as i32;
+    let ox = (20.0 - WIDGET_PAD).round() as i32;
+    let oy = (16.0 - WIDGET_PAD).round() as i32;
+    let span = widget_grid_span(size);
+    let cols = 6;
+    let rows = 5;
+    let occupied: Vec<(i32, i32, i32)> = existing
+        .iter()
+        .map(|w| {
+            let c = ((w.x - ox) as f32 / step as f32).round() as i32;
+            let r = ((w.y - oy) as f32 / step as f32).round() as i32;
+            (c, r, widget_grid_span(w.size))
+        })
+        .collect();
+    for r in 0..rows {
+        for c in 0..=(cols - span) {
+            let hit = occupied.iter().any(|&(oc, or, osp)| r == or && c < oc + osp && oc < c + span);
+            if !hit {
+                return (ox + c * step, oy + r * step);
+            }
+        }
+    }
+    (ox, oy)
+}
+
+/// Visual weather condition category mapped from Open-Meteo WMO codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WeatherKind {
+    ClearSun,
+    ClearNight,
+    PartlyCloudy,
+    Overcast,
+    Fog,
+    Drizzle,
+    Rain,
+    HeavyRain,
+    Snow,
+    Thunderstorm,
+}
+
+impl WeatherKind {
+    fn from_wmo(code: Option<u16>, desc: &str, hour: u8) -> Self {
+        let is_night = hour < 6 || hour >= 19;
+        match code {
+            Some(0) => if is_night { Self::ClearNight } else { Self::ClearSun },
+            Some(1 | 2) => Self::PartlyCloudy,
+            Some(3) => Self::Overcast,
+            Some(45 | 48) => Self::Fog,
+            Some(51..=57) => Self::Drizzle,
+            Some(61 | 63 | 80 | 81) => Self::Rain,
+            Some(65 | 66 | 67 | 82) => Self::HeavyRain,
+            Some(71..=77 | 85 | 86) => Self::Snow,
+            Some(95..=99) => Self::Thunderstorm,
+            _ => {
+                let d = desc.to_ascii_lowercase();
+                if d.contains("thunder") || d.contains("storm") {
+                    Self::Thunderstorm
+                } else if d.contains("heavy") {
+                    Self::HeavyRain
+                } else if d.contains("rain") || d.contains("drizzle") {
+                    Self::Rain
+                } else if d.contains("snow") {
+                    Self::Snow
+                } else if d.contains("fog") || d.contains("mist") {
+                    Self::Fog
+                } else if d.contains("overcast") {
+                    Self::Overcast
+                } else if d.contains("cloud") {
+                    Self::PartlyCloudy
+                } else if is_night {
+                    Self::ClearNight
+                } else {
+                    Self::ClearSun
+                }
+            }
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ClearSun => "Sunny",
+            Self::ClearNight => "Clear Night",
+            Self::PartlyCloudy => "Partly Cloudy",
+            Self::Overcast => "Overcast",
+            Self::Fog => "Foggy",
+            Self::Drizzle => "Light Rain",
+            Self::Rain => "Rain",
+            Self::HeavyRain => "Heavy Rain",
+            Self::Snow => "Snow",
+            Self::Thunderstorm => "Thunderstorm",
+        }
+    }
+}
+
+/// Draw a soft multi-puff vector cloud centered at `(cx, cy)` with width `w`.
+fn draw_cloud_shape(c: &mut Canvas<'_>, cx: f32, cy: f32, w: f32, col: Color) {
+    let r1 = w * 0.24;
+    let r2 = w * 0.30;
+    let r3 = w * 0.21;
+    let base_h = w * 0.28;
+    let base_y = cy + w * 0.04;
+    c.fill_circle(Point::new(cx - w * 0.22, cy + w * 0.02), r1, col);
+    c.fill_circle(Point::new(cx - w * 0.02, cy - w * 0.09), r2, col);
+    c.fill_circle(Point::new(cx + w * 0.23, cy + w * 0.03), r3, col);
+    c.fill_rrect(Rect::new(cx - w * 0.44, base_y, w * 0.88, base_h), base_h * 0.5, col);
+}
+
+/// Draw an animated vector weather icon centered at `(cx, cy)` scaled to `size` DIPs.
+fn draw_weather_icon(c: &mut Canvas<'_>, cx: f32, cy: f32, size: f32, kind: WeatherKind, phase: f32, light: bool) {
+    let sun_gold = Color::hex(0xFFB800);
+    let sun_warm = Color::hex(0xFFD60A);
+    let cloud_light = if light { Color::rgba(0.38, 0.44, 0.52, 0.92) } else { Color::rgba(0.92, 0.95, 1.0, 0.94) };
+    let cloud_mid = if light { Color::rgba(0.30, 0.36, 0.45, 0.92) } else { Color::rgba(0.72, 0.78, 0.86, 0.90) };
+    let cloud_dark = if light { Color::rgba(0.22, 0.27, 0.35, 0.95) } else { Color::rgba(0.46, 0.53, 0.64, 0.95) };
+    let rain_col = if light { Color::hex(0x0A84FF) } else { Color::hex(0x5AC8FA) };
+    let heavy_col = if light { Color::hex(0x0066CC) } else { Color::hex(0x38BDF8) };
+
+    match kind {
+        WeatherKind::ClearSun => {
+            let pulse = 1.0 + (phase * 2.0).sin() * 0.07;
+            let r = size * 0.24;
+            c.fill_circle(Point::new(cx, cy), r * 1.55 * pulse, sun_gold.with_alpha(0.20));
+            c.fill_circle(Point::new(cx, cy), r, sun_warm);
+            let rot = phase * 0.45;
+            let ray_w = (size * 0.055).clamp(1.2, 2.4);
+            for i in 0..8 {
+                let a = rot + i as f32 * (std::f32::consts::TAU / 8.0);
+                let (sa, ca) = a.sin_cos();
+                let p0 = Point::new(cx + ca * r * 1.38, cy + sa * r * 1.38);
+                let p1 = Point::new(cx + ca * r * 1.85, cy + sa * r * 1.85);
+                c.line(p0, p1, sun_gold.with_alpha(0.92), ray_w);
+            }
+        }
+        WeatherKind::ClearNight => {
+            let r = size * 0.28;
+            let moon_col = if light { Color::hex(0x5E5CE6) } else { Color::hex(0xE2E8F0) };
+            c.fill_circle(Point::new(cx - size * 0.04, cy), r * 1.25, moon_col.with_alpha(0.16));
+            c.fill_circle(Point::new(cx - size * 0.04, cy), r, moon_col);
+            let cut = if light { Color::rgba(0.95, 0.96, 0.98, 0.95) } else { Color::rgba(0.09, 0.11, 0.16, 0.95) };
+            c.fill_circle(Point::new(cx + size * 0.08, cy - size * 0.08), r * 0.82, cut);
+            // Twinkling stars
+            let stars = [
+                (cx + size * 0.28, cy - size * 0.22, 0.0f32),
+                (cx + size * 0.34, cy + size * 0.04, 1.9),
+                (cx - size * 0.30, cy - size * 0.24, 3.6),
+            ];
+            for (sx, sy, off) in stars {
+                let tw = 0.35 + 0.65 * ((phase * 2.4 + off).sin() * 0.5 + 0.5);
+                c.fill_circle(Point::new(sx, sy), (size * 0.045).max(1.1), sun_warm.with_alpha(tw));
+            }
+        }
+        WeatherKind::PartlyCloudy => {
+            let sx = cx + size * 0.16;
+            let sy = cy - size * 0.14;
+            let sr = size * 0.18;
+            let rot = phase * 0.4;
+            c.fill_circle(Point::new(sx, sy), sr * 1.35, sun_gold.with_alpha(0.22));
+            c.fill_circle(Point::new(sx, sy), sr, sun_warm);
+            for i in 0..6 {
+                let a = rot + i as f32 * (std::f32::consts::TAU / 6.0);
+                let (sa, ca) = a.sin_cos();
+                c.line(
+                    Point::new(sx + ca * sr * 1.32, sy + sa * sr * 1.32),
+                    Point::new(sx + ca * sr * 1.68, sy + sa * sr * 1.68),
+                    sun_gold.with_alpha(0.85),
+                    (size * 0.045).clamp(1.0, 1.8),
+                );
+            }
+            let drift = (phase * 1.1).sin() * size * 0.045;
+            draw_cloud_shape(c, cx - size * 0.06 + drift, cy + size * 0.08, size * 0.72, cloud_light);
+        }
+        WeatherKind::Overcast => {
+            let d1 = (phase * 0.85).sin() * size * 0.04;
+            let d2 = -(phase * 1.05).sin() * size * 0.045;
+            draw_cloud_shape(c, cx + size * 0.10 + d1, cy - size * 0.08, size * 0.64, cloud_mid);
+            draw_cloud_shape(c, cx - size * 0.06 + d2, cy + size * 0.08, size * 0.76, cloud_light);
+        }
+        WeatherKind::Fog => {
+            draw_cloud_shape(c, cx, cy - size * 0.14, size * 0.68, cloud_mid);
+            let bar_h = (size * 0.065).clamp(1.6, 3.0);
+            for i in 0..3 {
+                let shift = (phase * 1.3 + i as f32 * 1.4).sin() * size * 0.07;
+                let w = size * (0.64 - i as f32 * 0.10);
+                let y = cy + size * (0.14 + i as f32 * 0.13);
+                c.fill_rrect(
+                    Rect::new(cx - w * 0.5 + shift, y, w, bar_h),
+                    bar_h * 0.5,
+                    cloud_light.with_alpha(0.70 - i as f32 * 0.14),
+                );
+            }
+        }
+        WeatherKind::Drizzle | WeatherKind::Rain => {
+            let is_drizzle = kind == WeatherKind::Drizzle;
+            let drift = (phase * 0.9).sin() * size * 0.03;
+            draw_cloud_shape(c, cx + drift, cy - size * 0.12, size * 0.74, if is_drizzle { cloud_light } else { cloud_mid });
+            let count = if is_drizzle { 3 } else { 4 };
+            let speed = if is_drizzle { 1.35 } else { 2.0 };
+            let drop_len = size * if is_drizzle { 0.12 } else { 0.17 };
+            let stroke = (size * 0.05).clamp(1.1, 2.0);
+            for i in 0..count {
+                let frac = (phase * speed + i as f32 * 0.37).fract();
+                let x = cx - size * 0.22 + (i as f32 / (count - 1).max(1) as f32) * size * 0.44 - frac * size * 0.08;
+                let y = cy + size * 0.14 + frac * size * 0.26;
+                let alpha = (1.0 - (frac - 0.5).abs() * 1.8).clamp(0.25, 0.95);
+                c.line(
+                    Point::new(x, y),
+                    Point::new(x - drop_len * 0.35, y + drop_len),
+                    rain_col.with_alpha(alpha),
+                    stroke,
+                );
+            }
+        }
+        WeatherKind::HeavyRain => {
+            let drift = (phase * 1.2).sin() * size * 0.035;
+            draw_cloud_shape(c, cx + drift, cy - size * 0.14, size * 0.78, cloud_dark);
+            let stroke = (size * 0.055).clamp(1.2, 2.2);
+            let drop_len = size * 0.22;
+            for i in 0..6 {
+                let frac = (phase * 3.1 + i as f32 * 0.29).fract();
+                let x = cx - size * 0.28 + (i as f32 / 5.0) * size * 0.56 - frac * size * 0.10;
+                let y = cy + size * 0.10 + frac * size * 0.28;
+                let alpha = (1.0 - (frac - 0.5).abs() * 1.6).clamp(0.30, 1.0);
+                c.line(
+                    Point::new(x, y),
+                    Point::new(x - drop_len * 0.38, y + drop_len),
+                    heavy_col.with_alpha(alpha),
+                    stroke,
+                );
+            }
+            // Subtle splash dots at bottom
+            for i in 0..3 {
+                let s = (phase * 3.1 + i as f32 * 0.41).fract();
+                if s > 0.72 {
+                    let sx = cx - size * 0.20 + i as f32 * size * 0.20;
+                    c.fill_circle(Point::new(sx, cy + size * 0.44), (size * 0.035).max(1.0), heavy_col.with_alpha(0.75));
+                }
+            }
+        }
+        WeatherKind::Snow => {
+            let drift = (phase * 0.7).sin() * size * 0.03;
+            draw_cloud_shape(c, cx + drift, cy - size * 0.14, size * 0.74, cloud_light);
+            let flake_col = if light { Color::hex(0x38BDF8) } else { Color::rgba(0.95, 0.98, 1.0, 0.95) };
+            let r = (size * 0.052).clamp(1.2, 2.4);
+            for i in 0..5 {
+                let frac = (phase * 0.85 + i as f32 * 0.23).fract();
+                let sway = (phase * 2.2 + i as f32 * 1.7).sin() * size * 0.06;
+                let x = cx - size * 0.24 + (i as f32 / 4.0) * size * 0.48 + sway;
+                let y = cy + size * 0.12 + frac * size * 0.30;
+                let alpha = (1.0 - (frac - 0.5).abs() * 1.8).clamp(0.25, 0.95);
+                c.fill_circle(Point::new(x, y), r, flake_col.with_alpha(alpha));
+            }
+        }
+        WeatherKind::Thunderstorm => {
+            let flash = (phase * 0.85).fract() > 0.80;
+            let bolt_col = if flash { Color::hex(0xFFF066) } else { sun_gold.with_alpha(0.85) };
+            if flash {
+                c.fill_circle(Point::new(cx, cy + size * 0.02), size * 0.36, sun_warm.with_alpha(0.22));
+            }
+            draw_cloud_shape(c, cx, cy - size * 0.15, size * 0.78, cloud_dark);
+            // Rain streaks flanking the lightning bolt
+            let drop_len = size * 0.18;
+            let stroke = (size * 0.045).clamp(1.1, 1.9);
+            for (idx, off_x) in [(-0.26f32, 0.0f32), (-0.14, 0.45), (0.16, 0.22), (0.28, 0.68)].iter().enumerate() {
+                let frac = (phase * 2.8 + off_x.1 + idx as f32 * 0.11).fract();
+                let x = cx + size * off_x.0 - frac * size * 0.07;
+                let y = cy + size * 0.10 + frac * size * 0.26;
+                c.line(
+                    Point::new(x, y),
+                    Point::new(x - drop_len * 0.35, y + drop_len),
+                    heavy_col.with_alpha(0.78),
+                    stroke,
+                );
+            }
+            // Zigzag lightning bolt
+            let bw = (size * 0.07).clamp(1.4, 2.8);
+            let p0 = Point::new(cx + size * 0.03, cy + size * 0.06);
+            let p1 = Point::new(cx - size * 0.06, cy + size * 0.24);
+            let p2 = Point::new(cx + size * 0.04, cy + size * 0.24);
+            let p3 = Point::new(cx - size * 0.04, cy + size * 0.44);
+            c.line(p0, p1, bolt_col, bw);
+            c.line(p1, p2, bolt_col, bw);
+            c.line(p2, p3, bolt_col, bw);
+        }
+    }
+}
+
+/// Render a crisp visual mini-preview of a desktop widget inside the Settings Widget Menu.
+pub fn draw_widget_preview(c: &mut Canvas, r: Rect, kind: &str, size: DesktopWidgetSize, accent: Color) {
+    // Fit a proportional mini-tile inside `r`.
+    let (tw, th) = widget_tile_dip(size);
+    let aspect = tw / th.max(1.0);
+    let pad = 6.0;
+    let max_w = (r.w - pad * 2.0).max(20.0);
+    let max_h = (r.h - pad * 2.0).max(16.0);
+    let (pw, ph) = if max_w / max_h > aspect {
+        (max_h * aspect, max_h)
+    } else {
+        (max_w, max_w / aspect)
+    };
+    let tile = Rect::new(r.x + (r.w - pw) * 0.5, r.y + (r.h - ph) * 0.5, pw, ph);
+    let rad = (ph * 0.22).clamp(6.0, 14.0);
+
+    // Liquid glass mini-tile surface
+    c.fill_rrect(tile, rad, Color::rgba(0.09, 0.09, 0.12, 0.93));
+    c.stroke_rrect(tile, rad, Color::rgba(1.0, 1.0, 1.0, 0.14), 1.0);
+
+    let dim = Color::rgba(1.0, 1.0, 1.0, 0.52);
+    let bright = Color::rgba(1.0, 1.0, 1.0, 0.92);
+    let soft = Color::rgba(1.0, 1.0, 1.0, 0.16);
+    let cx = tile.x + tile.w * 0.5;
+    let cy = tile.y + tile.h * 0.5;
+
+    match kind {
+        "clock" => {
+            let rad_c = (tile.w.min(tile.h) * 0.34).max(10.0);
+            c.stroke_circle(Point::new(cx, cy), rad_c, Color::rgba(1.0, 1.0, 1.0, 0.28), 1.2);
+            c.line(Point::new(cx, cy), Point::new(cx, cy - rad_c * 0.62), bright, 1.8);
+            c.line(Point::new(cx, cy), Point::new(cx + rad_c * 0.48, cy + rad_c * 0.22), accent, 1.4);
+            c.fill_circle(Point::new(cx, cy), 2.0, accent);
+        }
+        "digital_clock" => {
+            c.text("09", Rect::new(tile.x, tile.y + tile.h * 0.14, tile.w, tile.h * 0.36), &TextStyle::new(15.0).weight(Weight::Bold).color(bright).align(Align::Center));
+            c.text("41", Rect::new(tile.x, tile.y + tile.h * 0.48, tile.w, tile.h * 0.36), &TextStyle::new(15.0).weight(Weight::Bold).color(accent).align(Align::Center));
+        }
+        "date" => {
+            c.text("DEC", Rect::new(tile.x + 6.0, tile.y + 5.0, tile.w - 12.0, 12.0), &TextStyle::new(8.0).weight(Weight::Bold).color(accent));
+            for row in 0..3 {
+                for col in 0..5 {
+                    let dx = tile.x + 8.0 + col as f32 * ((tile.w - 16.0) / 5.0);
+                    let dy = tile.y + 20.0 + row as f32 * ((tile.h - 26.0) / 3.0);
+                    let colr = if row == 1 && col == 2 { accent } else { soft };
+                    c.fill_circle(Point::new(dx + 3.0, dy + 3.0), 2.2, colr);
+                }
+            }
+        }
+        "battery" => {
+            let rad_c = (tile.w.min(tile.h) * 0.28).max(9.0);
+            c.stroke_circle(Point::new(cx, cy - 3.0), rad_c, soft, 2.8);
+            c.stroke_circle(Point::new(cx, cy - 3.0), rad_c, Color::hex(0x30D158).with_alpha(0.86), 2.8);
+            c.text("86%", Rect::new(tile.x, cy - 9.0, tile.w, 13.0), &TextStyle::new(9.5).weight(Weight::Bold).color(bright).align(Align::Center));
+            c.text("PC · BT", Rect::new(tile.x, tile.bottom() - 14.0, tile.w, 11.0), &TextStyle::new(7.5).color(dim).align(Align::Center));
+        }
+        "battery_wide" => {
+            let r = (tile.h * 0.24).clamp(8.0, 12.0);
+            let cols = [Color::hex(0x30D158), Color::hex(0x30D158), Color::hex(0xFF9F0A)];
+            let pcts = ["92%", "74%", "28%"];
+            let step = tile.w / 3.0;
+            for i in 0..3 {
+                let x = tile.x + step * (i as f32 + 0.5);
+                let y = cy - 4.0;
+                c.stroke_circle(Point::new(x, y), r, soft, 2.5);
+                c.stroke_circle(Point::new(x, y), r, cols[i].with_alpha(0.88), 2.5);
+                c.text(pcts[i], Rect::new(x - 16.0, y + r + 2.0, 32.0, 11.0), &TextStyle::new(8.0).weight(Weight::Semibold).color(bright).align(Align::Center));
+            }
+        }
+        "daylight" => {
+            let y0 = tile.y + tile.h * 0.66;
+            c.line(Point::new(tile.x + 8.0, y0), Point::new(tile.right() - 8.0, y0), soft, 1.0);
+            c.fill_circle(Point::new(cx, tile.y + tile.h * 0.42), 6.0, Color::hex(0xFFD60A));
+            c.text("12h 14m", Rect::new(tile.x, tile.bottom() - 16.0, tile.w, 12.0), &TextStyle::new(8.5).color(dim).align(Align::Center));
+        }
+        "network" => {
+            c.text("↓ 48.2", Rect::new(tile.x + 8.0, tile.y + tile.h * 0.22, tile.w - 16.0, 13.0), &TextStyle::new(9.5).weight(Weight::Semibold).color(Color::hex(0x30D158)));
+            c.text("↑ 12.4", Rect::new(tile.x + 8.0, tile.y + tile.h * 0.54, tile.w - 16.0, 13.0), &TextStyle::new(9.5).weight(Weight::Semibold).color(Color::hex(0x64D2FF)));
+        }
+        "focus" => {
+            let rad_c = (tile.w.min(tile.h) * 0.32).max(10.0);
+            c.stroke_circle(Point::new(cx, cy), rad_c, accent, 2.6);
+            c.text("25:00", Rect::new(tile.x, cy - 7.0, tile.w, 14.0), &TextStyle::new(9.5).weight(Weight::Bold).color(bright).align(Align::Center));
+        }
+        "optimize" | "optimize_compact" => {
+            c.text("BOOST", Rect::new(tile.x, tile.y + tile.h * 0.22, tile.w, 13.0), &TextStyle::new(9.0).weight(Weight::Bold).color(Color::hex(0x30D158)).align(Align::Center));
+            let pill = Rect::new(cx - 22.0, tile.y + tile.h * 0.54, 44.0, 14.0);
+            c.fill_rrect(pill, 7.0, accent);
+            c.text("Clean", pill, &TextStyle::new(8.5).weight(Weight::Semibold).color(bright).align(Align::Center));
+        }
+        "media" | "lyric_editorial" | "lyric_sleeve" | "lyric_compact" => {
+            if tile.w > tile.h * 1.3 {
+                let art = Rect::new(tile.x + 8.0, tile.y + 8.0, (tile.h - 16.0).max(14.0), (tile.h - 16.0).max(14.0));
+                c.fill_rrect(art, 5.0, accent.with_alpha(0.72));
+                let tx = art.right() + 7.0;
+                c.text("♪ Now Playing", Rect::new(tx, tile.y + 9.0, tile.right() - tx - 6.0, 12.0), &TextStyle::new(8.5).weight(Weight::Semibold).color(bright));
+                c.fill_rrect(Rect::new(tx, tile.y + 24.0, (tile.right() - tx - 14.0).max(12.0), 4.0), 2.0, dim);
+                c.fill_rrect(Rect::new(tx, tile.y + 32.0, (tile.right() - tx - 26.0).max(10.0), 4.0), 2.0, soft);
+            } else {
+                c.text("♪", Rect::new(tile.x, tile.y + 6.0, tile.w, 14.0), &TextStyle::new(11.0).color(accent).align(Align::Center));
+                c.fill_rrect(Rect::new(tile.x + 10.0, cy + 2.0, tile.w - 20.0, 4.0), 2.0, bright);
+                c.fill_rrect(Rect::new(tile.x + 14.0, cy + 10.0, tile.w - 28.0, 4.0), 2.0, soft);
+            }
+        }
+        "clock_weather" => {
+            c.text("09:41", Rect::new(tile.x + 10.0, cy - 9.0, tile.w * 0.50, 18.0), &TextStyle::new(13.0).weight(Weight::Bold).color(bright));
+            draw_weather_icon(c, tile.right() - 38.0, cy, 16.0, WeatherKind::ClearSun, 0.4, false);
+            c.text("31°", Rect::new(tile.right() - 28.0, cy - 7.0, 22.0, 15.0), &TextStyle::new(10.5).weight(Weight::Semibold).color(bright).align(Align::Right));
+        }
+        "weather" => {
+            c.text("31° Kuala Lumpur", Rect::new(tile.x + 10.0, tile.y + 7.0, tile.w - 36.0, 13.0), &TextStyle::new(9.5).weight(Weight::Semibold).color(bright));
+            draw_weather_icon(c, tile.right() - 18.0, tile.y + 16.0, 18.0, WeatherKind::PartlyCloudy, 0.3, false);
+            for i in 0..4 {
+                let bx = tile.x + 10.0 + i as f32 * ((tile.w - 20.0) / 4.0);
+                c.fill_rrect(Rect::new(bx, tile.bottom() - 20.0, 16.0, 12.0), 4.0, soft);
+            }
+        }
+        "world_clock" => {
+            c.text("KUL  09:41", Rect::new(tile.x + 10.0, tile.y + 8.0, tile.w - 20.0, 12.0), &TextStyle::new(8.5).weight(Weight::Semibold).color(bright));
+            c.text("TYO  10:41", Rect::new(tile.x + 10.0, tile.y + 22.0, tile.w - 20.0, 12.0), &TextStyle::new(8.5).color(dim));
+            c.text("LON  02:41", Rect::new(tile.x + 10.0, tile.y + 36.0, tile.w - 20.0, 12.0), &TextStyle::new(8.5).color(dim));
+        }
+        "prayer" => {
+            c.text("Asar · 4:32 PM", Rect::new(tile.x + 10.0, tile.y + tile.h * 0.22, tile.w - 20.0, 13.0), &TextStyle::new(9.5).weight(Weight::Semibold).color(Color::hex(0x30D158)));
+            c.fill_rrect(Rect::new(tile.x + 10.0, tile.bottom() - 14.0, tile.w - 20.0, 4.0), 2.0, soft);
+            c.fill_rrect(Rect::new(tile.x + 10.0, tile.bottom() - 14.0, (tile.w - 20.0) * 0.62, 4.0), 2.0, Color::hex(0x30D158));
+        }
+        "system" => {
+            let bars = [("CPU", 0.42f32, Color::hex(0x64D2FF)), ("RAM", 0.68, accent), ("DSK", 0.54, Color::hex(0x30D158))];
+            for (i, (lbl, pct, col)) in bars.iter().enumerate() {
+                let y = tile.y + 8.0 + i as f32 * 13.0;
+                c.text(lbl, Rect::new(tile.x + 8.0, y, 24.0, 10.0), &TextStyle::new(8.0).color(dim));
+                let bw = (tile.w - 42.0).max(16.0);
+                c.fill_rrect(Rect::new(tile.x + 34.0, y + 3.0, bw, 4.0), 2.0, soft);
+                c.fill_rrect(Rect::new(tile.x + 34.0, y + 3.0, bw * *pct, 4.0), 2.0, *col);
+            }
+        }
+        "tasks" => {
+            for i in 0..3 {
+                let y = tile.y + 9.0 + i as f32 * 13.0;
+                c.stroke_circle(Point::new(tile.x + 13.0, y + 4.0), 3.5, if i == 0 { accent } else { dim }, 1.2);
+                c.fill_rrect(Rect::new(tile.x + 22.0, y + 2.0, (tile.w - 36.0 - i as f32 * 10.0).max(16.0), 4.0), 2.0, if i == 0 { bright } else { soft });
+            }
+        }
+        "hw_strip" => {
+            c.text("144 FPS  ·  CPU 28%  ·  RAM 62%", tile.inset(6.0, 0.0), &TextStyle::new(8.5).weight(Weight::Semibold).color(bright).align(Align::Center));
+        }
+        "fps" => {
+            c.text("144", Rect::new(tile.x, tile.y + tile.h * 0.18, tile.w, 18.0), &TextStyle::new(15.0).weight(Weight::Bold).color(Color::hex(0x30D158)).align(Align::Center));
+            c.text("FPS", Rect::new(tile.x, tile.y + tile.h * 0.58, tile.w, 12.0), &TextStyle::new(8.5).color(dim).align(Align::Center));
+        }
+        _ => {
+            c.text(kind, tile, &TextStyle::new(9.0).color(dim).align(Align::Center));
+        }
+    }
+}
+
+/// All selectable Desktop Widget types (id, display label).
 pub const WIDGET_CATALOG: &[(&str, &str)] = &[
-    ("clock", "Analog Clock"),
-    ("digital_clock", "Digital Clock"),
-    ("date", "Calendar & Date"),
-    ("battery", "Battery"),
-    ("system", "System (CPU / RAM / SSD)"),
+    ("media", "Lyric A · Apple Music Sing (2×1)"),
+    ("lyric_editorial", "Lyric B · Editorial Poster (2×1)"),
+    ("lyric_sleeve", "Lyric C · Album Sleeve & Lyrics (2×1)"),
+    ("lyric_compact", "Lyric D · Compact Lyric (1×1)"),
+    ("digital_clock", "Clock A · Standby Stacked (1×1)"),
+    ("clock", "Clock B · Braun Analog (1×1)"),
+    ("clock_weather", "Clock C · Wide Swiss Clock (2×1)"),
+    ("date", "Calendar · Monthly Mini Grid (1×1)"),
+    ("world_clock", "World Clock · KUL/TYO/LON (2×1)"),
+    ("weather", "Weather · 5-Hour Forecast (2×1)"),
+    ("daylight", "Daylight · Horizon Curve (1×1)"),
+    ("prayer", "Prayer · Quiet Timeline (2×1)"),
+    ("optimize", "Optimize A · 1-Click Boost (2×1)"),
+    ("optimize_compact", "Optimize B · Compact Boost (1×1)"),
+    ("system", "System · Precision Bars (2×1)"),
+    ("battery", "Battery · PC & Bluetooth (2×2)"),
+    ("battery_wide", "Batteries · All Devices (4×2)"),
+    ("network", "Network · Down/Up Telemetry (1×1)"),
+    ("focus", "Focus · Pomodoro Timer (1×1)"),
+    ("tasks", "Tasks · Clean Checklist"),
+    ("hw_strip", "Hardware Strip (FPS / CPU / RAM)"),
     ("fps", "FPS & Game Stats"),
-    ("media", "Music Player & Lyrics"),
-    ("weather", "Weather"),
-    ("focus", "Focus Timer"),
-    ("tasks", "Tasks"),
-    ("prayer", "Prayer Times"),
+    ("span", "Wide Span (Extend Left Tile)"),
     ("none", "Disabled (Hidden)"),
 ];
 
@@ -60,6 +660,49 @@ pub fn widget_catalog_label(id: &str) -> &'static str {
     WIDGET_CATALOG[widget_catalog_index(id)].1
 }
 
+/// Cheap `Arc`-backed album art handle compared by unique image id (zero pixel copy/diff).
+#[derive(Clone, Debug)]
+pub struct MediaArt(pub Image);
+
+impl PartialEq for MediaArt {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.id == other.0.id
+    }
+}
+
+/// Category of a power-reporting device shown in the Battery desktop widget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatteryDeviceKind {
+    Pc,
+    Audio,
+    Mouse,
+    Keyboard,
+    Gamepad,
+    Bluetooth,
+}
+
+impl BatteryDeviceKind {
+    pub fn from_bt_tag(tag: u8) -> Self {
+        match tag {
+            1 => Self::Audio,
+            2 => Self::Mouse,
+            3 => Self::Keyboard,
+            4 => Self::Gamepad,
+            _ => Self::Bluetooth,
+        }
+    }
+}
+
+/// One battery-powered device displayed in the Battery widget (PC or Bluetooth peripheral).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatteryDevice {
+    pub name: String,
+    pub percent: u8,
+    pub charging: bool,
+    pub plugged: bool,
+    pub kind: BatteryDeviceKind,
+}
+
 /// Live snapshot of Halo Island state pushed into Desktop Widgets on paint/change.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WidgetLiveData {
@@ -68,12 +711,17 @@ pub struct WidgetLiveData {
     pub media_title: String,
     pub media_artist: String,
     pub media_playing: bool,
+    pub media_art: Option<MediaArt>,
+    pub media_art_color: Option<Color>,
     pub media_lyric_prev: String,
     pub media_lyric: String,
     pub media_lyric_next: String,
     pub media_lyric_frac: f32,
     pub media_progress: f32,
+    pub media_elapsed_secs: u32,
+    pub media_duration_secs: u32,
     pub weather_temp_c: Option<i16>,
+    pub weather_code: Option<u16>,
     pub weather_desc: String,
     pub weather_city: String,
     pub focus_active: bool,
@@ -86,6 +734,57 @@ pub struct WidgetLiveData {
     pub prayer_time: String,
     pub prayer_in: String,
     pub prayer_place: String,
+    pub prayer_times: Vec<(String, String)>,
+    pub prayer_active_idx: usize,
+    pub net_down_kbps: f32,
+    pub net_up_kbps: f32,
+    pub bt_batteries: Vec<BatteryDevice>,
+}
+
+/// Theme-derived palette so every widget strictly obeys Halo Island's active `Look`
+/// (`Classic`, `Glass`, `Halo`, `Diorama` — Light & Dark).
+#[derive(Clone, Copy)]
+struct WidgetPalette {
+    ink1: Color,
+    ink2: Color,
+    ink3: Color,
+    hairline: Color,
+    surface_sub: Color,
+    accent: Color,
+    signal: Color,
+    ok: Color,
+    amber: Color,
+    btn_fg: Color,
+}
+
+impl WidgetPalette {
+    fn from_look(look: &Look) -> Self {
+        let ink1 = look.ink;
+        let ink2 = look.ink.with_alpha(if look.light { 0.62 } else { 0.64 });
+        let ink3 = look.ink.with_alpha(if look.light { 0.38 } else { 0.36 });
+        let hairline = look.ink.with_alpha(if look.light { 0.10 } else { 0.10 });
+        let surface_sub = look.ink.with_alpha(if look.light { 0.06 } else { 0.075 });
+        let accent = look.accent.unwrap_or(ink1);
+        let signal = look.accent.unwrap_or(RED);
+        let ok = if look.light { Color::hex(0x1F9D55) } else { GREEN };
+        let amber = if look.light { Color::hex(0xD97706) } else { ORANGE };
+        // Button foreground contrasts cleanly against `accent`
+        let btn_fg = if look.accent.is_some() {
+            Color::hex(0x111318)
+        } else if look.light {
+            Color::hex(0xF5F5F7)
+        } else {
+            Color::hex(0x111318)
+        };
+        Self { ink1, ink2, ink3, hairline, surface_sub, accent, signal, ok, amber, btn_fg }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OptimizeState {
+    Idle,
+    Cleaning { started: Instant },
+    Done { freed_mb: u64, at: Instant },
 }
 
 const DAYS: [&str; 7] = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"];
@@ -97,7 +796,9 @@ const MONTHS: [&str; 12] = [
 const RED: Color = Color::hex(0xFF453A);
 const GREEN: Color = Color::hex(0x30D158);
 const YELLOW: Color = Color::hex(0xFFD60A);
+#[allow(dead_code)]
 const BLUE: Color = Color::hex(0x0A84FF);
+#[allow(dead_code)]
 const PURPLE: Color = Color::hex(0xBF5AF2);
 const ORANGE: Color = Color::hex(0xFF9F0A);
 
@@ -127,72 +828,129 @@ fn ft(t: FILETIME) -> u64 {
     ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64
 }
 
-fn query_power() -> (u8, bool, bool) {
+fn query_system_battery() -> Option<BatteryDevice> {
     let mut ps = SYSTEM_POWER_STATUS::default();
     if unsafe { GetSystemPowerStatus(&mut ps) }.is_ok() {
         if ps.BatteryFlag != 128 && ps.BatteryLifePercent <= 100 {
             let ac = ps.ACLineStatus == 1;
-            return (ps.BatteryLifePercent, ac, ac && (ps.BatteryFlag & 8 != 0));
+            return Some(BatteryDevice {
+                name: "This PC".to_string(),
+                percent: ps.BatteryLifePercent,
+                charging: ac && (ps.BatteryFlag & 8 != 0),
+                plugged: ac,
+                kind: BatteryDeviceKind::Pc,
+            });
         }
     }
-    (100, true, false)
+    None
 }
 
-fn query_memory() -> f32 {
+fn collect_batteries(live: &WidgetLiveData) -> Vec<BatteryDevice> {
+    let mut list = Vec::with_capacity(1 + live.bt_batteries.len());
+    if let Some(pc) = query_system_battery() {
+        list.push(pc);
+    }
+    list.extend(live.bt_batteries.iter().cloned());
+    list
+}
+
+fn query_memory_detail() -> (f32, f32, f32) {
     let mut m = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
-    if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() {
-        return m.dwMemoryLoad as f32 / 100.0;
+    if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() && m.ullTotalPhys > 0 {
+        let total_gb = m.ullTotalPhys as f32 / (1024.0 * 1024.0 * 1024.0);
+        let avail_gb = m.ullAvailPhys as f32 / (1024.0 * 1024.0 * 1024.0);
+        return (m.dwMemoryLoad as f32 / 100.0, (total_gb - avail_gb).max(0.0), total_gb);
     }
-    0.0
+    (0.0, 0.0, 0.0)
 }
 
-fn query_disk() -> f32 {
+/// Safe 1-Click Device Optimize: trims process working set and clears stale (>24h) unlocked files in `%TEMP%`.
+/// Returns estimated megabytes freed (RAM + temp cache). Runs on a background thread so UI never stalls.
+pub fn run_device_optimize() -> u64 {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    let avail_before = {
+        let mut m = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() { m.ullAvailPhys } else { 0 }
+    };
+
+    // 1. Trim current process working set cleanly (usize::MAX == -1 on Windows)
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+
+    // 2. Clear stale (>24h) unlocked temp files in user %TEMP% (capped to 400 files for speed)
+    let mut temp_freed_bytes: u64 = 0;
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(24 * 3600));
+    if let (Some(cutoff), Ok(entries)) = (cutoff, std::fs::read_dir(std::env::temp_dir())) {
+        for entry in entries.flatten().take(400) {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.modified().ok().is_some_and(|mt| mt < cutoff) {
+                let sz = meta.len();
+                if std::fs::remove_file(entry.path()).is_ok() {
+                    temp_freed_bytes = temp_freed_bytes.saturating_add(sz);
+                }
+            }
+        }
+    }
+
+    let avail_after = {
+        let mut m = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() { m.ullAvailPhys } else { 0 }
+    };
+    let ram_freed = avail_after.saturating_sub(avail_before);
+    (ram_freed.saturating_add(temp_freed_bytes)) / (1024 * 1024)
+}
+
+fn query_disk_detail() -> (f32, u64) {
     let mut free = 0u64;
     let mut total = 0u64;
     if unsafe { GetDiskFreeSpaceExW(w!("C:\\"), None, Some(&mut total), Some(&mut free)) }.is_ok() && total > 0 {
-        return 1.0 - free as f32 / total as f32;
+        let free_gb = free / (1024 * 1024 * 1024);
+        return (1.0 - free as f32 / total as f32, free_gb);
     }
-    0.0
+    (0.0, 0)
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum WidgetsAction {
-    SaveLayout {
-        items: Vec<String>,
-        position: String,
-        offset: Option<(i32, i32)>,
-    },
+    SaveDesktopWidgets(Vec<DesktopWidgetItem>),
     OpenSettings,
+    OptimizeDevice,
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
+    FocusToggle,
 }
 
-pub struct DockWidgets {
-    pub hwnd: HWND,
-    gfx: Option<Gfx>,
-    #[allow(dead_code)]
-    dpi: u32,
-    light: bool,
-    look: &'static Look,
-    pub items: Vec<String>,
-    pub position: String,
-    pub offset: Option<(i32, i32)>,
+struct WidgetWindow {
+    id: u32,
+    kind: String,
+    size: DesktopWidgetSize,
     pos: (i32, i32),
-    size_px: i32,
+    hwnd: HWND,
+    gfx: Option<Gfx>,
+    w_px: i32,
+    h_px: i32,
     dragging: bool,
     drag_start: (i32, i32),
     initial_pos: (i32, i32),
-    cpu_prev: Option<(u64, u64)>,
-    cpu: f32,
-    mem: f32,
-    disk: f32,
-    live: WidgetLiveData,
-    last_poll: Instant,
     dirty: bool,
 }
 
-impl Drop for DockWidgets {
+impl Drop for WidgetWindow {
     fn drop(&mut self) {
         self.gfx.take();
         if !self.hwnd.is_invalid() {
@@ -202,6 +960,141 @@ impl Drop for DockWidgets {
             self.hwnd = HWND::default();
         }
     }
+}
+
+impl WidgetWindow {
+    fn open(mon: &MonitorInfo, item: &DesktopWidgetItem) -> Result<Self> {
+        let scale = mon.scale().max(1.0);
+        let (tw, th) = widget_tile_dip(item.size);
+        let w_px = ((tw + 2.0 * WIDGET_PAD) * scale).ceil() as i32;
+        let h_px = ((th + 2.0 * WIDGET_PAD) * scale).ceil() as i32;
+        let pos = Self::clamp_pos(mon, (item.x, item.y), w_px, h_px);
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WIDGETS_CLASS,
+                w!("Halo Desktop Widget"),
+                WS_POPUP,
+                pos.0,
+                pos.1,
+                w_px,
+                h_px,
+                None,
+                None,
+                GetModuleHandleW(None)?,
+                None,
+            )?
+        };
+
+        // Software layered DIB renders directly into `hwnd` via `UpdateLayeredWindowIndirect`
+        // (zero extra GPU swapchain/visual HWND, crisp alpha hit-testing, and sits cleanly on desktop).
+        let mut gfx = match Gfx::new(mon.dpi as f32, hwnd) {
+            Ok(g) => g.software_only(),
+            Err(e) => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(e);
+            }
+        };
+        let _ = gfx.set_surface(w_px, h_px);
+
+        Ok(Self {
+            id: item.id,
+            kind: item.kind.clone(),
+            size: item.size,
+            pos,
+            hwnd,
+            gfx: Some(gfx),
+            w_px,
+            h_px,
+            dragging: false,
+            drag_start: (0, 0),
+            initial_pos: (0, 0),
+            dirty: true,
+        })
+    }
+
+    fn clamp_pos(mon: &MonitorInfo, pos: (i32, i32), w_px: i32, h_px: i32) -> (i32, i32) {
+        let wa = mon.work;
+        let max_x = (wa.right - w_px).max(wa.left);
+        let max_y = (wa.bottom - h_px).max(wa.top);
+        (pos.0.clamp(wa.left, max_x), pos.1.clamp(wa.top, max_y))
+    }
+
+    fn tile_rect(&self) -> Rect {
+        let (tw, th) = widget_tile_dip(self.size);
+        Rect::new(WIDGET_PAD, WIDGET_PAD, tw, th)
+    }
+
+    fn resize_for_monitor(&mut self, mon: &MonitorInfo) {
+        let scale = mon.scale().max(1.0);
+        let (tw, th) = widget_tile_dip(self.size);
+        let w_px = ((tw + 2.0 * WIDGET_PAD) * scale).ceil() as i32;
+        let h_px = ((th + 2.0 * WIDGET_PAD) * scale).ceil() as i32;
+        self.w_px = w_px;
+        self.h_px = h_px;
+        self.pos = Self::clamp_pos(mon, self.pos, w_px, h_px);
+        if let Some(gfx) = self.gfx.as_mut() {
+            gfx.set_dpi(mon.dpi as f32);
+            let _ = gfx.set_surface(w_px, h_px);
+        }
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND::default(), self.pos.0, self.pos.1, w_px, h_px, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        place_on_desktop(self.hwnd, Some(self.pos));
+        self.dirty = true;
+    }
+
+    fn to_item(&self) -> DesktopWidgetItem {
+        DesktopWidgetItem {
+            id: self.id,
+            kind: self.kind.clone(),
+            size: self.size,
+            x: self.pos.0,
+            y: self.pos.1,
+        }
+    }
+}
+
+pub struct DockWidgets {
+    windows: Vec<WidgetWindow>,
+    #[allow(dead_code)]
+    dpi: u32,
+    light: bool,
+    look: &'static Look,
+    cpu_prev: Option<(u64, u64)>,
+    cpu: f32,
+    mem: f32,
+    disk: f32,
+    mem_used_gb: f32,
+    mem_total_gb: f32,
+    disk_free_gb: u64,
+    live: WidgetLiveData,
+    last_poll: Instant,
+    dirty: bool,
+    /// Smooth lyric crossfade state (animates only ~0.48s on lyric change; 0% CPU at rest).
+    lyric_prev_display: String,
+    lyric_curr_display: String,
+    lyric_change_at: Option<Instant>,
+    /// 1-Click Optimize animation state (animates only ~1.0s on user click; 0% CPU at rest).
+    opt_state: OptimizeState,
+    /// Live active-interface network telemetry (sampled only when "network" widget is placed).
+    net_prev: Option<(u64, u64, u64, Instant)>,
+    net: NetTelemetry,
+    /// Throttled weather icon animation clock (~15 FPS, active only when a weather widget is placed).
+    weather_anim_start: Instant,
+    last_weather_frame: Instant,
+}
+
+#[derive(Clone, Default)]
+struct NetTelemetry {
+    online: bool,
+    kind: String,
+    detail: String,
+    down_kbps: f32,
+    up_kbps: f32,
 }
 
 fn desktop_insert_after(hwnd: HWND) -> HWND {
@@ -266,197 +1159,256 @@ fn place_on_desktop(hwnd: HWND, pos: Option<(i32, i32)>) {
 impl DockWidgets {
     pub fn open(
         mon: &MonitorInfo,
-        items: Vec<String>,
-        position: String,
-        offset: Option<(i32, i32)>,
+        items: &[DesktopWidgetItem],
         look: &'static Look,
         _shared: Option<SharedD3d>,
     ) -> Result<Self> {
-        let scale = mon.scale().max(1.0);
-        let size_dip = 2.0 * WIDGET_MARGIN + 2.0 * WIDGET_TILE + WIDGET_GAP;
-        let size_px = (size_dip * scale).ceil() as i32;
-        let pos = Self::compute_pos(mon, size_px, scale, &position, offset);
-
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                WIDGETS_CLASS,
-                w!("Halo Desktop Widgets"),
-                WS_POPUP,
-                pos.0,
-                pos.1,
-                size_px,
-                size_px,
-                None,
-                None,
-                GetModuleHandleW(None)?,
-                None,
-            )?
-        };
-
-        // Software layered DIB renders directly into `hwnd` via `UpdateLayeredWindowIndirect`
-        // (zero extra GPU swapchain/visual HWND, crisp alpha hit-testing, and sits cleanly on desktop).
-        let mut gfx = match Gfx::new(mon.dpi as f32, hwnd) {
-            Ok(g) => g.software_only(),
-            Err(e) => {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-                return Err(e);
-            }
-        };
-        let _ = gfx.set_surface(size_px, size_px);
-
         let mut w = Self {
-            hwnd,
-            gfx: Some(gfx),
+            windows: Vec::new(),
             dpi: mon.dpi,
             light: look.light,
             look,
-            items,
-            position,
-            offset,
-            pos,
-            size_px,
-            dragging: false,
-            drag_start: (0, 0),
-            initial_pos: (0, 0),
             cpu_prev: None,
             cpu: 0.0,
             mem: 0.0,
             disk: 0.0,
+            mem_used_gb: 0.0,
+            mem_total_gb: 0.0,
+            disk_free_gb: 0,
             live: WidgetLiveData::default(),
             last_poll: Instant::now(),
             dirty: true,
+            lyric_prev_display: String::new(),
+            lyric_curr_display: String::new(),
+            lyric_change_at: None,
+            opt_state: OptimizeState::Idle,
+            net_prev: None,
+            net: NetTelemetry::default(),
+            weather_anim_start: Instant::now(),
+            last_weather_frame: Instant::now(),
         };
+        w.sync_items(mon, items);
         w.sample_telemetry();
         w.paint(mon, look);
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-        place_on_desktop(hwnd, Some(pos));
         Ok(w)
     }
 
-    fn compute_pos(mon: &MonitorInfo, size_px: i32, scale: f32, position: &str, offset: Option<(i32, i32)>) -> (i32, i32) {
-        let wa = mon.work;
-        let margin_gap = ((20.0 - WIDGET_MARGIN) * scale) as i32;
-        let top_gap = ((16.0 - WIDGET_MARGIN) * scale) as i32;
+    pub fn sync_items(&mut self, mon: &MonitorInfo, items: &[DesktopWidgetItem]) -> bool {
+        let capped = &items[..items.len().min(MAX_DESKTOP_WIDGETS)];
+        let mut changed = false;
 
-        match position {
-            "top-left" => (wa.left + margin_gap, wa.top + top_gap),
-            "bottom-right" => (wa.right - margin_gap - size_px, wa.bottom - margin_gap - size_px),
-            "bottom-left" => (wa.left + margin_gap, wa.bottom - margin_gap - size_px),
-            "custom" => {
-                if let Some(off) = offset {
-                    let max_x = (wa.right - size_px).max(wa.left);
-                    let max_y = (wa.bottom - size_px).max(wa.top);
-                    (off.0.clamp(wa.left, max_x), off.1.clamp(wa.top, max_y))
-                } else {
-                    (wa.right - margin_gap - size_px, wa.top + top_gap)
-                }
-            }
-            _ => (wa.right - margin_gap - size_px, wa.top + top_gap),
+        // Remove windows whose id is no longer present
+        let before_len = self.windows.len();
+        self.windows.retain(|w| capped.iter().any(|it| it.id == w.id));
+        if self.windows.len() != before_len {
+            changed = true;
         }
+
+        // Update existing or spawn new windows
+        for item in capped {
+            if item.kind == "none" || item.kind == "span" || item.kind == "strip" {
+                continue;
+            }
+            if let Some(w) = self.windows.iter_mut().find(|w| w.id == item.id) {
+                let mut resized = false;
+                if w.kind != item.kind {
+                    w.kind = item.kind.clone();
+                    w.dirty = true;
+                    changed = true;
+                }
+                if w.size != item.size {
+                    w.size = item.size;
+                    resized = true;
+                    changed = true;
+                }
+                if !w.dragging && w.pos != (item.x, item.y) {
+                    w.pos = WidgetWindow::clamp_pos(mon, (item.x, item.y), w.w_px, w.h_px);
+                    place_on_desktop(w.hwnd, Some(w.pos));
+                    w.dirty = true;
+                    changed = true;
+                }
+                if resized {
+                    w.resize_for_monitor(mon);
+                }
+            } else if let Ok(w) = WidgetWindow::open(mon, item) {
+                unsafe {
+                    let _ = ShowWindow(w.hwnd, SW_SHOWNOACTIVATE);
+                }
+                place_on_desktop(w.hwnd, Some(w.pos));
+                self.windows.push(w);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.sample_network();
+            self.dirty = true;
+        }
+        changed
     }
 
     pub fn set_raised(&self, raised: bool) {
-        if self.hwnd.is_invalid() {
-            return;
-        }
-        if raised {
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        for w in &self.windows {
+            if w.hwnd.is_invalid() {
+                continue;
             }
-        } else {
-            place_on_desktop(self.hwnd, None);
+            if raised {
+                unsafe {
+                    let _ = SetWindowPos(w.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            } else {
+                place_on_desktop(w.hwnd, None);
+            }
         }
     }
 
     pub fn on_monitor_changed(&mut self, mon: &MonitorInfo) {
-        let scale = mon.scale().max(1.0);
-        let size_dip = 2.0 * WIDGET_MARGIN + 2.0 * WIDGET_TILE + WIDGET_GAP;
-        let size_px = (size_dip * scale).ceil() as i32;
         self.dpi = mon.dpi;
-        self.size_px = size_px;
-        self.pos = Self::compute_pos(mon, size_px, scale, &self.position, self.offset);
-        if let Some(gfx) = self.gfx.as_mut() {
-            gfx.set_dpi(mon.dpi as f32);
-            let _ = gfx.set_surface(size_px, size_px);
+        for w in &mut self.windows {
+            w.resize_for_monitor(mon);
         }
-        place_on_desktop(self.hwnd, Some(self.pos));
         self.dirty = true;
-    }
-
-    pub fn widget_at(&self, slot: usize) -> &str {
-        if slot < self.items.len() {
-            &self.items[slot]
-        } else {
-            match slot {
-                0 => "clock",
-                1 => "date",
-                2 => "battery",
-                3 => "system",
-                _ => "none",
-            }
-        }
-    }
-
-    pub fn is_wide_slot(&self, slot: usize) -> bool {
-        (slot == 0 && matches!(self.widget_at(1), "span" | "strip"))
-            || (slot == 2 && matches!(self.widget_at(3), "span" | "strip"))
-    }
-
-    pub fn is_strip_slot(&self, slot: usize) -> bool {
-        (slot == 0 && self.widget_at(1) == "strip") || (slot == 2 && self.widget_at(3) == "strip")
-    }
-
-    pub fn tile_rect(&self, slot: usize) -> Rect {
-        if (slot == 1 || slot == 3) && matches!(self.widget_at(slot), "span" | "strip") {
-            return Rect::new(0.0, 0.0, 0.0, 0.0);
-        }
-        let (col, row) = (slot % 2, slot / 2);
-        let x = WIDGET_MARGIN + col as f32 * (WIDGET_TILE + WIDGET_GAP);
-        let y = WIDGET_MARGIN + row as f32 * (WIDGET_TILE + WIDGET_GAP);
-        let w = if self.is_wide_slot(slot) {
-            2.0 * WIDGET_TILE + WIDGET_GAP
-        } else {
-            WIDGET_TILE
-        };
-        let h = if self.is_strip_slot(slot) {
-            WIDGET_TILE * 0.5 - 4.0
-        } else {
-            WIDGET_TILE
-        };
-        Rect::new(x, y, w, h)
-    }
-
-    pub fn tile_at_point(&self, pt: Point) -> Option<usize> {
-        (0..4).find(|&i| {
-            let k = self.widget_at(i);
-            if k == "none" || k == "span" || k == "strip" {
-                return false;
-            }
-            self.tile_rect(i).contains(pt)
-        })
-    }
-
-    pub fn slot_at_point(&self, pt: Point) -> Option<usize> {
-        (0..4).find(|&i| self.tile_rect(i).contains(pt))
     }
 
     pub fn has_live_lyrics(&self) -> bool {
         self.live.media_playing
             && (!self.live.media_lyric.is_empty() || !self.live.media_title.is_empty())
-            && (0..4).any(|i| self.widget_at(i) == "media")
+            && self.windows.iter().any(|w| {
+                matches!(
+                    w.kind.as_str(),
+                    "media" | "lyric_editorial" | "lyric_sleeve" | "lyric_compact"
+                )
+            })
+    }
+
+    pub fn is_animating(&self) -> bool {
+        if let Some(t0) = self.lyric_change_at {
+            if t0.elapsed().as_secs_f32() < 0.50 {
+                return true;
+            }
+        }
+        matches!(self.opt_state, OptimizeState::Cleaning { .. })
+    }
+
+    pub fn lyric_fade_progress(&self) -> f32 {
+        match self.lyric_change_at {
+            Some(t0) => {
+                let raw = (t0.elapsed().as_secs_f32() / 0.48).clamp(0.0, 1.0);
+                // Smooth cubic ease-out: 1 - (1 - t)^3
+                1.0 - (1.0 - raw).powi(3)
+            }
+            None => 1.0,
+        }
+    }
+
+    pub fn begin_optimize(&mut self) {
+        self.opt_state = OptimizeState::Cleaning { started: Instant::now() };
+        self.dirty = true;
+    }
+
+    pub fn finish_optimize(&mut self, freed_mb: u64) {
+        self.sample_telemetry();
+        self.opt_state = OptimizeState::Done { freed_mb, at: Instant::now() };
+        self.dirty = true;
     }
 
     pub fn needs_frame(&self) -> bool {
-        self.dirty || self.dragging
+        self.dirty || self.windows.iter().any(|w| w.dirty || w.dragging) || self.is_animating()
     }
 
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    pub fn has_network_widget(&self) -> bool {
+        self.windows.iter().any(|w| w.kind == "network")
+    }
+
+    pub fn has_weather_widget(&self) -> bool {
+        self.windows.iter().any(|w| matches!(w.kind.as_str(), "weather" | "clock_weather"))
+    }
+
+    pub fn has_battery_widget(&self) -> bool {
+        self.windows.iter().any(|w| matches!(w.kind.as_str(), "battery" | "battery_wide"))
+    }
+
+    pub fn has_fps_widget(&self) -> bool {
+        self.windows.iter().any(|w| w.kind == "fps")
+    }
+
+    /// True when at least one placed widget displays live seconds (analog clock,
+    /// wide Swiss clock, active Pomodoro countdown, or playing media scrubber).
+    pub fn has_second_tick_widget(&self) -> bool {
+        self.windows.iter().any(|w| match w.kind.as_str() {
+            "clock" => true,
+            "clock_weather" => w.size == DesktopWidgetSize::Wide4x2,
+            "focus" => self.live.focus_active,
+            "media" | "lyric_editorial" | "lyric_sleeve" | "lyric_compact" => self.live.media_playing,
+            _ => false,
+        })
+    }
+
+    /// Advances weather icon animation at ~15 FPS (66 ms interval) only for weather tiles.
+    /// Pauses completely when `allow_motion` is false (locked, display off, battery saver, reduce motion)
+    /// or when no weather widget is active.
+    pub fn tick_weather_anim(&mut self, allow_motion: bool) -> bool {
+        if !allow_motion || !self.has_weather_widget() {
+            return false;
+        }
+        // 66 ms (~15 FPS): smooth rain/sun/cloud motion at 4x lower CPU than 60 FPS.
+        if self.last_weather_frame.elapsed().as_millis() >= 66 {
+            self.last_weather_frame = Instant::now();
+            for w in &mut self.windows {
+                if matches!(w.kind.as_str(), "weather" | "clock_weather") {
+                    w.dirty = true;
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Samples only the active internet-routed adapter (`GetBestInterface` + `GetIfEntry2`).
+    /// Does nothing if no "network" widget is active (0% CPU when unused).
+    pub fn sample_network(&mut self) {
+        if !self.has_network_widget() {
+            self.net_prev = None;
+            return;
+        }
+        let Some((luid, in_octets, out_octets, kind, detail)) = query_active_network() else {
+            self.net_prev = None;
+            self.net = NetTelemetry {
+                online: false,
+                kind: "Offline".to_string(),
+                detail: "No internet".to_string(),
+                down_kbps: 0.0,
+                up_kbps: 0.0,
+            };
+            return;
+        };
+        let now = Instant::now();
+        let (down_kbps, up_kbps) = match self.net_prev {
+            Some((prev_luid, prev_in, prev_out, prev_at)) if prev_luid == luid => {
+                let dt = now.duration_since(prev_at).as_secs_f64();
+                if dt >= 0.25 {
+                    let dn = in_octets.saturating_sub(prev_in) as f64 / 1024.0 / dt;
+                    let up = out_octets.saturating_sub(prev_out) as f64 / 1024.0 / dt;
+                    (dn as f32, up as f32)
+                } else {
+                    (self.net.down_kbps, self.net.up_kbps)
+                }
+            }
+            _ => (0.0, 0.0),
+        };
+        self.net_prev = Some((luid, in_octets, out_octets, now));
+        self.net = NetTelemetry {
+            online: true,
+            kind,
+            detail,
+            down_kbps,
+            up_kbps,
+        };
     }
 
     pub fn sample_telemetry(&mut self) {
@@ -473,9 +1425,20 @@ impl DockWidgets {
             }
             self.cpu_prev = Some((id, tot));
         }
-        self.mem = query_memory();
-        self.disk = query_disk();
+        let (mem_frac, used_gb, total_gb) = query_memory_detail();
+        self.mem = mem_frac;
+        self.mem_used_gb = used_gb;
+        self.mem_total_gb = total_gb;
+        let (disk_frac, free_gb) = query_disk_detail();
+        self.disk = disk_frac;
+        self.disk_free_gb = free_gb;
+        self.sample_network();
         self.last_poll = Instant::now();
+        if let OptimizeState::Done { at, .. } = self.opt_state {
+            if at.elapsed().as_secs() >= 12 {
+                self.opt_state = OptimizeState::Idle;
+            }
+        }
     }
 
     pub fn check_periodic_tick(&mut self) -> bool {
@@ -488,33 +1451,13 @@ impl DockWidgets {
         }
     }
 
-    pub fn set_items(&mut self, items: Vec<String>) -> bool {
-        if self.items != items {
-            self.items = items;
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn set_live_data(&mut self, live: WidgetLiveData) -> bool {
         if self.live != live {
+            if live.media_lyric != self.lyric_curr_display {
+                self.lyric_prev_display = std::mem::replace(&mut self.lyric_curr_display, live.media_lyric.clone());
+                self.lyric_change_at = Some(Instant::now());
+            }
             self.live = live;
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn set_position_and_offset(&mut self, mon: &MonitorInfo, position: String, offset: Option<(i32, i32)>) -> bool {
-        if self.position != position || self.offset != offset {
-            self.position = position;
-            self.offset = offset;
-            let scale = mon.scale().max(1.0);
-            self.pos = Self::compute_pos(mon, self.size_px, scale, &self.position, self.offset);
-            place_on_desktop(self.hwnd, Some(self.pos));
             self.dirty = true;
             true
         } else {
@@ -537,49 +1480,34 @@ impl DockWidgets {
         }
     }
 
-    pub fn paint(&mut self, mon: &MonitorInfo, look: &'static Look) {
-        let scale = mon.scale().max(1.0);
-        let size_dip = 2.0 * WIDGET_MARGIN + 2.0 * WIDGET_TILE + WIDGET_GAP;
-        let size_px = (size_dip * scale).ceil() as i32;
-
-        if let Some(gfx) = self.gfx.as_mut() {
-            if size_px != self.size_px {
-                self.size_px = size_px;
-                let _ = gfx.set_surface(size_px, size_px);
-            }
-        }
-
-        let widgets: [String; 4] = [
-            self.widget_at(0).to_string(),
-            self.widget_at(1).to_string(),
-            self.widget_at(2).to_string(),
-            self.widget_at(3).to_string(),
-        ];
+    pub fn paint(&mut self, _mon: &MonitorInfo, look: &'static Look) {
+        let global_dirty = self.dirty || self.is_animating();
         let cpu = self.cpu;
         let mem = self.mem;
         let disk = self.disk;
         let live = self.live.clone();
-        let pos = self.pos;
-
-        let tile_rects: [Rect; 4] = [
-            self.tile_rect(0),
-            self.tile_rect(1),
-            self.tile_rect(2),
-            self.tile_rect(3),
-        ];
-
-        let Some(gfx) = self.gfx.as_mut() else { return };
-        let dirty_rect = RECT { left: 0, top: 0, right: self.size_px, bottom: self.size_px };
-        let Ok(mut c) = gfx.begin(dirty_rect) else { return };
-
+        let lyric_fade = self.lyric_fade_progress();
+        let lyric_prev_anim = self.lyric_prev_display.clone();
+        let opt_state = self.opt_state;
+        let mem_used_gb = self.mem_used_gb;
+        let disk_free_gb = self.disk_free_gb;
+        let net = self.net.clone();
+        let weather_phase = self.weather_anim_start.elapsed().as_secs_f32();
         let t = clock::local_now();
 
-        for i in 0..4 {
-            let kind = &widgets[i];
-            if kind == "none" || kind == "span" || kind == "strip" {
+        for w in &mut self.windows {
+            if !global_dirty && !w.dirty {
                 continue;
             }
-            let tr = tile_rects[i];
+            let tr = w.tile_rect();
+            let pos = w.pos;
+            let w_px = w.w_px;
+            let h_px = w.h_px;
+            let kind = w.kind.as_str();
+
+            let Some(gfx) = w.gfx.as_mut() else { continue };
+            let dirty_rect = RECT { left: 0, top: 0, right: w_px, bottom: h_px };
+            let Ok(mut c) = gfx.begin(dirty_rect) else { continue };
 
             // True Halo Island Liquid Glass / Theme card
             if look.material == halo_core::look::Material::Glass {
@@ -588,30 +1516,44 @@ impl DockWidgets {
                 crate::pill::shape::draw_body(&mut c, tr, WIDGET_RADIUS, look.ground, Some(look.border));
             }
 
-            match kind.as_str() {
+            match kind {
                 "clock" => Self::draw_analog_clock(&mut c, tr, &t, look),
-                "digital_clock" => Self::draw_digital_clock(&mut c, tr, &t, look),
+                "digital_clock" => Self::draw_digital_clock(&mut c, tr, &t, look, &live),
+                "clock_weather" => Self::draw_clock_weather_tile(&mut c, tr, &t, look, &live, weather_phase),
                 "date" | "calendar" => Self::draw_date_tile(&mut c, tr, &t, look),
-                "battery" => Self::draw_battery_tile(&mut c, tr, look),
-                "system" => Self::draw_system_tile_stats(&mut c, tr, look, cpu, mem, disk),
+                "battery" => Self::draw_battery_tile(&mut c, tr, look, &live),
+                "battery_wide" => Self::draw_battery_wide_tile(&mut c, tr, look, &live),
+                "system" => Self::draw_system_tile_stats(&mut c, tr, look, &live, cpu, mem, disk, mem_used_gb, disk_free_gb),
+                "hw_strip" => Self::draw_hw_strip_tile(&mut c, tr, &live, cpu, mem, disk),
                 "fps" => Self::draw_fps_tile(&mut c, tr, look, &live, cpu, mem),
-                "media" => Self::draw_media_tile(&mut c, tr, look, &live),
-                "weather" => Self::draw_weather_tile(&mut c, tr, look, &live),
+                "media" => Self::draw_media_tile(&mut c, tr, look, &live, &lyric_prev_anim, lyric_fade),
+                "lyric_editorial" => Self::draw_lyric_editorial(&mut c, tr, look, &live, &lyric_prev_anim, lyric_fade),
+                "lyric_sleeve" => Self::draw_lyric_sleeve(&mut c, tr, look, &live, &lyric_prev_anim, lyric_fade),
+                "lyric_compact" => Self::draw_lyric_compact(&mut c, tr, look, &live, &lyric_prev_anim, lyric_fade),
+                "weather" => Self::draw_weather_tile(&mut c, tr, look, &live, &t, weather_phase),
+                "daylight" => Self::draw_daylight_tile(&mut c, tr, look, &t),
+                "world_clock" => Self::draw_world_clock_tile(&mut c, tr, look, &t),
+                "optimize" => Self::draw_optimize_tile(&mut c, tr, look, mem, opt_state, false),
+                "optimize_compact" => Self::draw_optimize_tile(&mut c, tr, look, mem, opt_state, true),
+                "network" => Self::draw_network_tile(&mut c, tr, look, &net),
                 "focus" => Self::draw_focus_tile(&mut c, tr, look, &live),
-                "tasks" => Self::draw_tasks_tile(&mut c, tr, look, &live),
+                "tasks" => Self::draw_tasks_tile(&mut c, tr, &t, look, &live),
                 "prayer" => Self::draw_prayer_tile(&mut c, tr, look, &live),
-                _ => {}
+                _ => {
+                    let _ = (mem_used_gb, disk_free_gb);
+                }
+            }
+
+            drop(c);
+            let _ = gfx.end();
+            let _ = gfx.present(pos.0, pos.1);
+            w.dirty = false;
+
+            if !w.dragging {
+                place_on_desktop(w.hwnd, None);
             }
         }
-
-        drop(c);
-        let _ = gfx.end();
-        let _ = gfx.present(pos.0, pos.1);
         self.dirty = false;
-
-        if !self.dragging {
-            place_on_desktop(self.hwnd, None);
-        }
     }
 
     fn draw_glass_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look) {
@@ -659,33 +1601,39 @@ impl DockWidgets {
         Rect::new(x, y, WIDGET_TILE, WIDGET_TILE)
     }
 
+    /// Clock B · Braun Precision Analog (clean dial ring + date aperture + signal second hand).
     fn draw_analog_clock(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, look: &Look) {
+        let pal = WidgetPalette::from_look(look);
         let center = Point::new(tr.x + tr.w * 0.5, tr.y + tr.h * 0.5);
-        let r = 62.0;
-        let accent = look.accent.unwrap_or(ORANGE);
+        let r = 60.0;
+        c.stroke_circle(center, r + 2.0, pal.hairline, 1.2);
 
-        // Dial markers
         for i in 0..12 {
             let a = i as f32 * PI / 6.0;
             let (sa, ca) = (a.sin(), -a.cos());
             let r0 = if i % 3 == 0 { r - 9.0 } else { r - 5.0 };
             let p0 = Point::new(center.x + r0 * sa, center.y + r0 * ca);
             let p1 = Point::new(center.x + r * sa, center.y + r * ca);
-            let w = if i % 3 == 0 { 2.5 } else { 1.5 };
-            let col = if i % 3 == 0 { look.ink.with_alpha(0.92) } else { look.ink.with_alpha(0.45) };
+            let w = if i % 3 == 0 { 2.2 } else { 1.2 };
+            let col = if i % 3 == 0 { pal.ink1 } else { pal.ink3 };
             c.line(p0, p1, col, w);
         }
+
+        // Date aperture at 3 o'clock
+        let ap = Rect::new(center.x + 17.0, center.y - 7.0, 18.0, 14.0);
+        c.fill_rrect(ap, 3.0, pal.surface_sub);
+        let ds = format!("{:02}", t.day);
+        let dst = TextStyle::new(8.5).weight(Weight::Semibold).tabular().color(pal.ink1).align(Align::Center);
+        c.text(&ds, Rect::new(ap.x, ap.y + 2.0, ap.w, 10.0), &dst);
 
         let hr = (t.hour % 12) as f32 + t.minute as f32 / 60.0;
         let min = t.minute as f32 + t.second as f32 / 60.0;
         let sec = t.second as f32;
 
-        // Hands
-        Self::draw_hand(c, center, hr * PI / 6.0, 36.0, 4.0, look.ink, 6.0);
-        Self::draw_hand(c, center, min * PI / 30.0, 52.0, 2.5, look.ink, 8.0);
-        Self::draw_hand(c, center, sec * PI / 30.0, 56.0, 1.5, accent, 12.0);
-
-        c.fill_circle(center, 3.5, accent);
+        Self::draw_hand(c, center, hr * PI / 6.0, 34.0, 3.4, pal.ink1, 5.0);
+        Self::draw_hand(c, center, min * PI / 30.0, 48.0, 2.2, pal.ink1, 7.0);
+        Self::draw_hand(c, center, sec * PI / 30.0, 52.0, 1.3, pal.signal, 10.0);
+        c.fill_circle(center, 3.2, pal.signal);
     }
 
     fn draw_hand(c: &mut Canvas<'_>, center: Point, angle: f32, len: f32, width: f32, col: Color, tail: f32) {
@@ -695,90 +1643,664 @@ impl DockWidgets {
         c.line(p0, p1, col, width);
     }
 
-    fn draw_digital_clock(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, look: &Look) {
+    /// Clock A · Standby Stacked Numerals (1x1).
+    fn draw_digital_clock(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, look: &Look, live: &WidgetLiveData) {
+        let pal = WidgetPalette::from_look(look);
         let day_idx = (t.weekday() as usize).min(6);
         let m_idx = (t.month as usize).saturating_sub(1).min(11);
-        let header = format!("{}, {} {}", DAYS[day_idx], t.day, MONTHS[m_idx]).to_uppercase();
+        let loc = if !live.weather_city.is_empty() {
+            live.weather_city.to_uppercase()
+        } else if !live.prayer_place.is_empty() {
+            live.prayer_place.to_uppercase()
+        } else {
+            "LOCAL TIME".to_string()
+        };
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        c.text(&loc, Rect::new(tr.x + 16.0, tr.y + 14.0, tr.w - 32.0, 13.0), &head_st);
 
-        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(look.accent.unwrap_or(RED)).align(Align::Center);
-        c.text(&header, Rect::new(tr.x + 8.0, tr.y + 24.0, tr.w - 16.0, 14.0), &head_st);
+        let hr_st = TextStyle::new(46.0).weight(Weight::Regular).tabular().color(pal.ink1);
+        let min_st = TextStyle::new(46.0).weight(Weight::Bold).tabular().color(pal.ink1);
+        c.text(&format!("{:02}", t.hour), Rect::new(tr.x + 16.0, tr.y + 32.0, tr.w - 32.0, 48.0), &hr_st);
+        c.text(&format!("{:02}", t.minute), Rect::new(tr.x + 16.0, tr.y + 76.0, tr.w - 32.0, 48.0), &min_st);
 
-        let time_str = format!("{:02}:{:02}", t.hour, t.minute);
-        let time_st = TextStyle::new(38.0).weight(Weight::Bold).color(look.ink).align(Align::Center);
-        c.text(&time_str, Rect::new(tr.x + 8.0, tr.y + 54.0, tr.w - 16.0, 44.0), &time_st);
-
-        let ampm = if t.hour >= 12 { "PM" } else { "AM" };
-        let sec_str = format!("{:02}s  {}", t.second, ampm);
-        let sec_st = TextStyle::new(12.0).weight(Weight::Medium).color(look.ink.with_alpha(0.66)).align(Align::Center);
-        c.text(&sec_str, Rect::new(tr.x + 8.0, tr.y + 104.0, tr.w - 16.0, 16.0), &sec_st);
+        let short_day = &DAYS[day_idx][..3];
+        let short_mon = &MONTHS[m_idx][..3];
+        let foot = format!("{short_day}, {} {short_mon}", t.day);
+        let foot_st = TextStyle::new(11.0).weight(Weight::Medium).color(pal.ink2);
+        c.text(&foot, Rect::new(tr.x + 16.0, tr.bottom() - 26.0, tr.w - 32.0, 14.0), &foot_st);
     }
 
+    /// Clock C · Wide Swiss Clock & Weather (4x2 / 2x2).
+    fn draw_clock_weather_tile(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, look: &Look, live: &WidgetLiveData, weather_phase: f32) {
+        let pal = WidgetPalette::from_look(look);
+        let wide = tr.w > WIDGET_TILE + 20.0;
+        let day_idx = (t.weekday() as usize).min(6);
+        let m_idx = (t.month as usize).saturating_sub(1).min(11);
+        let hdr = format!("{} · {} {} {}", DAYS[day_idx], t.day, MONTHS[m_idx].to_uppercase(), t.year);
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        c.text(&hdr, Rect::new(tr.x + 16.0, tr.y + 15.0, tr.w - 32.0, 13.0), &head_st);
+
+        let time_s = format!("{:02}:{:02}", t.hour, t.minute);
+        let big_st = TextStyle::new(if wide { 52.0 } else { 36.0 }).weight(Weight::Semibold).tabular().color(pal.ink1);
+        c.text(&time_s, Rect::new(tr.x + 16.0, tr.y + 46.0, if wide { 170.0 } else { tr.w - 32.0 }, 56.0), &big_st);
+
+        let wkind = WeatherKind::from_wmo(live.weather_code, &live.weather_desc, t.hour);
+        let temp_s = live.weather_temp_c.map(|v| format!("{v}°")).unwrap_or_else(|| "—°".into());
+        if wide {
+            draw_weather_icon(c, tr.right() - 88.0, tr.y + 62.0, 30.0, wkind, weather_phase, look.light);
+            let t_st = TextStyle::new(22.0).weight(Weight::Medium).tabular().color(pal.ink1).align(Align::Right);
+            c.text(&temp_s, Rect::new(tr.right() - 72.0, tr.y + 50.0, 56.0, 26.0), &t_st);
+            let desc_lbl = wkind.label();
+            let city = if !live.weather_city.is_empty() {
+                format!("{desc_lbl} · {}", live.weather_city)
+            } else {
+                desc_lbl.to_string()
+            };
+            let c_st = TextStyle::new(10.5).color(pal.ink2).align(Align::Right);
+            c.text(&city, Rect::new(tr.right() - 168.0, tr.y + 82.0, 152.0, 15.0), &c_st);
+        }
+        let foot_st = TextStyle::new(10.5).color(pal.ink3);
+        if wide {
+            let leap = (t.year % 4 == 0 && t.year % 100 != 0) || t.year % 400 == 0;
+            let mdays = [31u32, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            let doy: u32 = mdays.iter().take((t.month as usize).saturating_sub(1)).sum::<u32>() + t.day as u32;
+            let wk = ((doy + 6) / 7).max(1);
+            c.text(&format!("Sec {:02}", t.second), Rect::new(tr.x + 16.0, tr.bottom() - 26.0, 110.0, 14.0), &foot_st);
+            let r_st = TextStyle::new(10.5).color(pal.ink3).align(Align::Right);
+            c.text(&format!("Week {wk} · Day {doy}"), Rect::new(tr.right() - 156.0, tr.bottom() - 26.0, 140.0, 14.0), &r_st);
+        } else {
+            let foot = format!("{temp_s} · {}", if live.weather_city.is_empty() { "Local" } else { &live.weather_city });
+            c.text(&foot, Rect::new(tr.x + 16.0, tr.bottom() - 26.0, tr.w - 32.0, 14.0), &foot_st);
+        }
+    }
+
+    /// Calendar · Monthly Mini Grid (1x1).
     fn draw_date_tile(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, look: &Look) {
-        let day_idx = (t.weekday() as usize).min(6);
+        let pal = WidgetPalette::from_look(look);
         let m_idx = (t.month as usize).saturating_sub(1).min(11);
+        let head_st = TextStyle::new(10.5).weight(Weight::Bold).color(pal.signal);
+        c.text(&MONTHS[m_idx].to_uppercase(), Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 14.0), &head_st);
 
-        let head_st = TextStyle::new(12.0).weight(Weight::Bold).color(look.accent.unwrap_or(RED)).align(Align::Center);
-        c.text(DAYS[day_idx], Rect::new(tr.x + 8.0, tr.y + 24.0, tr.w - 16.0, 16.0), &head_st);
+        let days_in_month = match t.month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => if (t.year % 4 == 0 && t.year % 100 != 0) || t.year % 400 == 0 { 29 } else { 28 },
+            _ => 30,
+        };
+        // Monday-first offset (0=Mon..6=Sun)
+        let today_mon0 = (t.weekday() as i32 + 6) % 7;
+        let first_mon0 = ((today_mon0 - (t.day as i32 - 1)) % 7 + 7) % 7;
 
-        let day_str = format!("{}", t.day);
-        let day_st = TextStyle::new(56.0).weight(Weight::Regular).color(look.ink).align(Align::Center);
-        c.text(&day_str, Rect::new(tr.x + 8.0, tr.y + 44.0, tr.w - 16.0, 60.0), &day_st);
+        let col_w = (tr.w - 24.0) / 7.0;
+        let hdrs = ["M", "T", "W", "T", "F", "S", "S"];
+        let h_st = TextStyle::new(8.5).weight(Weight::Semibold).color(pal.ink3).align(Align::Center);
+        for (i, h) in hdrs.iter().enumerate() {
+            c.text(h, Rect::new(tr.x + 12.0 + i as f32 * col_w, tr.y + 34.0, col_w, 12.0), &h_st);
+        }
 
-        let mon_st = TextStyle::new(13.0).weight(Weight::Medium).color(look.ink.with_alpha(0.80)).align(Align::Center);
-        c.text(MONTHS[m_idx], Rect::new(tr.x + 8.0, tr.y + 122.0, tr.w - 16.0, 18.0), &mon_st);
+        let d_st = TextStyle::new(9.5).weight(Weight::Medium).tabular().color(pal.ink2).align(Align::Center);
+        let today_st = TextStyle::new(9.5).weight(Weight::Bold).tabular().color(Color::white(1.0)).align(Align::Center);
+        for day in 1..=days_in_month {
+            let cell = first_mon0 + (day as i32 - 1);
+            let col = cell % 7;
+            let row = cell / 7;
+            if row > 5 {
+                break;
+            }
+            let cx = tr.x + 12.0 + col as f32 * col_w;
+            let cy = tr.y + 49.0 + row as f32 * 17.5;
+            if day == t.day {
+                c.fill_circle(Point::new(cx + col_w * 0.5, cy + 6.5), 8.0, pal.signal);
+                c.text(&day.to_string(), Rect::new(cx, cy, col_w, 13.0), &today_st);
+            } else {
+                c.text(&day.to_string(), Rect::new(cx, cy, col_w, 13.0), &d_st);
+            }
+        }
     }
 
-    fn draw_battery_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look) {
-        let (pct, plugged, charging) = query_power();
-        let center = Point::new(tr.x + tr.w * 0.5, tr.y + tr.h * 0.44);
-        let r = 46.0;
-        let w = 11.0;
+    /// World Clock · Airport-Code Monochrome (KUL / TYO / LON).
+    fn draw_world_clock_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, t: &LocalDateTime) {
+        let pal = WidgetPalette::from_look(look);
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        c.text("WORLD CLOCK", Rect::new(tr.x + 16.0, tr.y + 14.0, tr.w - 32.0, 13.0), &head_st);
 
-        let col = if pct <= 20 && !plugged { RED } else { GREEN };
-        let track = look.ink.with_alpha(if look.light { 0.14 } else { 0.16 });
-        c.ring(center, r, w, pct as f32 / 100.0, track, col);
+        let zones: [(&str, i32, &str); 3] = [("KUL", 0, "Local"), ("TYO", 1, "+1 hr"), ("LON", -8, "-8 hrs")];
+        let wide = tr.w > WIDGET_TILE + 20.0;
+        let count = if wide { 3 } else { 2 };
+        let col_w = (tr.w - 32.0) / count as f32;
+        let code_st = TextStyle::new(10.5).weight(Weight::Bold).color(pal.ink2);
+        let time_st = TextStyle::new(if wide { 20.0 } else { 16.5 }).weight(Weight::Semibold).tabular().color(pal.ink1);
+        let sub_st = TextStyle::new(9.5).color(pal.ink3);
 
-        let pct_str = format!("{pct}%");
-        let pct_st = TextStyle::new(24.0).weight(Weight::Semibold).color(look.ink).align(Align::Center);
-        c.text(&pct_str, Rect::new(center.x - 40.0, center.y - 14.0, 80.0, 28.0), &pct_st);
-
-        let state = if charging { "Charging" } else if plugged { "Power Adapter" } else { "Battery" };
-        let state_st = TextStyle::new(10.0).weight(Weight::Medium).color(look.ink.with_alpha(0.66)).align(Align::Center);
-        c.text(state, Rect::new(tr.x + 8.0, tr.y + 124.0, tr.w - 16.0, 16.0), &state_st);
+        for (i, (code, off, lbl)) in zones.iter().take(count).enumerate() {
+            let x = tr.x + 16.0 + i as f32 * col_w;
+            if i > 0 {
+                c.line(Point::new(x - 6.0, tr.y + 44.0), Point::new(x - 6.0, tr.y + 114.0), pal.hairline, 1.0);
+            }
+            let h = ((t.hour as i32 + off) % 24 + 24) % 24;
+            let day_tag = if (6..19).contains(&h) { "Day" } else { "Night" };
+            c.text(code, Rect::new(x, tr.y + 42.0, col_w - 8.0, 14.0), &code_st);
+            c.text(&format!("{h:02}:{:02}", t.minute), Rect::new(x, tr.y + 62.0, col_w - 8.0, 26.0), &time_st);
+            c.text(&format!("{lbl} · {day_tag}"), Rect::new(x, tr.y + 92.0, col_w - 8.0, 14.0), &sub_st);
+        }
+        let foot_st = TextStyle::new(9.5).color(pal.ink3);
+        c.text("Synced to system clock", Rect::new(tr.x + 16.0, tr.bottom() - 24.0, tr.w - 32.0, 13.0), &foot_st);
     }
 
-    fn draw_system_tile_stats(c: &mut Canvas<'_>, tr: Rect, look: &Look, cpu: f32, mem: f32, disk: f32) {
-        let head_st = TextStyle::new(11.0).weight(Weight::Bold).color(look.ink.with_alpha(0.58));
-        c.text("SYSTEM", Rect::new(tr.x + 16.0, tr.y + 16.0, 100.0, 14.0), &head_st);
+    /// Daylight · Minimal Horizon Curve (1x1).
+    fn draw_daylight_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, t: &LocalDateTime) {
+        let pal = WidgetPalette::from_look(look);
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        c.text("DAYLIGHT", Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 13.0), &head_st);
 
-        let pad = 16.0;
-        let bw = tr.w - 2.0 * pad;
-        let mut ry = tr.y + 40.0;
+        // Horizon baseline
+        let hy = tr.y + 96.0;
+        let x0 = tr.x + 16.0;
+        let x1 = tr.right() - 16.0;
+        c.line(Point::new(x0, hy), Point::new(x1, hy), pal.hairline, 1.2);
 
-        let items = [
-            ("CPU", cpu, BLUE),
-            ("RAM", mem, PURPLE),
-            ("SSD", disk, YELLOW),
+        // Smooth parabolic sun arc from 07:00 to 19:00
+        let mins = t.hour as f32 * 60.0 + t.minute as f32;
+        let frac = ((mins - 420.0) / 720.0).clamp(0.0, 1.0);
+        let steps = 24usize;
+        let mut prev_pt = Point::new(x0, hy);
+        for s in 1..=steps {
+            let u = s as f32 / steps as f32;
+            let px = x0 + (x1 - x0) * u;
+            let py = hy - 44.0 * (4.0 * u * (1.0 - u));
+            let pt = Point::new(px, py);
+            let col = if u <= frac { pal.amber } else { pal.ink3 };
+            let w = if u <= frac { 2.2 } else { 1.4 };
+            c.line(prev_pt, pt, col, w);
+            prev_pt = pt;
+        }
+        let sx = x0 + (x1 - x0) * frac;
+        let sy = hy - 44.0 * (4.0 * frac * (1.0 - frac));
+        c.fill_circle(Point::new(sx, sy), 4.5, pal.amber);
+
+        let st_l = TextStyle::new(10.0).weight(Weight::Medium).tabular().color(pal.ink2);
+        let st_r = TextStyle::new(10.0).weight(Weight::Medium).tabular().color(pal.ink2).align(Align::Right);
+        c.text("07:03", Rect::new(x0, tr.bottom() - 28.0, 54.0, 14.0), &st_l);
+        c.text("19:01", Rect::new(x1 - 54.0, tr.bottom() - 28.0, 54.0, 14.0), &st_r);
+    }
+
+    fn draw_hw_strip_tile(c: &mut Canvas<'_>, tr: Rect, live: &WidgetLiveData, cpu: f32, mem: f32, disk: f32) {
+        let cyan = Color::hex(0x4CC2FF);
+        c.text("HARDWARE", Rect::new(tr.x + 12.0, tr.y + 12.0, tr.w - 24.0, 14.0), &TextStyle::new(10.0).weight(Weight::Bold).color(cyan));
+        let fps_s = live.fps.map(|f| format!("{f}")).unwrap_or_else(|| "—".into());
+        let rows: [(&str, String, Option<f32>, Color); 4] = [
+            ("FPS", fps_s, None, cyan),
+            ("CPU", format!("{:.0}%", (cpu * 100.0).clamp(0.0, 100.0)), Some(cpu.clamp(0.0, 1.0)), cyan),
+            ("RAM", format!("{:.0}%", (mem * 100.0).clamp(0.0, 100.0)), Some(mem.clamp(0.0, 1.0)), ORANGE),
+            ("DISK", format!("{:.0}%", (disk * 100.0).clamp(0.0, 100.0)), Some(disk.clamp(0.0, 1.0)), RED),
+        ];
+        let mut y = tr.y + 30.0;
+        for (lbl, val, frac, col) in rows {
+            let box_r = Rect::new(tr.x + 10.0, y, tr.w - 20.0, 28.0);
+            c.fill_rrect(box_r, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.06));
+            c.text(lbl, Rect::new(box_r.x + 8.0, box_r.y + 5.0, 44.0, 14.0), &TextStyle::new(10.0).weight(Weight::Bold).color(Color::white(0.55)));
+            c.text(&val, Rect::new(box_r.x + 48.0, box_r.y + 4.0, box_r.w - 56.0, 16.0), &TextStyle::new(12.5).weight(Weight::Bold).tabular().color(Color::white(0.96)).align(Align::Right));
+            if let Some(f) = frac {
+                let bar = Rect::new(box_r.x + 8.0, box_r.bottom() - 5.0, box_r.w - 16.0, 2.5);
+                c.fill_rrect(bar, 1.25, Color::white(0.14));
+                if f > 0.01 {
+                    c.fill_rrect(Rect::new(bar.x, bar.y, (bar.w * f).max(3.0), bar.h), 1.25, col);
+                }
+            }
+            y += 31.0;
+        }
+    }
+
+    fn battery_level_color(dev: &BatteryDevice, pal: &WidgetPalette) -> Color {
+        if dev.charging {
+            pal.ok
+        } else if dev.percent <= 20 && !dev.plugged {
+            pal.signal
+        } else if dev.percent <= 35 && !dev.plugged {
+            pal.amber
+        } else {
+            pal.ok
+        }
+    }
+
+    /// Minimal vector glyph for a battery device inside a ring or row badge.
+    fn draw_battery_device_icon(c: &mut Canvas<'_>, center: Point, size: f32, kind: BatteryDeviceKind, charging: bool, col: Color) {
+        if charging {
+            let g_st = TextStyle::new(size * 1.15).weight(Weight::Bold).color(col).align(Align::Center);
+            c.text("⚡", Rect::new(center.x - size, center.y - size * 0.68, size * 2.0, size * 1.4), &g_st);
+            return;
+        }
+        let s = size * 0.5;
+        let sw = (size * 0.12).clamp(1.2, 2.0);
+        match kind {
+            BatteryDeviceKind::Pc => {
+                // Clean laptop silhouette: screen + thin base
+                c.stroke_rrect(Rect::new(center.x - s * 0.85, center.y - s * 0.65, s * 1.7, s * 1.05), 1.8, col, sw);
+                c.line(
+                    Point::new(center.x - s * 1.08, center.y + s * 0.62),
+                    Point::new(center.x + s * 1.08, center.y + s * 0.62),
+                    col,
+                    sw * 1.15,
+                );
+            }
+            BatteryDeviceKind::Audio => {
+                // Compact Bluetooth speaker / audio cabinet with woofer circle + tweeter dot
+                c.stroke_rrect(Rect::new(center.x - s * 0.62, center.y - s * 0.88, s * 1.24, s * 1.76), 2.4, col, sw);
+                c.fill_circle(Point::new(center.x, center.y - s * 0.42), (s * 0.16).max(1.2), col);
+                c.stroke_circle(Point::new(center.x, center.y + s * 0.24), (s * 0.34).max(2.0), col, sw);
+            }
+            BatteryDeviceKind::Mouse => {
+                c.stroke_rrect(Rect::new(center.x - s * 0.55, center.y - s * 0.82, s * 1.1, s * 1.64), s * 0.55, col, sw);
+                c.line(Point::new(center.x, center.y - s * 0.46), Point::new(center.x, center.y - s * 0.12), col, sw);
+            }
+            BatteryDeviceKind::Keyboard => {
+                c.stroke_rrect(Rect::new(center.x - s * 0.95, center.y - s * 0.52, s * 1.9, s * 1.04), 2.0, col, sw);
+                c.line(Point::new(center.x - s * 0.55, center.y + s * 0.16), Point::new(center.x + s * 0.55, center.y + s * 0.16), col, sw);
+            }
+            BatteryDeviceKind::Gamepad => {
+                c.stroke_rrect(Rect::new(center.x - s * 0.92, center.y - s * 0.48, s * 1.84, s * 0.96), s * 0.48, col, sw);
+                c.fill_circle(Point::new(center.x - s * 0.4, center.y), (s * 0.16).max(1.2), col);
+                c.fill_circle(Point::new(center.x + s * 0.4, center.y), (s * 0.16).max(1.2), col);
+            }
+            BatteryDeviceKind::Bluetooth => {
+                // Crisp Bluetooth rune
+                c.line(Point::new(center.x, center.y - s * 0.85), Point::new(center.x, center.y + s * 0.85), col, sw);
+                c.line(Point::new(center.x, center.y - s * 0.85), Point::new(center.x + s * 0.52, center.y - s * 0.32), col, sw);
+                c.line(Point::new(center.x + s * 0.52, center.y - s * 0.32), Point::new(center.x - s * 0.45, center.y + s * 0.42), col, sw);
+                c.line(Point::new(center.x, center.y + s * 0.85), Point::new(center.x + s * 0.52, center.y + s * 0.32), col, sw);
+                c.line(Point::new(center.x + s * 0.52, center.y + s * 0.32), Point::new(center.x - s * 0.45, center.y - s * 0.42), col, sw);
+            }
+        }
+    }
+
+    fn draw_battery_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
+        let pal = WidgetPalette::from_look(look);
+        let devices = collect_batteries(live);
+
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        if devices.is_empty() {
+            // Desktop PC with no internal battery and no Bluetooth battery devices connected.
+            c.text("POWER", Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 13.0), &head_st);
+            let center = Point::new(tr.x + tr.w * 0.5, tr.y + 74.0);
+            c.ring(center, 34.0, 6.0, 1.0, pal.surface_sub, pal.ok);
+            Self::draw_battery_device_icon(c, center, 15.0, BatteryDeviceKind::Pc, true, pal.ok);
+            let pct_st = TextStyle::new(16.0).weight(Weight::Semibold).color(pal.ink1);
+            c.text("AC", Rect::new(tr.x + 14.0, tr.bottom() - 32.0, 44.0, 20.0), &pct_st);
+            let state_st = TextStyle::new(10.0).weight(Weight::Medium).color(pal.ink2).align(Align::Right);
+            c.text("Plugged", Rect::new(tr.right() - 82.0, tr.bottom() - 27.0, 68.0, 14.0), &state_st);
+            return;
+        }
+
+        if devices.len() == 1 {
+            let dev = &devices[0];
+            let title = if dev.kind == BatteryDeviceKind::Pc {
+                "BATTERY".to_string()
+            } else {
+                dev.name.to_uppercase()
+            };
+            c.text(&title, Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 13.0), &head_st);
+
+            let center = Point::new(tr.x + tr.w * 0.5, tr.y + 74.0);
+            let col = Self::battery_level_color(dev, &pal);
+            c.ring(center, 34.0, 6.0, dev.percent as f32 / 100.0, pal.surface_sub, col);
+            Self::draw_battery_device_icon(c, center, 15.0, dev.kind, dev.charging, col);
+
+            let pct_str = format!("{}%", dev.percent);
+            let pct_st = TextStyle::new(20.0).weight(Weight::Semibold).tabular().color(pal.ink1);
+            c.text(&pct_str, Rect::new(tr.x + 14.0, tr.bottom() - 34.0, 66.0, 22.0), &pct_st);
+
+            let state = if dev.charging {
+                "Charging"
+            } else if dev.plugged {
+                "Plugged"
+            } else if dev.kind == BatteryDeviceKind::Pc {
+                "Battery"
+            } else {
+                "Bluetooth"
+            };
+            let state_st = TextStyle::new(10.5).weight(Weight::Medium).color(pal.ink2).align(Align::Right);
+            c.text(state, Rect::new(tr.right() - 78.0, tr.bottom() - 28.0, 64.0, 14.0), &state_st);
+            return;
+        }
+
+        // 2 or more battery devices in 1 compact 2×2 widget.
+        c.text("BATTERIES", Rect::new(tr.x + 14.0, tr.y + 12.0, tr.w - 46.0, 13.0), &head_st);
+        let cnt_st = TextStyle::new(9.5).weight(Weight::Semibold).tabular().color(pal.ink2).align(Align::Right);
+        c.text(&format!("{}", devices.len()), Rect::new(tr.right() - 36.0, tr.y + 12.0, 22.0, 13.0), &cnt_st);
+
+        let max_rows = if devices.len() > 4 { 3 } else { devices.len() };
+        let body_top = tr.y + 30.0;
+        let body_h = (tr.bottom() - 12.0 - body_top) - if devices.len() > 4 { 14.0 } else { 0.0 };
+        let row_h = (body_h / max_rows as f32).min(46.0);
+        let bar_h = if max_rows <= 2 { 5.0 } else { 4.0 };
+        let name_fs = if max_rows <= 2 { 10.5 } else { 9.5 };
+        let pct_fs = if max_rows <= 2 { 11.0 } else { 9.5 };
+
+        for (i, dev) in devices.iter().take(max_rows).enumerate() {
+            let y = body_top + i as f32 * row_h;
+            let col = Self::battery_level_color(dev, &pal);
+            let icon_center = Point::new(tr.x + 20.0, y + row_h * 0.36);
+            Self::draw_battery_device_icon(c, icon_center, if max_rows <= 2 { 10.5 } else { 9.0 }, dev.kind, dev.charging, col);
+
+            let name_st = TextStyle::new(name_fs).weight(Weight::Medium).color(pal.ink1);
+            c.text(
+                &dev.name,
+                Rect::new(tr.x + 30.0, y + (row_h * 0.36) - (name_fs * 0.62), tr.w - 76.0, name_fs + 3.0),
+                &name_st,
+            );
+
+            let pct_st = TextStyle::new(pct_fs).weight(Weight::Semibold).tabular().color(pal.ink1).align(Align::Right);
+            c.text(
+                &format!("{}%", dev.percent),
+                Rect::new(tr.right() - 48.0, y + (row_h * 0.36) - (pct_fs * 0.62), 34.0, pct_fs + 3.0),
+                &pct_st,
+            );
+
+            let bar_y = y + row_h - bar_h - if max_rows <= 2 { 8.0 } else { 5.0 };
+            let bar_w = tr.w - 28.0;
+            c.fill_rrect(Rect::new(tr.x + 14.0, bar_y, bar_w, bar_h), bar_h * 0.5, pal.surface_sub);
+            let fill_w = (bar_w * (dev.percent as f32 / 100.0)).max(bar_h);
+            c.fill_rrect(Rect::new(tr.x + 14.0, bar_y, fill_w.min(bar_w), bar_h), bar_h * 0.5, col);
+        }
+
+        if devices.len() > 4 {
+            let more_st = TextStyle::new(9.0).weight(Weight::Medium).color(pal.ink3).align(Align::Center);
+            c.text(
+                &format!("+{} more devices", devices.len() - 3),
+                Rect::new(tr.x + 14.0, tr.bottom() - 22.0, tr.w - 28.0, 12.0),
+                &more_st,
+            );
+        }
+    }
+
+    fn draw_battery_wide_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
+        let pal = WidgetPalette::from_look(look);
+        let devices = collect_batteries(live);
+
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        let title = if devices.len() <= 1 { "BATTERY" } else { "BATTERIES" };
+        c.text(title, Rect::new(tr.x + 16.0, tr.y + 13.0, 120.0, 13.0), &head_st);
+        let cnt_label = match devices.len() {
+            0 => "AC Power".to_string(),
+            1 => "1 device".to_string(),
+            n => format!("{n} devices"),
+        };
+        let cnt_st = TextStyle::new(9.5).weight(Weight::Medium).color(pal.ink2).align(Align::Right);
+        c.text(&cnt_label, Rect::new(tr.right() - 96.0, tr.y + 13.0, 80.0, 13.0), &cnt_st);
+
+        if devices.is_empty() {
+            let center = Point::new(tr.x + 62.0, tr.y + 84.0);
+            c.ring(center, 36.0, 6.5, 1.0, pal.surface_sub, pal.ok);
+            Self::draw_battery_device_icon(c, center, 16.0, BatteryDeviceKind::Pc, true, pal.ok);
+            c.text("AC Power", Rect::new(tr.x + 116.0, tr.y + 56.0, tr.w - 132.0, 22.0), &TextStyle::new(18.0).weight(Weight::Semibold).color(pal.ink1));
+            c.text("Plugged in · No battery detected", Rect::new(tr.x + 116.0, tr.y + 84.0, tr.w - 132.0, 16.0), &TextStyle::new(11.0).color(pal.ink2));
+            return;
+        }
+
+        if devices.len() == 1 {
+            let dev = &devices[0];
+            let col = Self::battery_level_color(dev, &pal);
+            let center = Point::new(tr.x + 64.0, tr.y + 84.0);
+            c.ring(center, 36.0, 6.5, dev.percent as f32 / 100.0, pal.surface_sub, col);
+            Self::draw_battery_device_icon(c, center, 16.0, dev.kind, dev.charging, col);
+
+            let x = tr.x + 118.0;
+            let w = tr.w - 134.0;
+            c.text(&format!("{}%", dev.percent), Rect::new(x, tr.y + 44.0, w, 30.0), &TextStyle::new(26.0).weight(Weight::Semibold).tabular().color(pal.ink1));
+            c.text(&dev.name, Rect::new(x, tr.y + 78.0, w, 16.0), &TextStyle::new(12.5).weight(Weight::Medium).color(pal.ink1));
+            let state = if dev.charging {
+                "Charging"
+            } else if dev.plugged {
+                "Plugged in"
+            } else if dev.kind == BatteryDeviceKind::Pc {
+                "On Battery"
+            } else {
+                "Bluetooth connected"
+            };
+            c.text(state, Rect::new(x, tr.y + 98.0, w, 14.0), &TextStyle::new(10.5).color(pal.ink2));
+            return;
+        }
+
+        if devices.len() <= 4 {
+            // Side-by-side circular rings (2, 3, or 4 devices) with vector icon, %, and name.
+            let n = devices.len();
+            let inner_w = tr.w - 24.0;
+            let cell_w = inner_w / n as f32;
+            let radius = match n {
+                2 => 30.0,
+                3 => 26.0,
+                _ => 22.0,
+            };
+            let stroke = if n <= 3 { 5.2 } else { 4.5 };
+            let ring_y = tr.y + 66.0;
+
+            for (i, dev) in devices.iter().enumerate() {
+                let cx = tr.x + 12.0 + cell_w * (i as f32 + 0.5);
+                let col = Self::battery_level_color(dev, &pal);
+                c.ring(Point::new(cx, ring_y), radius, stroke, dev.percent as f32 / 100.0, pal.surface_sub, col);
+                Self::draw_battery_device_icon(c, Point::new(cx, ring_y), radius * 0.46, dev.kind, dev.charging, col);
+
+                let pct_st = TextStyle::new(if n <= 3 { 13.0 } else { 11.5 })
+                    .weight(Weight::Semibold)
+                    .tabular()
+                    .color(pal.ink1)
+                    .align(Align::Center);
+                c.text(&format!("{}%", dev.percent), Rect::new(cx - cell_w * 0.48, ring_y + radius + 6.0, cell_w * 0.96, 16.0), &pct_st);
+
+                let name_st = TextStyle::new(9.5).weight(Weight::Medium).color(pal.ink2).align(Align::Center);
+                c.text(&dev.name, Rect::new(cx - cell_w * 0.46, ring_y + radius + 23.0, cell_w * 0.92, 13.0), &name_st);
+            }
+            return;
+        }
+
+        // 5+ devices: 2-column compact bar list (up to 6 devices).
+        let col_gap = 14.0;
+        let col_w = (tr.w - 32.0 - col_gap) * 0.5;
+        let row_h = 33.0;
+        let top = tr.y + 34.0;
+        for (i, dev) in devices.iter().take(6).enumerate() {
+            let col_idx = i % 2;
+            let row_idx = i / 2;
+            let x = tr.x + 16.0 + col_idx as f32 * (col_w + col_gap);
+            let y = top + row_idx as f32 * row_h;
+            let col = Self::battery_level_color(dev, &pal);
+
+            Self::draw_battery_device_icon(c, Point::new(x + 6.0, y + 8.0), 9.0, dev.kind, dev.charging, col);
+            c.text(&dev.name, Rect::new(x + 16.0, y + 1.0, col_w - 50.0, 14.0), &TextStyle::new(10.0).weight(Weight::Medium).color(pal.ink1));
+            c.text(&format!("{}%", dev.percent), Rect::new(x + col_w - 34.0, y + 1.0, 34.0, 14.0), &TextStyle::new(10.0).weight(Weight::Semibold).tabular().color(pal.ink1).align(Align::Right));
+
+            c.fill_rrect(Rect::new(x, y + 19.0, col_w, 4.0), 2.0, pal.surface_sub);
+            let fill_w = (col_w * (dev.percent as f32 / 100.0)).max(4.0);
+            c.fill_rrect(Rect::new(x, y + 19.0, fill_w.min(col_w), 4.0), 2.0, col);
+        }
+    }
+
+    fn draw_system_tile_stats(
+        c: &mut Canvas<'_>,
+        tr: Rect,
+        look: &Look,
+        live: &WidgetLiveData,
+        cpu: f32,
+        mem: f32,
+        disk: f32,
+        mem_used_gb: f32,
+        disk_free_gb: u64,
+    ) {
+        let pal = WidgetPalette::from_look(look);
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        c.text("SYSTEM MONITOR", Rect::new(tr.x + 16.0, tr.y + 14.0, 130.0, 13.0), &head_st);
+        if let Some(fps) = live.fps {
+            let fps_st = TextStyle::new(10.0).weight(Weight::Medium).tabular().color(pal.ink2).align(Align::Right);
+            c.text(&format!("{fps} FPS"), Rect::new(tr.right() - 96.0, tr.y + 14.0, 80.0, 13.0), &fps_st);
+        }
+
+        let rows: [(&str, f32, String, f32); 3] = [
+            ("CPU", cpu.clamp(0.0, 1.0), format!("{}%", (cpu * 100.0).round() as u8), 1.0),
+            (
+                "RAM",
+                mem.clamp(0.0, 1.0),
+                if mem_used_gb > 0.1 {
+                    format!("{mem_used_gb:.1}G")
+                } else {
+                    format!("{}%", (mem * 100.0).round() as u8)
+                },
+                1.0,
+            ),
+            (
+                "SSD",
+                disk.clamp(0.0, 1.0),
+                if disk_free_gb > 0 {
+                    format!("{disk_free_gb}G")
+                } else {
+                    format!("{}%", (disk * 100.0).round() as u8)
+                },
+                0.55,
+            ),
         ];
 
-        for (lbl, val, col) in items {
-            let l_st = TextStyle::new(11.0).weight(Weight::Semibold).color(look.ink.with_alpha(0.88));
-            c.text(lbl, Rect::new(tr.x + pad, ry, 60.0, 14.0), &l_st);
+        let pad = 16.0;
+        let lbl_w = 34.0;
+        let val_w = 42.0;
+        let bar_x = tr.x + pad + lbl_w;
+        let bar_w = (tr.w - pad * 2.0 - lbl_w - val_w - 8.0).max(36.0);
+        let lbl_st = TextStyle::new(11.0).weight(Weight::Medium).color(pal.ink2);
+        let val_st = TextStyle::new(11.0).weight(Weight::Medium).tabular().color(pal.ink1).align(Align::Right);
 
-            let pct_s = format!("{:.0}%", (val * 100.0).round());
-            let r_st = TextStyle::new(11.0).weight(Weight::Medium).color(look.ink.with_alpha(0.60)).align(Align::Right);
-            c.text(&pct_s, Rect::new(tr.x + tr.w - pad - 60.0, ry, 60.0, 14.0), &r_st);
-
-            let by = ry + 16.0;
-            let bg_r = Rect::new(tr.x + pad, by, bw, 6.0);
-            c.fill_rrect(bg_r, 3.0, look.ink.with_alpha(if look.light { 0.12 } else { 0.14 }));
-
-            let bar_w = (bw * val).clamp(6.0, bw);
-            let fg_r = Rect::new(tr.x + pad, by, bar_w, 6.0);
-            c.fill_rrect(fg_r, 3.0, col);
-
-            ry += 36.0;
+        for (i, (lbl, frac, val, alpha)) in rows.into_iter().enumerate() {
+            let y = tr.y + 44.0 + i as f32 * 36.0;
+            c.text(lbl, Rect::new(tr.x + pad, y, lbl_w, 16.0), &lbl_st);
+            let bar = Rect::new(bar_x, y + 5.0, bar_w, 5.0);
+            c.fill_rrect(bar, 2.5, pal.surface_sub);
+            let fill_w = (bar.w * frac).max(5.0);
+            c.fill_rrect(Rect::new(bar.x, bar.y, fill_w, bar.h), 2.5, pal.ink1.with_alpha(alpha));
+            c.text(&val, Rect::new(tr.right() - pad - val_w, y, val_w, 16.0), &val_st);
         }
+    }
+
+    /// Optimize A (2x1) & Optimize B (1x1) — 1-Click Device Boost following Halo's active theme.
+    fn draw_optimize_tile(
+        c: &mut Canvas<'_>,
+        tr: Rect,
+        look: &Look,
+        mem: f32,
+        opt_state: OptimizeState,
+        compact: bool,
+    ) {
+        let pal = WidgetPalette::from_look(look);
+        let wide = !compact && tr.w > WIDGET_TILE + 20.0;
+        let pct = (mem.clamp(0.0, 1.0) * 100.0).round() as u8;
+        let (ring_col, status_title, status_sub, btn_lbl, ring_frac) = match opt_state {
+            OptimizeState::Idle => (
+                if pct >= 70 { pal.amber } else { pal.ok },
+                format!("RAM at {pct}%"),
+                "Trim RAM · Clear Temp".to_string(),
+                if wide { "Optimize" } else { "1-Click Boost" },
+                mem.clamp(0.05, 1.0),
+            ),
+            OptimizeState::Cleaning { started } => {
+                let p = (started.elapsed().as_secs_f32() / 0.9).clamp(0.0, 1.0);
+                let sweep = (mem * (1.0 - 0.35 * p)).clamp(0.12, 1.0);
+                (pal.accent, "Optimizing…".to_string(), "Trimming working sets".to_string(), "Cleaning…", sweep)
+            }
+            OptimizeState::Done { freed_mb, .. } => {
+                let freed = if freed_mb >= 1024 {
+                    format!("{:.1} GB", freed_mb as f32 / 1024.0)
+                } else if freed_mb > 0 {
+                    format!("{freed_mb} MB")
+                } else {
+                    "Optimal".to_string()
+                };
+                (
+                    pal.ok,
+                    format!("Freed {freed}"),
+                    "RAM & temp cache cleared".to_string(),
+                    "Optimal ✓",
+                    mem.clamp(0.05, 1.0),
+                )
+            }
+        };
+
+        if wide {
+            let center = Point::new(tr.x + 56.0, tr.y + tr.h * 0.5);
+            c.ring(center, 34.0, 6.0, ring_frac, pal.surface_sub, ring_col);
+            let pct_st = TextStyle::new(16.0).weight(Weight::Bold).tabular().color(pal.ink1).align(Align::Center);
+            c.text(&format!("{pct}%"), Rect::new(center.x - 28.0, center.y - 10.0, 56.0, 20.0), &pct_st);
+
+            let tx = tr.x + 106.0;
+            let tw = tr.w - 210.0;
+            let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+            c.text("DEVICE OPTIMIZER", Rect::new(tx, tr.y + 44.0, tw, 13.0), &head_st);
+            let t_st = TextStyle::new(15.0).weight(Weight::Semibold).color(pal.ink1);
+            c.text(&status_title, Rect::new(tx, tr.y + 62.0, tw, 20.0), &t_st);
+            let s_st = TextStyle::new(11.0).color(pal.ink2);
+            c.text(&status_sub, Rect::new(tx, tr.y + 85.0, tw, 16.0), &s_st);
+
+            let btn = Rect::new(tr.right() - 100.0, tr.y + tr.h * 0.5 - 16.0, 84.0, 32.0);
+            c.fill_rrect(btn, 16.0, pal.accent);
+            let bst = TextStyle::new(11.5).weight(Weight::Semibold).color(pal.btn_fg).align(Align::Center);
+            c.text(btn_lbl, Rect::new(btn.x, btn.y + 8.0, btn.w, 16.0), &bst);
+        } else {
+            let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+            c.text("OPTIMIZE", Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 13.0), &head_st);
+
+            let pct_st = TextStyle::new(32.0).weight(Weight::Semibold).tabular().color(pal.ink1);
+            c.text(&format!("{pct}%"), Rect::new(tr.x + 14.0, tr.y + 48.0, 90.0, 38.0), &pct_st);
+            let sub_st = TextStyle::new(10.5).color(pal.ink2);
+            c.text(
+                match opt_state {
+                    OptimizeState::Done { .. } => &status_title,
+                    _ => "RAM load",
+                },
+                Rect::new(tr.x + 14.0, tr.y + 88.0, tr.w - 28.0, 14.0),
+                &sub_st,
+            );
+
+            let btn = Rect::new(tr.x + 14.0, tr.bottom() - 42.0, tr.w - 28.0, 28.0);
+            c.fill_rrect(btn, 14.0, pal.accent);
+            let bst = TextStyle::new(11.0).weight(Weight::Semibold).color(pal.btn_fg).align(Align::Center);
+            c.text(btn_lbl, Rect::new(btn.x, btn.y + 6.0, btn.w, 16.0), &bst);
+        }
+    }
+
+    /// Network · Swiss Telemetry Grid (1x1) — tracks the active internet-routed adapter (Wi-Fi / LAN).
+    fn draw_network_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, net: &NetTelemetry) {
+        let pal = WidgetPalette::from_look(look);
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        c.text("NETWORK", Rect::new(tr.x + 14.0, tr.y + 14.0, 74.0, 13.0), &head_st);
+
+        // Active connection badge on top-right (status dot + Wi-Fi / LAN / Offline)
+        let kind_txt = if net.kind.is_empty() { "Offline" } else { net.kind.as_str() };
+        let dot_col = if net.online { pal.ok } else { pal.ink3 };
+        let badge_st = TextStyle::new(9.5).weight(Weight::Semibold).color(if net.online { pal.ink2 } else { pal.ink3 }).align(Align::Right);
+        c.text(kind_txt, Rect::new(tr.x + 86.0, tr.y + 14.0, tr.w - 100.0, 13.0), &badge_st);
+        let dot_x = tr.right() - 14.0 - (kind_txt.len() as f32 * 5.6 + 8.0).min(tr.w - 102.0);
+        c.fill_circle(Point::new(dot_x, tr.y + 20.0), 3.0, dot_col);
+
+        let fmt_rate = |kbps: f32| -> String {
+            if kbps >= 1024.0 {
+                format!("{:.1} MB/s", kbps / 1024.0)
+            } else if kbps >= 1.0 {
+                format!("{:.0} KB/s", kbps)
+            } else if kbps > 0.05 {
+                format!("{:.1} KB/s", kbps)
+            } else {
+                "0 KB/s".to_string()
+            }
+        };
+
+        let lbl_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        let dn_st = TextStyle::new(19.0).weight(Weight::Semibold).tabular().color(if net.online { pal.ink1 } else { pal.ink3 });
+        let up_st = TextStyle::new(15.5).weight(Weight::Medium).tabular().color(if net.online { pal.ink2 } else { pal.ink3 });
+
+        c.text("DOWN", Rect::new(tr.x + 14.0, tr.y + 38.0, tr.w - 28.0, 12.0), &lbl_st);
+        c.text(&fmt_rate(net.down_kbps), Rect::new(tr.x + 14.0, tr.y + 52.0, tr.w - 28.0, 24.0), &dn_st);
+
+        c.text("UP", Rect::new(tr.x + 14.0, tr.y + 84.0, tr.w - 28.0, 12.0), &lbl_st);
+        c.text(&fmt_rate(net.up_kbps), Rect::new(tr.x + 14.0, tr.y + 98.0, tr.w - 28.0, 20.0), &up_st);
+
+        let foot = if net.detail.is_empty() { "No internet" } else { net.detail.as_str() };
+        let foot_st = TextStyle::new(10.0).color(pal.ink3);
+        c.text(foot, Rect::new(tr.x + 14.0, tr.bottom() - 24.0, tr.w - 28.0, 13.0), &foot_st);
     }
 
     fn draw_fps_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData, cpu: f32, mem: f32) {
@@ -819,227 +2341,547 @@ impl DockWidgets {
         }
     }
 
-    fn draw_media_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
-        let accent = look.accent.unwrap_or(Color::hex(0xFF375F));
-        let wide = tr.w > WIDGET_TILE + 20.0;
-        let status = if live.media_title.is_empty() {
-            "MUSIC"
-        } else if live.media_playing {
-            "NOW PLAYING"
+    fn fmt_mmss(secs: u32) -> String {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    }
+
+    fn draw_music_scrubber(
+        c: &mut Canvas<'_>,
+        r: Rect,
+        frac: f32,
+        elapsed_secs: u32,
+        duration_secs: u32,
+        pal: &WidgetPalette,
+    ) {
+        let f = frac.clamp(0.0, 1.0);
+        let (el_txt, rem_txt) = if duration_secs > 0 {
+            let rem = duration_secs.saturating_sub(elapsed_secs);
+            (Self::fmt_mmss(elapsed_secs), format!("-{}", Self::fmt_mmss(rem)))
         } else {
-            "PAUSED"
+            let est_tot = 240u32;
+            let est_el = (f * est_tot as f32).round() as u32;
+            (Self::fmt_mmss(est_el), format!("-{}", Self::fmt_mmss(est_tot.saturating_sub(est_el))))
         };
-        let head_st = TextStyle::new(9.5).weight(Weight::Bold).color(accent);
+        let t_st = TextStyle::new(9.5).weight(Weight::Medium).color(pal.ink2);
+        let t_st_r = TextStyle::new(9.5).weight(Weight::Medium).color(pal.ink2).align(Align::Right);
+        let lbl_w = 34.0;
+        c.text(&el_txt, Rect::new(r.x, r.y - 4.0, lbl_w, 12.0), &t_st);
+        c.text(&rem_txt, Rect::new(r.right() - lbl_w - 4.0, r.y - 4.0, lbl_w + 4.0, 12.0), &t_st_r);
 
-        if live.media_title.is_empty() {
-            c.text(status, Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 14.0), &head_st);
-            let empty_st = TextStyle::new(13.0).weight(Weight::Semibold).color(look.ink.with_alpha(0.75)).align(Align::Center);
-            c.text("No media", Rect::new(tr.x + 12.0, tr.y + 62.0, tr.w - 24.0, 20.0), &empty_st);
-            let sub_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.52)).align(Align::Center);
-            c.text("Play a song for live karaoke lyrics", Rect::new(tr.x + 12.0, tr.y + 84.0, tr.w - 24.0, 16.0), &sub_st);
-            return;
-        }
-
-        let track_col = if look.light { Color::black(0.12) } else { Color::white(0.14) };
-        let glow_col = accent.with_alpha(0.38);
-        let strip = tr.h < WIDGET_TILE - 20.0;
-
-        if strip {
-            // 4x1 Slim Karaoke Strip
-            let title_st = TextStyle::new(11.5).weight(Weight::Bold).color(accent);
-            c.text(&format!("♪ {}", live.media_title), Rect::new(tr.x + 16.0, tr.y + 12.0, 110.0, 18.0), &title_st);
-            let lyr = if live.media_lyric.is_empty() { &live.media_artist } else { &live.media_lyric };
-            let lr = Rect::new(tr.x + 132.0, tr.y + 10.0, tr.w - 148.0, 44.0);
-            let glow_st = TextStyle::new(13.0).weight(Weight::Bold).color(glow_col).wrap();
-            c.text(lyr, Rect::new(lr.x, lr.y + 1.0, lr.w, lr.h), &glow_st);
-            let cur_st = TextStyle::new(13.0).weight(Weight::Bold).color(look.ink).wrap();
-            c.text(lyr, lr, &cur_st);
-            let bar = Rect::new(tr.x + 16.0, tr.bottom() - 12.0, tr.w - 32.0, 3.0);
-            c.fill_rrect(bar, 1.5, track_col);
-            let fill_w = (bar.w * live.media_progress.clamp(0.0, 1.0)).max(4.0);
-            c.fill_rrect(Rect::new(bar.x, bar.y, fill_w, bar.h), 1.5, accent);
-            return;
-        }
-
-        if wide {
-            // 2x1 Wide Karaoke Layout: Left = track info + progress, Right = 3-line glowing lyrics
-            let left_w = 132.0;
-            c.text(status, Rect::new(tr.x + 16.0, tr.y + 16.0, left_w, 14.0), &head_st);
-            let title_st = TextStyle::new(14.0).weight(Weight::Bold).color(look.ink).wrap();
-            c.text(&live.media_title, Rect::new(tr.x + 16.0, tr.y + 36.0, left_w, 42.0), &title_st);
-            let artist_st = TextStyle::new(11.0).color(look.ink.with_alpha(0.65));
-            c.text(&live.media_artist, Rect::new(tr.x + 16.0, tr.y + 82.0, left_w, 18.0), &artist_st);
-
-            let bar = Rect::new(tr.x + 16.0, tr.y + 138.0, left_w, 4.0);
-            c.fill_rrect(bar, 2.0, track_col);
-            let fill_w = (bar.w * live.media_progress.clamp(0.0, 1.0)).max(4.0);
-            c.fill_rrect(Rect::new(bar.x, bar.y, fill_w, bar.h), 2.0, accent);
-
-            // Right lyrics column (no background box, pure text + glow on active line)
-            let lx = tr.x + left_w + 28.0;
-            let lw = tr.w - left_w - 44.0;
-            if live.media_lyric.is_empty() {
-                let empty_st = TextStyle::new(11.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.45)).align(Align::Center).wrap();
-                c.text("♪ Synced lyrics will appear here", Rect::new(lx, tr.y + 56.0, lw, 40.0), &empty_st);
-            } else {
-                if !live.media_lyric_prev.is_empty() {
-                    let prev_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.35));
-                    c.text(&live.media_lyric_prev, Rect::new(lx, tr.y + 18.0, lw, 18.0), &prev_st);
-                }
-                let cur_r = Rect::new(lx, tr.y + 42.0, lw, 68.0);
-                let glow_st = TextStyle::new(13.5).weight(Weight::Bold).color(glow_col).wrap();
-                c.text(&live.media_lyric, Rect::new(cur_r.x, cur_r.y + 1.0, cur_r.w, cur_r.h), &glow_st);
-                c.text(&live.media_lyric, Rect::new(cur_r.x + 1.0, cur_r.y, cur_r.w, cur_r.h), &glow_st);
-                let cur_st = TextStyle::new(13.5).weight(Weight::Bold).color(look.ink).wrap();
-                c.text(&live.media_lyric, cur_r, &cur_st);
-
-                if !live.media_lyric_next.is_empty() {
-                    let next_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.40));
-                    c.text(&live.media_lyric_next, Rect::new(lx, tr.bottom() - 32.0, lw, 18.0), &next_st);
-                }
-            }
-            return;
-        }
-
-        // 1x1 Compact Karaoke Layout (clean text + glow, no background box)
-        c.text(status, Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 14.0), &head_st);
-        let title_st = TextStyle::new(13.0).weight(Weight::Bold).color(look.ink);
-        c.text(&live.media_title, Rect::new(tr.x + 14.0, tr.y + 30.0, tr.w - 28.0, 18.0), &title_st);
-        let artist_st = TextStyle::new(10.5).color(look.ink.with_alpha(0.62));
-        c.text(&live.media_artist, Rect::new(tr.x + 14.0, tr.y + 48.0, tr.w - 28.0, 14.0), &artist_st);
-
-        if live.media_lyric.is_empty() {
-            let lyr_st = TextStyle::new(10.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.45)).wrap();
-            c.text("♪ Lyrics ready when synced", Rect::new(tr.x + 14.0, tr.y + 74.0, tr.w - 28.0, 40.0), &lyr_st);
-        } else {
-            let cur_r = Rect::new(tr.x + 14.0, tr.y + 70.0, tr.w - 28.0, 44.0);
-            let glow_st = TextStyle::new(12.0).weight(Weight::Bold).color(glow_col).wrap();
-            c.text(&live.media_lyric, Rect::new(cur_r.x, cur_r.y + 1.0, cur_r.w, cur_r.h), &glow_st);
-            let cur_st = TextStyle::new(12.0).weight(Weight::Bold).color(look.ink).wrap();
-            c.text(&live.media_lyric, cur_r, &cur_st);
-            if !live.media_lyric_next.is_empty() {
-                let next_st = TextStyle::new(9.5).color(look.ink.with_alpha(0.40));
-                c.text(&live.media_lyric_next, Rect::new(tr.x + 14.0, tr.y + 116.0, tr.w - 28.0, 16.0), &next_st);
-            }
-        }
-
-        // Progress bar
-        let bar = Rect::new(tr.x + 14.0, tr.y + 142.0, tr.w - 28.0, 4.0);
-        c.fill_rrect(bar, 2.0, track_col);
-        let fill_w = (bar.w * live.media_progress.clamp(0.0, 1.0)).max(4.0);
-        c.fill_rrect(Rect::new(bar.x, bar.y, fill_w, bar.h), 2.0, accent);
+        let tx = r.x + lbl_w + 6.0;
+        let tw = (r.w - (lbl_w + 6.0) * 2.0 - 4.0).max(24.0);
+        let ty = r.y;
+        let track = Rect::new(tx, ty, tw, 4.0);
+        c.fill_rrect(track, 2.0, pal.surface_sub);
+        let fill_w = (tw * f).max(4.0);
+        c.fill_rrect(Rect::new(tx, ty, fill_w, 4.0), 2.0, pal.accent);
+        // Playhead knob dot so it reads unmistakably as a music scrubber
+        c.fill_circle(Point::new(tx + fill_w, ty + 2.0), 4.0, pal.accent);
     }
 
-    fn draw_weather_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
-        let accent = look.accent.unwrap_or(BLUE);
+    fn draw_smooth_lyric(
+        c: &mut Canvas<'_>,
+        r: Rect,
+        curr: &str,
+        prev: &str,
+        fade: f32,
+        size: f32,
+        weight: Weight,
+        col: Color,
+        wrap: bool,
+    ) {
+        let f = fade.clamp(0.0, 1.0);
+        if f < 0.99 && !prev.is_empty() && prev != curr {
+            let out_a = (1.0 - f).clamp(0.0, 1.0);
+            let mut st_out = TextStyle::new(size).weight(weight).color(col.with_alpha(col.a * out_a));
+            if wrap {
+                st_out = st_out.wrap();
+            }
+            c.text(prev, Rect::new(r.x, r.y - 6.0 * f, r.w, r.h), &st_out);
+        }
+        let mut st_in = TextStyle::new(size).weight(weight).color(col.with_alpha(col.a * f.max(0.02)));
+        if wrap {
+            st_in = st_in.wrap();
+        }
+        c.text(curr, Rect::new(r.x, r.y + 6.0 * (1.0 - f), r.w, r.h), &st_in);
+    }
+
+    /// Lyric A · Apple Music Sing (follows active Halo theme, smooth vertical fade + music scrubber with minutes).
+    fn draw_media_tile(
+        c: &mut Canvas<'_>,
+        tr: Rect,
+        look: &Look,
+        live: &WidgetLiveData,
+        prev_anim: &str,
+        fade: f32,
+    ) {
+        let pal = WidgetPalette::from_look(look);
         let wide = tr.w > WIDGET_TILE + 20.0;
-        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(accent);
-        let city = if live.weather_city.is_empty() { "WEATHER" } else { &live.weather_city };
-        c.text(city, Rect::new(tr.x + 16.0, tr.y + 16.0, tr.w - 32.0, 15.0), &head_st);
 
-        let temp_txt = live
-            .weather_temp_c
-            .map(|t| format!("{t}°"))
-            .unwrap_or_else(|| "—°".to_string());
-        let strip = tr.h < WIDGET_TILE - 20.0;
-        let desc = if live.weather_desc.is_empty() { "Waiting for weather" } else { &live.weather_desc };
-        if strip {
-            let temp_st = TextStyle::new(30.0).weight(Weight::Regular).color(look.ink);
-            c.text(&temp_txt, Rect::new(tr.x + 16.0, tr.y + 32.0, 80.0, 36.0), &temp_st);
-            let desc_st = TextStyle::new(13.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.88));
-            c.text(desc, Rect::new(tr.x + 104.0, tr.y + 38.0, tr.w - 120.0, 24.0), &desc_st);
-            return;
-        }
-        let temp_st = TextStyle::new(if wide { 56.0 } else { 46.0 }).weight(Weight::Regular).color(look.ink);
-        if wide {
-            c.text(&temp_txt, Rect::new(tr.x + 16.0, tr.y + 42.0, 130.0, 64.0), &temp_st);
-            let desc_st = TextStyle::new(16.0).weight(Weight::Semibold).color(look.ink.with_alpha(0.90)).wrap();
-            c.text(desc, Rect::new(tr.x + 154.0, tr.y + 52.0, tr.w - 170.0, 52.0), &desc_st);
-            let sub_st = TextStyle::new(11.0).color(look.ink.with_alpha(0.55));
-            c.text("Live local conditions", Rect::new(tr.x + 154.0, tr.y + 112.0, tr.w - 170.0, 18.0), &sub_st);
+        // Top track header: real album art when playing, clean note badge fallback only when absent
+        let cover = Rect::new(tr.x + 16.0, tr.y + 14.0, 28.0, 28.0);
+        if let Some(art) = &live.media_art {
+            c.image(&art.0, cover, 7.0);
+            c.stroke_rrect(cover, 7.0, pal.hairline, 1.0);
         } else {
-            c.text(&temp_txt, Rect::new(tr.x + 14.0, tr.y + 42.0, tr.w - 28.0, 52.0), &temp_st);
-            let desc_st = TextStyle::new(12.5).weight(Weight::Semibold).color(look.ink.with_alpha(0.84));
-            c.text(desc, Rect::new(tr.x + 14.0, tr.y + 108.0, tr.w - 28.0, 18.0), &desc_st);
+            let bg = live.media_art_color.map(|col| col.with_alpha(0.28)).unwrap_or(pal.surface_sub);
+            c.fill_rrect(cover, 7.0, bg);
+            c.stroke_rrect(cover, 7.0, pal.hairline, 1.0);
+            let note_st = TextStyle::new(12.0).weight(Weight::Bold).color(pal.accent).align(Align::Center);
+            c.text("♪", Rect::new(cover.x, cover.y + 6.0, cover.w, 16.0), &note_st);
+        }
+
+        let title = if live.media_title.is_empty() { "No media playing" } else { &live.media_title };
+        let artist = if live.media_artist.is_empty() {
+            if live.media_playing { "Synced lyrics ready" } else { "Play music to show lyrics" }
+        } else {
+            &live.media_artist
+        };
+        let title_st = TextStyle::new(11.5).weight(Weight::Semibold).color(pal.ink1);
+        c.text(title, Rect::new(cover.right() + 9.0, tr.y + 13.0, tr.w - 64.0, 15.0), &title_st);
+        let artist_st = TextStyle::new(10.0).color(pal.ink2);
+        c.text(artist, Rect::new(cover.right() + 9.0, tr.y + 27.0, tr.w - 64.0, 13.0), &artist_st);
+
+        // 3-line synced lyric stack with smooth crossfade/glide
+        let lx = tr.x + 16.0;
+        let lw = tr.w - 32.0;
+        if live.media_lyric.is_empty() {
+            let empty_st = TextStyle::new(12.0).weight(Weight::Medium).color(pal.ink3).wrap();
+            c.text("Synced lyrics will appear here", Rect::new(lx, tr.y + 66.0, lw, 38.0), &empty_st);
+        } else {
+            if !live.media_lyric_prev.is_empty() {
+                let prev_st = TextStyle::new(11.5).weight(Weight::Medium).color(pal.ink3);
+                c.text(&live.media_lyric_prev, Rect::new(lx, tr.y + 50.0, lw, 16.0), &prev_st);
+            }
+            let cur_sz = if wide { 16.0 } else { 13.0 };
+            Self::draw_smooth_lyric(
+                c,
+                Rect::new(lx, tr.y + 70.0, lw, 40.0),
+                &live.media_lyric,
+                prev_anim,
+                fade,
+                cur_sz,
+                Weight::Bold,
+                pal.ink1,
+                true,
+            );
+            if !live.media_lyric_next.is_empty() {
+                let next_st = TextStyle::new(11.5).weight(Weight::Medium).color(pal.ink2);
+                c.text(&live.media_lyric_next, Rect::new(lx, tr.y + 114.0, lw, 16.0), &next_st);
+            }
+        }
+
+        // Unmistakable music scrubber with left/right minutes + playhead knob
+        Self::draw_music_scrubber(
+            c,
+            Rect::new(tr.x + 16.0, tr.bottom() - 20.0, tr.w - 32.0, 12.0),
+            live.media_progress,
+            live.media_elapsed_secs,
+            live.media_duration_secs,
+            &pal,
+        );
+    }
+
+    /// Lyric B · Editorial Poster (oversized expressive lyric with smooth crossfade).
+    fn draw_lyric_editorial(
+        c: &mut Canvas<'_>,
+        tr: Rect,
+        look: &Look,
+        live: &WidgetLiveData,
+        prev_anim: &str,
+        fade: f32,
+    ) {
+        let pal = WidgetPalette::from_look(look);
+        let wide = tr.w > WIDGET_TILE + 20.0;
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        c.text("LIVE LYRICS", Rect::new(tr.x + 16.0, tr.y + 14.0, tr.w - 32.0, 14.0), &head_st);
+
+        let text = if !live.media_lyric.is_empty() {
+            format!("“{}”", live.media_lyric)
+        } else if !live.media_title.is_empty() {
+            live.media_title.clone()
+        } else {
+            "Play music for live lyrics".to_string()
+        };
+        let prev_q = if prev_anim.is_empty() { String::new() } else { format!("“{prev_anim}”") };
+        Self::draw_smooth_lyric(
+            c,
+            Rect::new(tr.x + 16.0, tr.y + 38.0, tr.w - 32.0, 84.0),
+            &text,
+            &prev_q,
+            fade,
+            if wide { 19.0 } else { 14.5 },
+            Weight::Semibold,
+            pal.ink1,
+            true,
+        );
+
+        let footer = if live.media_title.is_empty() {
+            "Halo Music".to_string()
+        } else if live.media_artist.is_empty() {
+            live.media_title.clone()
+        } else {
+            format!("{} — {}", live.media_artist, live.media_title)
+        };
+        let foot_st = TextStyle::new(10.5).weight(Weight::Medium).color(pal.ink2);
+        c.text(&footer, Rect::new(tr.x + 16.0, tr.bottom() - 26.0, tr.w - 96.0, 14.0), &foot_st);
+
+        if live.media_duration_secs > 0 {
+            let clk = format!(
+                "{} / {}",
+                Self::fmt_mmss(live.media_elapsed_secs),
+                Self::fmt_mmss(live.media_duration_secs)
+            );
+            let clk_st = TextStyle::new(10.0).weight(Weight::Medium).color(pal.ink3).align(Align::Right);
+            c.text(&clk, Rect::new(tr.right() - 84.0, tr.bottom() - 26.0, 68.0, 14.0), &clk_st);
         }
     }
 
+    /// Lyric C · Album Sleeve + Synced Column with interactive prev/play/next buttons.
+    fn draw_lyric_sleeve(
+        c: &mut Canvas<'_>,
+        tr: Rect,
+        look: &Look,
+        live: &WidgetLiveData,
+        prev_anim: &str,
+        fade: f32,
+    ) {
+        let pal = WidgetPalette::from_look(look);
+        let wide = tr.w > WIDGET_TILE + 20.0;
+        if !wide {
+            Self::draw_lyric_compact(c, tr, look, live, prev_anim, fade);
+            return;
+        }
+        let sleeve = Rect::new(tr.x + 16.0, tr.y + 18.0, 118.0, 128.0);
+        let has_art = if let Some(art) = &live.media_art {
+            c.image(&art.0, sleeve, 14.0);
+            // Bottom scrim so track title & artist remain crisp over any album cover
+            let segs = crate::pill::shape::segments(sleeve, 14.0);
+            c.fill_path_fade(&segs, Color::black(1.0), sleeve.y + sleeve.h * 0.45, sleeve.bottom(), 0.0, 0.78);
+            c.stroke_rrect(sleeve, 14.0, Color::white(0.16), 1.0);
+            true
+        } else {
+            let bg = live.media_art_color.map(|col| col.with_alpha(0.32)).unwrap_or(pal.surface_sub);
+            c.fill_rrect(sleeve, 14.0, bg);
+            c.stroke_rrect(sleeve, 14.0, pal.hairline, 1.0);
+            let note_st = TextStyle::new(26.0).weight(Weight::Bold).color(pal.ink3).align(Align::Center);
+            c.text("♪", Rect::new(sleeve.x, sleeve.y + 34.0, sleeve.w, 32.0), &note_st);
+            false
+        };
+        let art_t = if live.media_title.is_empty() { "No Track" } else { &live.media_title };
+        let art_a = if live.media_artist.is_empty() { "Idle" } else { &live.media_artist };
+        let st_t = TextStyle::new(11.5).weight(Weight::Bold).color(if has_art { Color::white(0.96) } else { pal.ink1 });
+        let st_a = TextStyle::new(10.0).color(if has_art { Color::white(0.74) } else { pal.ink2 });
+        c.text(art_t, Rect::new(sleeve.x + 10.0, sleeve.bottom() - 35.0, sleeve.w - 20.0, 15.0), &st_t);
+        c.text(art_a, Rect::new(sleeve.x + 10.0, sleeve.bottom() - 20.0, sleeve.w - 20.0, 13.0), &st_a);
+
+        let rx = sleeve.right() + 14.0;
+        let rw = tr.right() - rx - 16.0;
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        c.text(
+            if live.media_playing { "NOW PLAYING" } else { "PAUSED" },
+            Rect::new(rx, tr.y + 16.0, rw, 13.0),
+            &head_st,
+        );
+
+        let cur = if live.media_lyric.is_empty() { "Synced lyrics ready" } else { &live.media_lyric };
+        if !live.media_lyric_prev.is_empty() {
+            let pst = TextStyle::new(10.5).color(pal.ink3);
+            c.text(&live.media_lyric_prev, Rect::new(rx, tr.y + 36.0, rw, 14.0), &pst);
+        }
+        Self::draw_smooth_lyric(
+            c,
+            Rect::new(rx, tr.y + 54.0, rw, 38.0),
+            cur,
+            prev_anim,
+            fade,
+            13.5,
+            Weight::Bold,
+            pal.ink1,
+            true,
+        );
+        if !live.media_lyric_next.is_empty() {
+            let nst = TextStyle::new(10.5).color(pal.ink2);
+            c.text(&live.media_lyric_next, Rect::new(rx, tr.y + 94.0, rw, 14.0), &nst);
+        }
+
+        let by = tr.bottom() - 28.0;
+        let btns = [(rx + 12.0, "‹‹", false), (rx + 46.0, if live.media_playing { "❚❚" } else { "▶" }, true), (rx + 80.0, "››", false)];
+        for (cx, glyph, primary) in btns {
+            let bg = if primary { pal.accent } else { pal.surface_sub };
+            let fg = if primary { pal.btn_fg } else { pal.ink1 };
+            c.fill_circle(Point::new(cx, by), 12.0, bg);
+            let gst = TextStyle::new(9.5).weight(Weight::Bold).color(fg).align(Align::Center);
+            c.text(glyph, Rect::new(cx - 12.0, by - 6.0, 24.0, 12.0), &gst);
+        }
+    }
+
+    /// Lyric D · Compact Square Lyric (1x1).
+    fn draw_lyric_compact(
+        c: &mut Canvas<'_>,
+        tr: Rect,
+        look: &Look,
+        live: &WidgetLiveData,
+        prev_anim: &str,
+        fade: f32,
+    ) {
+        let pal = WidgetPalette::from_look(look);
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        c.text("LYRICS", Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 13.0), &head_st);
+
+        let cur = if !live.media_lyric.is_empty() {
+            live.media_lyric.as_str()
+        } else if !live.media_title.is_empty() {
+            live.media_title.as_str()
+        } else {
+            "Play music"
+        };
+        Self::draw_smooth_lyric(
+            c,
+            Rect::new(tr.x + 14.0, tr.y + 38.0, tr.w - 28.0, 76.0),
+            cur,
+            prev_anim,
+            fade,
+            13.5,
+            Weight::Semibold,
+            pal.ink1,
+            true,
+        );
+
+        let title = if live.media_title.is_empty() { "Idle" } else { &live.media_title };
+        let tst = TextStyle::new(10.5).color(pal.ink2);
+        if let Some(art) = &live.media_art {
+            let thumb = Rect::new(tr.x + 14.0, tr.bottom() - 31.0, 18.0, 18.0);
+            c.image(&art.0, thumb, 4.5);
+            c.stroke_rrect(thumb, 4.5, pal.hairline, 0.8);
+            c.text(title, Rect::new(thumb.right() + 6.0, tr.bottom() - 28.0, tr.w - 82.0, 14.0), &tst);
+        } else {
+            c.text(title, Rect::new(tr.x + 14.0, tr.bottom() - 28.0, tr.w - 58.0, 14.0), &tst);
+        }
+
+        let pc = Point::new(tr.right() - 24.0, tr.bottom() - 22.0);
+        c.fill_circle(pc, 11.0, pal.accent);
+        let pst = TextStyle::new(9.0).weight(Weight::Bold).color(pal.btn_fg).align(Align::Center);
+        c.text(
+            if live.media_playing { "❚❚" } else { "▶" },
+            Rect::new(pc.x - 10.0, pc.y - 6.0, 20.0, 12.0),
+            &pst,
+        );
+    }
+
+    /// Weather · Animated Forecast (4x2 & 2x2, follows active Halo theme).
+    fn draw_weather_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData, t: &LocalDateTime, weather_phase: f32) {
+        let pal = WidgetPalette::from_look(look);
+        let wide = tr.w > WIDGET_TILE + 20.0;
+        let city = if live.weather_city.is_empty() { "Weather" } else { &live.weather_city };
+        let head_st = TextStyle::new(11.0).weight(Weight::Medium).color(pal.ink2);
+        c.text(city, Rect::new(tr.x + 16.0, tr.y + 13.0, tr.w - 32.0, 15.0), &head_st);
+
+        let wkind = WeatherKind::from_wmo(live.weather_code, &live.weather_desc, t.hour);
+        let temp_txt = live.weather_temp_c.map(|v| format!("{v}°")).unwrap_or_else(|| "—°".to_string());
+        let desc = wkind.label();
+        let temp_st = TextStyle::new(40.0).weight(Weight::Regular).tabular().color(pal.ink1);
+        c.text(&temp_txt, Rect::new(tr.x + 16.0, tr.y + 30.0, 110.0, 46.0), &temp_st);
+
+        if wide {
+            // Animated hero weather icon right of temperature
+            draw_weather_icon(c, tr.x + 136.0, tr.y + 54.0, 42.0, wkind, weather_phase, look.light);
+
+            let desc_st = TextStyle::new(12.0).weight(Weight::Semibold).color(pal.ink1).align(Align::Right);
+            c.text(desc, Rect::new(tr.right() - 148.0, tr.y + 36.0, 132.0, 16.0), &desc_st);
+            if let Some(tc) = live.weather_temp_c {
+                let lo = format!("{}°", tc - 4);
+                let hi = format!("{}°", tc + 3);
+                let rng_st = TextStyle::new(10.0).tabular().color(pal.ink2);
+                let rng_r = TextStyle::new(10.0).tabular().color(pal.ink2).align(Align::Right);
+                let ry = tr.y + 58.0;
+                c.text(&lo, Rect::new(tr.right() - 122.0, ry, 24.0, 13.0), &rng_st);
+                let bar = Rect::new(tr.right() - 94.0, ry + 5.0, 50.0, 3.5);
+                c.fill_rrect(bar, 1.75, pal.surface_sub);
+                c.fill_rrect(Rect::new(bar.x + 8.0, bar.y, 30.0, bar.h), 1.75, pal.amber);
+                c.text(&hi, Rect::new(tr.right() - 40.0, ry, 24.0, 13.0), &rng_r);
+            }
+            c.line(Point::new(tr.x + 16.0, tr.y + 88.0), Point::new(tr.right() - 16.0, tr.y + 88.0), pal.hairline, 1.0);
+
+            let now_hr = t.hour;
+            let col_w = (tr.w - 32.0) / 5.0;
+            let h_st = TextStyle::new(9.0).color(pal.ink3).align(Align::Center);
+            let v_st = TextStyle::new(11.5).weight(Weight::Semibold).tabular().color(pal.ink1).align(Align::Center);
+            for i in 0..5 {
+                let x = tr.x + 16.0 + i as f32 * col_w;
+                let hr = (now_hr + i as u8) % 24;
+                let lbl = if i == 0 { "Now".to_string() } else { format!("{hr:02}:00") };
+                let slot_kind = WeatherKind::from_wmo(live.weather_code, &live.weather_desc, hr);
+                let tv = live
+                    .weather_temp_c
+                    .map(|tc| format!("{}°", tc - (i as i16 / 2)))
+                    .unwrap_or_else(|| "—°".to_string());
+                c.text(&lbl, Rect::new(x, tr.y + 94.0, col_w, 12.0), &h_st);
+                draw_weather_icon(c, x + col_w * 0.5, tr.y + 116.0, 17.0, slot_kind, weather_phase + i as f32 * 0.35, look.light);
+                c.text(&tv, Rect::new(x, tr.y + 130.0, col_w, 15.0), &v_st);
+            }
+        } else {
+            draw_weather_icon(c, tr.right() - 36.0, tr.y + 52.0, 34.0, wkind, weather_phase, look.light);
+            let desc_st = TextStyle::new(12.0).weight(Weight::Medium).color(pal.ink2).wrap();
+            c.text(desc, Rect::new(tr.x + 16.0, tr.y + 96.0, tr.w - 32.0, 34.0), &desc_st);
+        }
+    }
+
+    /// Focus · Tactile Pomodoro Timer (1x1, follows active Halo theme).
     fn draw_focus_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
-        let accent = if live.focus_active { ORANGE } else { look.accent.unwrap_or(ORANGE) };
-        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(accent);
-        let phase = if live.focus_phase.is_empty() { "FOCUS TIMER" } else { &live.focus_phase };
-        c.text(phase, Rect::new(tr.x + 14.0, tr.y + 16.0, tr.w - 28.0, 15.0), &head_st);
+        let pal = WidgetPalette::from_look(look);
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        let phase = if live.focus_phase.is_empty() { "FOCUS" } else { &live.focus_phase };
+        c.text(phase, Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 13.0), &head_st);
 
         let mins = live.focus_secs / 60;
         let secs = live.focus_secs % 60;
         let clock_str = format!("{mins:02}:{secs:02}");
-        let big_st = TextStyle::new(36.0).weight(Weight::Bold).color(look.ink).align(Align::Center);
-        c.text(&clock_str, Rect::new(tr.x + 8.0, tr.y + 52.0, tr.w - 16.0, 42.0), &big_st);
+        let big_st = TextStyle::new(34.0).weight(Weight::Semibold).tabular().color(pal.ink1);
+        c.text(&clock_str, Rect::new(tr.x + 14.0, tr.y + 52.0, tr.w - 28.0, 40.0), &big_st);
 
-        let st_txt = if live.focus_active { "Session active" } else { "Ready to focus" };
-        let sub_st = TextStyle::new(11.0).color(look.ink.with_alpha(0.66)).align(Align::Center);
-        c.text(st_txt, Rect::new(tr.x + 8.0, tr.y + 102.0, tr.w - 16.0, 16.0), &sub_st);
-
-        let bar = Rect::new(tr.x + 16.0, tr.y + 132.0, tr.w - 32.0, 6.0);
-        let track = if look.light { Color::black(0.12) } else { Color::white(0.14) };
-        c.fill_rrect(bar, 3.0, track);
+        let bar = Rect::new(tr.x + 14.0, tr.y + 102.0, tr.w - 28.0, 3.5);
+        c.fill_rrect(bar, 1.75, pal.surface_sub);
         if live.focus_frac > 0.01 {
-            c.fill_rrect(Rect::new(bar.x, bar.y, (bar.w * live.focus_frac.clamp(0.0, 1.0)).max(6.0), bar.h), 3.0, accent);
+            c.fill_rrect(Rect::new(bar.x, bar.y, (bar.w * live.focus_frac.clamp(0.0, 1.0)).max(4.0), bar.h), 1.75, pal.accent);
         }
+
+        let st_txt = if live.focus_active { "Deep work" } else { "Ready" };
+        let sub_st = TextStyle::new(11.0).color(pal.ink2);
+        c.text(st_txt, Rect::new(tr.x + 14.0, tr.bottom() - 30.0, tr.w - 58.0, 15.0), &sub_st);
+
+        let pc = Point::new(tr.right() - 25.0, tr.bottom() - 23.0);
+        c.fill_circle(pc, 12.0, pal.accent);
+        let pst = TextStyle::new(9.0).weight(Weight::Bold).color(pal.btn_fg).align(Align::Center);
+        c.text(
+            if live.focus_active { "❚❚" } else { "▶" },
+            Rect::new(pc.x - 10.0, pc.y - 6.0, 20.0, 12.0),
+            &pst,
+        );
     }
 
-    fn draw_tasks_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
-        let accent = look.accent.unwrap_or(PURPLE);
-        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(accent);
-        c.text("TASKS", Rect::new(tr.x + 14.0, tr.y + 15.0, 80.0, 14.0), &head_st);
+    /// Tasks · Things-Style Clean Checklist (2x1 two-column date+list, 1x1 compact).
+    fn draw_tasks_tile(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, look: &Look, live: &WidgetLiveData) {
+        let pal = WidgetPalette::from_look(look);
+        let wide = tr.w > WIDGET_TILE + 20.0;
+        if wide {
+            let day_idx = (t.weekday() as usize).min(6);
+            let wd = &DAYS[day_idx][..3];
+            let wd_st = TextStyle::new(10.5).weight(Weight::Semibold).color(pal.signal);
+            c.text(wd, Rect::new(tr.x + 16.0, tr.y + 28.0, 72.0, 14.0), &wd_st);
+
+            let num_st = TextStyle::new(42.0).weight(Weight::Regular).tabular().color(pal.ink1);
+            c.text(&t.day.to_string(), Rect::new(tr.x + 16.0, tr.y + 46.0, 72.0, 46.0), &num_st);
+
+            let cnt = format!("{} open", live.tasks_open);
+            let cnt_st = TextStyle::new(10.5).color(pal.ink3);
+            c.text(&cnt, Rect::new(tr.x + 16.0, tr.y + 102.0, 72.0, 14.0), &cnt_st);
+
+            let div_x = tr.x + 96.0;
+            c.line(Point::new(div_x, tr.y + 24.0), Point::new(div_x, tr.bottom() - 24.0), pal.hairline, 1.0);
+
+            let rx = div_x + 14.0;
+            let rw = tr.right() - rx - 16.0;
+            if live.tasks_preview.is_empty() {
+                let ok_st = TextStyle::new(12.5).weight(Weight::Medium).color(pal.ink2);
+                c.text("All caught up", Rect::new(rx, tr.y + 68.0, rw, 20.0), &ok_st);
+                return;
+            }
+            let row_st = TextStyle::new(11.5).weight(Weight::Medium).color(pal.ink1);
+            for (i, task) in live.tasks_preview.iter().take(3).enumerate() {
+                let y = tr.y + 34.0 + i as f32 * 34.0;
+                let chk = Rect::new(rx, y + 2.0, 13.0, 13.0);
+                c.stroke_rrect(chk, 3.5, pal.ink3, 1.3);
+                c.text(task, Rect::new(rx + 21.0, y, rw - 21.0, 18.0), &row_st);
+            }
+            return;
+        }
+
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        c.text("TASKS", Rect::new(tr.x + 14.0, tr.y + 14.0, 80.0, 13.0), &head_st);
 
         let cnt = format!("{} open", live.tasks_open);
-        let cnt_st = TextStyle::new(10.0).weight(Weight::Semibold).color(look.ink.with_alpha(0.62)).align(Align::Right);
-        c.text(&cnt, Rect::new(tr.right() - 74.0, tr.y + 15.0, 60.0, 14.0), &cnt_st);
+        let cnt_st = TextStyle::new(10.0).weight(Weight::Medium).color(pal.ink2).align(Align::Right);
+        c.text(&cnt, Rect::new(tr.right() - 74.0, tr.y + 14.0, 60.0, 13.0), &cnt_st);
 
         if live.tasks_preview.is_empty() {
-            let ok_st = TextStyle::new(13.0).weight(Weight::Semibold).color(GREEN).align(Align::Center);
+            let ok_st = TextStyle::new(12.5).weight(Weight::Medium).color(pal.ink2).align(Align::Center);
             c.text("All caught up", Rect::new(tr.x + 12.0, tr.y + 68.0, tr.w - 24.0, 20.0), &ok_st);
             return;
         }
 
-        let row_bg = if look.light { Color::black(0.05) } else { Color::white(0.07) };
-        let row_st = TextStyle::new(11.0).weight(Weight::Medium).color(look.ink);
+        let row_st = TextStyle::new(11.5).weight(Weight::Medium).color(pal.ink1);
         for (i, task) in live.tasks_preview.iter().take(3).enumerate() {
-            let rr = Rect::new(tr.x + 12.0, tr.y + 38.0 + i as f32 * 38.0, tr.w - 24.0, 32.0);
-            c.fill_rrect(rr, 9.0, row_bg);
-            c.fill_circle(Point::new(rr.x + 11.0, rr.y + rr.h * 0.5), 3.0, accent);
-            c.text(task, Rect::new(rr.x + 20.0, rr.y + 8.0, rr.w - 26.0, 16.0), &row_st);
+            let y = tr.y + 42.0 + i as f32 * 34.0;
+            let chk = Rect::new(tr.x + 14.0, y + 2.0, 13.0, 13.0);
+            c.stroke_rrect(chk, 3.5, pal.ink3, 1.3);
+            c.text(task, Rect::new(tr.x + 34.0, y, tr.w - 48.0, 18.0), &row_st);
         }
     }
 
+    /// Prayer · Quiet Architectural Timeline (2x1 & 1x1, follows active Halo theme).
     fn draw_prayer_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look, live: &WidgetLiveData) {
-        let teal = Color::hex(0x30B0A0);
-        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(teal);
-        c.text("PRAYER TIMES", Rect::new(tr.x + 14.0, tr.y + 15.0, tr.w - 28.0, 14.0), &head_st);
+        let pal = WidgetPalette::from_look(look);
+        let wide = tr.w > WIDGET_TILE + 20.0;
+        let place = if live.prayer_place.is_empty() { "PRAYER TIMES" } else { &live.prayer_place };
+        let head_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        c.text(place, Rect::new(tr.x + 16.0, tr.y + 14.0, tr.w - 32.0, 13.0), &head_st);
 
         if live.prayer_name.is_empty() {
-            let sub_st = TextStyle::new(11.5).color(look.ink.with_alpha(0.60)).align(Align::Center);
-            c.text("Enable Prayer add-on", Rect::new(tr.x + 12.0, tr.y + 68.0, tr.w - 24.0, 20.0), &sub_st);
+            let sub_st = TextStyle::new(11.5).color(pal.ink2).align(Align::Center);
+            c.text("Enable Prayer in Settings", Rect::new(tr.x + 12.0, tr.y + 68.0, tr.w - 24.0, 20.0), &sub_st);
             return;
         }
 
-        let name_st = TextStyle::new(15.0).weight(Weight::Bold).color(look.ink);
-        c.text(&live.prayer_name, Rect::new(tr.x + 14.0, tr.y + 38.0, tr.w - 28.0, 20.0), &name_st);
+        let sz = if wide { 23.0 } else { 20.0 };
+        let name_st = TextStyle::new(sz).weight(Weight::Semibold).color(pal.ink1);
+        let nw = c.measure(&live.prayer_name, &name_st, tr.w - 110.0).0.ceil();
+        c.text(&live.prayer_name, Rect::new(tr.x + 16.0, tr.y + 34.0, nw + 4.0, 30.0), &name_st);
+        let time_st = TextStyle::new(sz).weight(Weight::Regular).tabular().color(pal.ink2);
+        c.text(&live.prayer_time, Rect::new(tr.x + 16.0 + nw + 8.0, tr.y + 34.0, 90.0, 30.0), &time_st);
 
-        let time_st = TextStyle::new(32.0).weight(Weight::Bold).color(teal);
-        c.text(&live.prayer_time, Rect::new(tr.x + 14.0, tr.y + 62.0, tr.w - 28.0, 38.0), &time_st);
+        let in_st = TextStyle::new(11.5).weight(Weight::Semibold).tabular().color(pal.ok).align(if wide { Align::Right } else { Align::Left });
+        if wide {
+            c.text(&live.prayer_in, Rect::new(tr.right() - 104.0, tr.y + 42.0, 88.0, 16.0), &in_st);
+            c.line(Point::new(tr.x + 16.0, tr.y + 84.0), Point::new(tr.right() - 16.0, tr.y + 84.0), pal.hairline, 1.0);
 
-        let in_st = TextStyle::new(11.0).weight(Weight::Medium).color(look.ink.with_alpha(0.75));
-        c.text(&live.prayer_in, Rect::new(tr.x + 14.0, tr.y + 108.0, tr.w - 28.0, 16.0), &in_st);
-
-        if !live.prayer_place.is_empty() {
-            let pl_st = TextStyle::new(10.0).color(look.ink.with_alpha(0.52));
-            c.text(&live.prayer_place, Rect::new(tr.x + 14.0, tr.y + 128.0, tr.w - 28.0, 14.0), &pl_st);
+            let slots: Vec<(&str, &str)> = if live.prayer_times.len() >= 5 {
+                live.prayer_times.iter().take(5).map(|(n, tm)| (n.as_str(), tm.as_str())).collect()
+            } else {
+                vec![("Subuh", "—"), ("Zohor", "—"), ("Asar", "—"), ("Maghrib", "—"), ("Isyak", "—")]
+            };
+            let col_w = (tr.w - 32.0) / 5.0;
+            for (i, (pn, pt)) in slots.iter().enumerate() {
+                let active = i == live.prayer_active_idx || pn.eq_ignore_ascii_case(&live.prayer_name);
+                let x = tr.x + 16.0 + i as f32 * col_w;
+                let n_st = TextStyle::new(9.5)
+                    .weight(if active { Weight::Semibold } else { Weight::Regular })
+                    .color(if active { pal.ok } else { pal.ink3 })
+                    .align(Align::Center);
+                let t_st = TextStyle::new(11.0)
+                    .weight(if active { Weight::Bold } else { Weight::Medium })
+                    .tabular()
+                    .color(if active { pal.ink1 } else { pal.ink2 })
+                    .align(Align::Center);
+                c.text(pn, Rect::new(x, tr.y + 96.0, col_w, 13.0), &n_st);
+                c.text(pt, Rect::new(x, tr.y + 113.0, col_w, 15.0), &t_st);
+                if active {
+                    c.fill_rrect(Rect::new(x + col_w * 0.5 - 9.0, tr.y + 134.0, 18.0, 2.0), 1.0, pal.ok);
+                }
+            }
+        } else {
+            c.text(&live.prayer_in, Rect::new(tr.x + 16.0, tr.y + 82.0, tr.w - 32.0, 16.0), &in_st);
         }
     }
 
+    fn snapshot_items(&self) -> Vec<DesktopWidgetItem> {
+        self.windows.iter().map(WidgetWindow::to_item).collect()
+    }
+
     pub fn handle_message(&mut self, hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM, mon: &MonitorInfo) -> (Option<LRESULT>, Option<WidgetsAction>) {
+        let Some(idx) = self.windows.iter().position(|w| w.hwnd == hwnd) else {
+            return (None, None);
+        };
         let scale = mon.scale().max(1.0);
         let dip_pt = |lp: LPARAM| -> Point {
             let px = (lp.0 & 0xFFFF) as i16 as f32;
@@ -1050,35 +2892,75 @@ impl DockWidgets {
         match msg {
             WM_LBUTTONDOWN => {
                 let pt = dip_pt(lp);
-                if self.tile_at_point(pt).is_some() {
+                let tr = self.windows[idx].tile_rect();
+                if tr.contains(pt) {
+                    let kind = self.windows[idx].kind.as_str();
+                    // Interactive widget button hit-tests before starting drag
+                    if kind == "optimize" && tr.w > WIDGET_TILE + 20.0 {
+                        let btn = Rect::new(tr.right() - 104.0, tr.y + tr.h * 0.5 - 20.0, 92.0, 40.0);
+                        if btn.contains(pt) {
+                            self.begin_optimize();
+                            return (Some(LRESULT(0)), Some(WidgetsAction::OptimizeDevice));
+                        }
+                    } else if kind == "optimize_compact" || kind == "optimize" {
+                        let btn = Rect::new(tr.x + 10.0, tr.bottom() - 46.0, tr.w - 20.0, 34.0);
+                        if btn.contains(pt) {
+                            self.begin_optimize();
+                            return (Some(LRESULT(0)), Some(WidgetsAction::OptimizeDevice));
+                        }
+                    } else if kind == "lyric_sleeve" && tr.w > WIDGET_TILE + 20.0 {
+                        let rx = tr.x + 144.0;
+                        let by = tr.bottom() - 28.0;
+                        if (pt.y - by).abs() <= 16.0 {
+                            if (pt.x - (rx + 12.0)).abs() <= 15.0 {
+                                return (Some(LRESULT(0)), Some(WidgetsAction::MediaPrev));
+                            } else if (pt.x - (rx + 46.0)).abs() <= 15.0 {
+                                return (Some(LRESULT(0)), Some(WidgetsAction::MediaPlayPause));
+                            } else if (pt.x - (rx + 80.0)).abs() <= 15.0 {
+                                return (Some(LRESULT(0)), Some(WidgetsAction::MediaNext));
+                            }
+                        }
+                    } else if kind == "lyric_compact" {
+                        let pc = Point::new(tr.right() - 24.0, tr.bottom() - 22.0);
+                        if (pt.x - pc.x).abs() <= 16.0 && (pt.y - pc.y).abs() <= 16.0 {
+                            return (Some(LRESULT(0)), Some(WidgetsAction::MediaPlayPause));
+                        }
+                    } else if kind == "focus" {
+                        let pc = Point::new(tr.right() - 25.0, tr.bottom() - 23.0);
+                        if (pt.x - pc.x).abs() <= 16.0 && (pt.y - pc.y).abs() <= 16.0 {
+                            return (Some(LRESULT(0)), Some(WidgetsAction::FocusToggle));
+                        }
+                    }
                     let mut p = POINT::default();
                     unsafe {
                         let _ = GetCursorPos(&mut p);
                         let _ = SetCapture(hwnd);
                     }
-                    self.dragging = true;
-                    self.drag_start = (p.x, p.y);
-                    self.initial_pos = self.pos;
+                    let w = &mut self.windows[idx];
+                    w.dragging = true;
+                    w.drag_start = (p.x, p.y);
+                    w.initial_pos = w.pos;
                     return (Some(LRESULT(0)), None);
                 }
             }
             WM_MOUSEMOVE => {
-                if self.dragging {
+                if self.windows[idx].dragging {
                     let mut p = POINT::default();
                     unsafe {
                         let _ = GetCursorPos(&mut p);
                     }
-                    let dx = p.x - self.drag_start.0;
-                    let dy = p.y - self.drag_start.1;
-                    self.pos = (self.initial_pos.0 + dx, self.initial_pos.1 + dy);
-                    place_on_desktop(self.hwnd, Some(self.pos));
-                    self.dirty = true;
+                    let w = &mut self.windows[idx];
+                    let dx = p.x - w.drag_start.0;
+                    let dy = p.y - w.drag_start.1;
+                    w.pos = (w.initial_pos.0 + dx, w.initial_pos.1 + dy);
+                    place_on_desktop(w.hwnd, Some(w.pos));
                     return (Some(LRESULT(0)), None);
                 }
             }
             WM_LBUTTONUP => {
-                if self.dragging {
-                    self.dragging = false;
+                if self.windows[idx].dragging {
+                    let w = &mut self.windows[idx];
+                    w.dragging = false;
                     unsafe {
                         let _ = ReleaseCapture();
                     }
@@ -1086,19 +2968,31 @@ impl DockWidgets {
                     unsafe {
                         let _ = GetCursorPos(&mut p);
                     }
-                    let moved = (p.x - self.drag_start.0).abs() > 4 || (p.y - self.drag_start.1).abs() > 4;
+                    let moved = (p.x - w.drag_start.0).abs() > 4 || (p.y - w.drag_start.1).abs() > 4;
                     if moved {
-                        let act = self.snap_or_save_drag(mon);
-                        return (Some(LRESULT(0)), act);
+                        let target_pos = w.pos;
+                        let target_size = w.size;
+                        let others: Vec<((i32, i32), DesktopWidgetSize)> = self
+                            .windows
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| i != idx)
+                            .map(|(_, o)| (o.pos, o.size))
+                            .collect();
+                        let snapped = snap_pos_to_grid(mon, target_pos, target_size, &others);
+                        let w = &mut self.windows[idx];
+                        w.pos = snapped;
+                        place_on_desktop(w.hwnd, Some(w.pos));
+                        return (Some(LRESULT(0)), Some(WidgetsAction::SaveDesktopWidgets(self.snapshot_items())));
                     }
                 }
 
                 let pt = dip_pt(lp);
-                if let Some(slot) = self.tile_at_point(pt) {
-                    match self.widget_at(slot) {
+                if self.windows[idx].tile_rect().contains(pt) {
+                    match self.windows[idx].kind.as_str() {
                         "clock" | "digital_clock" => crate::shell::open_system_uri("ms-clock:"),
                         "date" | "calendar" => crate::shell::open_system_uri("outlookcal:"),
-                        "battery" => crate::shell::open_system_uri("ms-settings:batterysaver"),
+                        "battery" | "battery_wide" => crate::shell::open_system_uri("ms-settings:batterysaver"),
                         "system" => {
                             let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
                             crate::shell::open(&format!(r"{root}\System32\Taskmgr.exe"));
@@ -1113,13 +3007,7 @@ impl DockWidgets {
                 unsafe {
                     let _ = GetCursorPos(&mut p);
                 }
-                let mut client_pt = p;
-                unsafe {
-                    let _ = ScreenToClient(hwnd, &mut client_pt);
-                }
-                let dip = Point::new(client_pt.x as f32 / scale, client_pt.y as f32 / scale);
-                let slot = self.slot_at_point(dip).unwrap_or(0);
-                let act = self.show_context_menu(p, slot, mon);
+                let act = self.show_context_menu(p, idx);
                 return (Some(LRESULT(0)), act);
             }
             WM_NCHITTEST => {
@@ -1131,7 +3019,7 @@ impl DockWidgets {
                     let _ = ScreenToClient(hwnd, &mut screen_pt);
                 }
                 let dip = Point::new(screen_pt.x as f32 / scale, screen_pt.y as f32 / scale);
-                if self.tile_at_point(dip).is_some() {
+                if self.windows[idx].tile_rect().contains(dip) {
                     return (Some(LRESULT(HTCLIENT as isize)), None);
                 } else {
                     return (Some(LRESULT(HTTRANSPARENT as isize)), None);
@@ -1143,190 +3031,120 @@ impl DockWidgets {
         (None, None)
     }
 
-    fn snap_or_save_drag(&mut self, mon: &MonitorInfo) -> Option<WidgetsAction> {
-        let scale = mon.scale().max(1.0);
-        let wa = mon.work;
-        let margin_gap = ((20.0 - WIDGET_MARGIN) * scale) as i32;
-        let top_gap = ((16.0 - WIDGET_MARGIN) * scale) as i32;
-
-        let tr = (wa.right - margin_gap - self.size_px, wa.top + top_gap);
-        let tl = (wa.left + margin_gap, wa.top + top_gap);
-        let br = (wa.right - margin_gap - self.size_px, wa.bottom - margin_gap - self.size_px);
-        let bl = (wa.left + margin_gap, wa.bottom - margin_gap - self.size_px);
-
-        let thresh = 80.0 * scale;
-        let dist = |p1: (i32, i32), p2: (i32, i32)| {
-            let dx = (p1.0 - p2.0) as f32;
-            let dy = (p1.1 - p2.1) as f32;
-            (dx * dx + dy * dy).sqrt()
-        };
-
-        if dist(self.pos, tr) < thresh {
-            self.pos = tr;
-            self.position = "top-right".into();
-            self.offset = None;
-        } else if dist(self.pos, tl) < thresh {
-            self.pos = tl;
-            self.position = "top-left".into();
-            self.offset = None;
-        } else if dist(self.pos, br) < thresh {
-            self.pos = br;
-            self.position = "bottom-right".into();
-            self.offset = None;
-        } else if dist(self.pos, bl) < thresh {
-            self.pos = bl;
-            self.position = "bottom-left".into();
-            self.offset = None;
-        } else {
-            self.position = "custom".into();
-            let max_x = (wa.right - self.size_px).max(wa.left);
-            let max_y = (wa.bottom - self.size_px).max(wa.top);
-            self.pos = (self.pos.0.clamp(wa.left, max_x), self.pos.1.clamp(wa.top, max_y));
-            self.offset = Some(self.pos);
-        }
-
-        place_on_desktop(self.hwnd, Some(self.pos));
-        self.dirty = true;
-
-        Some(WidgetsAction::SaveLayout {
-            items: self.items.clone(),
-            position: self.position.clone(),
-            offset: self.offset,
-        })
-    }
-
-    fn show_context_menu(&mut self, pt: POINT, slot: usize, mon: &MonitorInfo) -> Option<WidgetsAction> {
-        let cur_kind = self.widget_at(slot).to_string();
-        let cur_pos = self.position.clone();
-        let slot_name = match slot {
-            0 => "Top Left",
-            1 => "Top Right",
-            2 => "Bottom Left",
-            3 => "Bottom Right",
-            _ => "Tile",
-        };
-        let slot_label = format!("Tile {} - {} ({})", slot + 1, slot_name, widget_catalog_label(&cur_kind));
+    fn show_context_menu(&mut self, pt: POINT, idx: usize) -> Option<WidgetsAction> {
+        let hwnd = self.windows[idx].hwnd;
+        let header = format!(
+            "{} ({})",
+            widget_catalog_label(&self.windows[idx].kind),
+            self.windows[idx].size.label()
+        );
 
         unsafe {
             let menu = CreatePopupMenu().ok()?;
-            let mut cmds: Vec<(usize, Box<dyn FnOnce(&mut DockWidgets, &MonitorInfo) -> Option<WidgetsAction>>)> = Vec::new();
-            let mut next_id = 1usize;
-
-            let mut push_item = |label: &str, checked: bool, enabled: bool, f: Box<dyn FnOnce(&mut DockWidgets, &MonitorInfo) -> Option<WidgetsAction>>| {
-                let id = next_id;
-                next_id += 1;
+            let append = |id: usize, label: &str, enabled: bool| {
                 let w: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
                 let mut flags = MF_STRING;
-                if checked {
-                    flags |= MF_CHECKED;
-                }
                 if !enabled {
                     flags |= MF_DISABLED | MF_GRAYED;
                 }
                 let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
-                cmds.push((id, f));
             };
 
-            push_item(&slot_label, false, false, Box::new(|_, _| None));
+            append(1, &header, false);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            append(2, "Widget Settings…", true);
+            append(3, "Remove Widget", true);
 
-            if slot == 0 || slot == 2 {
-                let is_strip = self.is_strip_slot(slot);
-                let is_wide = self.is_wide_slot(slot) && !is_strip;
-                let is_compact = !self.is_wide_slot(slot);
-                let set_size = |val: &'static str| -> Box<dyn FnOnce(&mut DockWidgets, &MonitorInfo) -> Option<WidgetsAction>> {
-                    let partner = slot + 1;
-                    Box::new(move |w, _| {
-                        while w.items.len() <= partner {
-                            w.items.push("none".into());
-                        }
-                        w.items[partner] = val.into();
-                        w.dirty = true;
-                        Some(WidgetsAction::SaveLayout {
-                            items: w.items.clone(),
-                            position: w.position.clone(),
-                            offset: w.offset,
-                        })
-                    })
-                };
-                push_item("Size: 2×2 (Compact)", is_compact, true, set_size("none"));
-                push_item("Size: 4×2 (Wide)", is_wide, true, set_size("span"));
-                push_item("Size: 4×1 (Slim Strip)", is_strip, true, set_size("strip"));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            }
-
-            let set_widget = |kind: &'static str| -> Box<dyn FnOnce(&mut DockWidgets, &MonitorInfo) -> Option<WidgetsAction>> {
-                Box::new(move |w, _| {
-                    while w.items.len() <= slot {
-                        w.items.push("none".into());
-                    }
-                    w.items[slot] = kind.into();
-                    w.dirty = true;
-                    Some(WidgetsAction::SaveLayout {
-                        items: w.items.clone(),
-                        position: w.position.clone(),
-                        offset: w.offset,
-                    })
-                })
-            };
-
-            let norm_cur = if cur_kind == "calendar" { "date" } else { cur_kind.as_str() };
-            for &(id, label) in WIDGET_CATALOG {
-                push_item(label, norm_cur == id, true, set_widget(id));
-            }
-
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-            let set_pos = |p: &'static str| -> Box<dyn FnOnce(&mut DockWidgets, &MonitorInfo) -> Option<WidgetsAction>> {
-                Box::new(move |w, mon| {
-                    w.position = p.into();
-                    w.offset = None;
-                    let scale = mon.scale().max(1.0);
-                    w.pos = Self::compute_pos(mon, w.size_px, scale, &w.position, None);
-                    place_on_desktop(w.hwnd, Some(w.pos));
-                    w.dirty = true;
-                    Some(WidgetsAction::SaveLayout {
-                        items: w.items.clone(),
-                        position: w.position.clone(),
-                        offset: None,
-                    })
-                })
-            };
-
-            push_item("Snap: Top Right", cur_pos == "top-right", true, set_pos("top-right"));
-            push_item("Snap: Top Left", cur_pos == "top-left", true, set_pos("top-left"));
-            push_item("Snap: Bottom Right", cur_pos == "bottom-right", true, set_pos("bottom-right"));
-            push_item("Snap: Bottom Left", cur_pos == "bottom-left", true, set_pos("bottom-left"));
-
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            push_item("Reset Widgets Layout", false, true, Box::new(|w, mon| {
-                w.items = vec!["clock".into(), "date".into(), "battery".into(), "system".into()];
-                w.position = "top-right".into();
-                w.offset = None;
-                let scale = mon.scale().max(1.0);
-                w.pos = Self::compute_pos(mon, w.size_px, scale, &w.position, None);
-                place_on_desktop(w.hwnd, Some(w.pos));
-                w.dirty = true;
-                Some(WidgetsAction::SaveLayout {
-                    items: w.items.clone(),
-                    position: w.position.clone(),
-                    offset: None,
-                })
-            }));
-
-            push_item("Widget Settings…", false, true, Box::new(|_, _| Some(WidgetsAction::OpenSettings)));
-
-            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, self.hwnd, None);
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, None);
             let _ = DestroyMenu(menu);
 
-            if chosen.0 > 0 {
-                if let Some((_, f)) = cmds.into_iter().find(|(id, _)| *id == chosen.0 as usize) {
-                    return f(self, mon);
+            match chosen.0 {
+                2 => return Some(WidgetsAction::OpenSettings),
+                3 => {
+                    self.windows.remove(idx);
+                    self.sample_network();
+                    return Some(WidgetsAction::SaveDesktopWidgets(self.snapshot_items()));
                 }
+                _ => {}
             }
         }
         None
     }
+}
+
+/// Reads byte counters and connection type for the exact adapter Windows currently
+/// routes internet traffic through (`GetBestInterface` -> `GetIfEntry2`).
+fn query_active_network() -> Option<(u64, u64, u64, String, String)> {
+    const ROUTE_PROBE: [u8; 4] = [1, 1, 1, 1];
+    let mut index = 0u32;
+    if unsafe { GetBestInterface(u32::from_ne_bytes(ROUTE_PROBE), &mut index) } != 0 {
+        return None;
+    }
+    let mut row = MIB_IF_ROW2 {
+        InterfaceIndex: index,
+        ..Default::default()
+    };
+    if unsafe { GetIfEntry2(&mut row) }.is_err() || row.OperStatus != IfOperStatusUp {
+        return None;
+    }
+    let luid = unsafe { row.InterfaceLuid.Value };
+    let alias_end = row.Alias.iter().position(|c| *c == 0).unwrap_or(row.Alias.len());
+    let alias = String::from_utf16_lossy(&row.Alias[..alias_end]);
+    let low = alias.to_ascii_lowercase();
+
+    let kind = if row.Type == 71
+        || row.PhysicalMediumType == NdisPhysicalMediumNative802_11
+        || low.contains("wi-fi")
+        || low.contains("wifi")
+        || low.contains("wlan")
+    {
+        "Wi-Fi".to_string()
+    } else if row.Type == 6
+        || row.PhysicalMediumType == NdisPhysicalMedium802_3
+        || low.contains("ethernet")
+        || low.contains("lan")
+    {
+        "LAN".to_string()
+    } else if row.Type == 243 || row.Type == 244 || low.contains("cellular") || low.contains("mobile") {
+        "Cellular".to_string()
+    } else if row.Type == 53 || row.Type == 131 {
+        "VPN".to_string()
+    } else if !alias.is_empty() {
+        alias.chars().take(12).collect()
+    } else {
+        "Online".to_string()
+    };
+
+    let bps = row.ReceiveLinkSpeed.max(row.TransmitLinkSpeed);
+    let speed = if bps > 0 && bps < (u64::MAX / 2) {
+        if bps >= 1_000_000_000 {
+            let gbps = bps as f64 / 1_000_000_000.0;
+            if (gbps - gbps.round()).abs() < 0.05 {
+                format!("{:.0} Gbps", gbps)
+            } else {
+                format!("{:.1} Gbps", gbps)
+            }
+        } else if bps >= 1_000_000 {
+            format!("{} Mbps", bps / 1_000_000)
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let short_alias: String = if alias.is_empty() {
+        kind.clone()
+    } else {
+        alias.chars().take(14).collect()
+    };
+    let detail = if speed.is_empty() {
+        short_alias
+    } else {
+        format!("{short_alias} · {speed}")
+    };
+
+    Some((luid, row.InOctets, row.OutOctets, kind, detail))
 }
 
 #[cfg(test)]
@@ -1351,26 +3169,25 @@ mod tests {
     }
 
     #[test]
-    fn test_dock_widgets_positions_and_anchors() {
+    fn test_independent_desktop_widgets_defaults_and_clamping() {
         let mon = MonitorInfo {
             handle: 1,
             rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
             work: RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
             dpi: 96,
         };
-        let scale = 1.0;
-        let size_px = 350;
+        let defaults = default_desktop_widgets(&mon);
+        assert_eq!(defaults.len(), 4);
+        assert!(defaults[1].x > defaults[0].x);
+        assert_eq!(defaults[1].y, defaults[0].y);
+        assert!(defaults[2].y > defaults[0].y);
+        assert_eq!(defaults[2].x, defaults[0].x);
 
-        let tr = DockWidgets::compute_pos(&mon, size_px, scale, "top-right", None);
-        let tl = DockWidgets::compute_pos(&mon, size_px, scale, "top-left", None);
-        let br = DockWidgets::compute_pos(&mon, size_px, scale, "bottom-right", None);
-        let bl = DockWidgets::compute_pos(&mon, size_px, scale, "bottom-left", None);
+        let clamped = WidgetWindow::clamp_pos(&mon, (5000, -50), 188, 188);
+        assert_eq!(clamped, (1920 - 188, 0));
 
-        assert!(tr.0 > tl.0);
-        assert_eq!(tr.1, tl.1);
-        assert!(br.1 > tr.1);
-        assert_eq!(br.0, tr.0);
-        assert_eq!(bl.0, tl.0);
-        assert_eq!(bl.1, br.1);
+        let snapped1 = snap_pos_to_grid(&mon, (30, 20), DesktopWidgetSize::Small2x2, &[]);
+        let snapped2 = snap_pos_to_grid(&mon, (35, 25), DesktopWidgetSize::Small2x2, &[(snapped1, DesktopWidgetSize::Small2x2)]);
+        assert_ne!(snapped1, snapped2, "grid snap must avoid overlapping an occupied cell");
     }
 }

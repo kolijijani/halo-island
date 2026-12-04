@@ -147,3 +147,9 @@ pub fn license_device_path() -> PathBuf {
 pub fn usage_key_path(name: &str) -> PathBuf {
     cache_dir().join(format!("usage-{name}.bin"))
 }
+
+/// Persistent Launchpad catalog + normalized 64×64 icons (`%LOCALAPPDATA%\Halo\launchpad-v1.bin`)
+/// so Launchpad extracts icons once and opens instantaneously on subsequent launches.
+pub fn launchpad_cache_path() -> PathBuf {
+    cache_dir().join("launchpad-v1.bin")
+}

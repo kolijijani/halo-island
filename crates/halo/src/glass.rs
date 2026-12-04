@@ -577,6 +577,22 @@ impl Glass {
         self.monitor = monitor;
         self.rect = rect;
         self.copy = Some(Backdrop::start(sink.clone(), monitor, rect));
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        if !gfx.is_shown() && self.frame.is_none() && w > 0 && h > 0 {
+            if let Some(px) = crate::services::backdrop::capture_rect_once(rect) {
+                gfx.glass_copy(&px, w, h);
+                self.frame = Some(Arc::new(Frame {
+                    w,
+                    h,
+                    px,
+                    left: rect.left,
+                    top: rect.top,
+                    generation: 0,
+                }));
+                self.under = None;
+                self.flip_seeded = false;
+            }
+        }
     }
 
     fn stop_for(&mut self, hwnd: HWND, gfx: &mut Gfx, why: String) {

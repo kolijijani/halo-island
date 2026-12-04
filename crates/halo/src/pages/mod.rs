@@ -14,6 +14,7 @@ pub mod caffeine;
 pub mod card;
 pub mod downloads;
 pub mod downloads_offer;
+pub mod email;
 pub mod entrance;
 pub mod focus;
 pub mod games;
@@ -28,6 +29,7 @@ pub mod stocks;
 pub mod system;
 pub mod tasks;
 pub mod today;
+pub mod translate;
 pub mod usage;
 pub mod widgets;
 
@@ -79,6 +81,10 @@ pub enum PageKind {
     Stocks,
     /// The day's caffeine, while the Caffeine add-on is on ([`tabs`]).
     Caffeine,
+    /// Live Google Translate across 100+ languages, while the Translate add-on is on ([`tabs`]).
+    Translate,
+    /// Rephrase, fix grammar, or generate emails by tone, while the Email add-on is on ([`tabs`]).
+    Email,
     /// Links to save as video or sound, while the Downloader add-on is on ([`tabs`]).
     Downloads,
     /// Which apps' notifications show on the island, while Notifications is
@@ -97,7 +103,7 @@ pub enum PageKind {
 impl PageKind {
     /// The tab row's order: the island's own pages, then the add-ons'
     /// pages and the "+".
-    pub const ALL: [PageKind; 18] = [
+    pub const ALL: [PageKind; 20] = [
         PageKind::Media,
         PageKind::Widgets,
         PageKind::Today,
@@ -112,6 +118,8 @@ impl PageKind {
         PageKind::Prayer,
         PageKind::Stocks,
         PageKind::Caffeine,
+        PageKind::Translate,
+        PageKind::Email,
         PageKind::Downloads,
         PageKind::Notifications,
         PageKind::Addons,
@@ -133,6 +141,8 @@ impl PageKind {
             PageKind::Prayer => "prayer",
             PageKind::Stocks => "stocks",
             PageKind::Caffeine => "caffeine",
+            PageKind::Translate => "translate",
+            PageKind::Email => "email",
             PageKind::Downloads => "downloads",
             PageKind::Notifications => "notifications",
             PageKind::Addons => "addons",
@@ -162,6 +172,8 @@ impl PageKind {
             PageKind::Prayer => "Prayer",
             PageKind::Stocks => "Stocks",
             PageKind::Caffeine => "Caffeine",
+            PageKind::Translate => "Translate",
+            PageKind::Email => "Email",
             PageKind::Downloads => "Downloads",
             PageKind::Notifications => "Notifications",
             PageKind::Addons => "Add-ons",
@@ -185,6 +197,8 @@ impl PageKind {
             PageKind::Prayer => Icon::Moon,
             PageKind::Stocks => Icon::Stocks,
             PageKind::Caffeine => Icon::Coffee,
+            PageKind::Translate => Icon::Lyrics,
+            PageKind::Email => Icon::Message,
             PageKind::Downloads => Icon::Download,
             PageKind::Notifications => Icon::Bell,
             PageKind::Addons => Icon::Addons,
@@ -210,6 +224,8 @@ impl PageKind {
             PageKind::Prayer => Color::hex(0x30B0A0),
             PageKind::Stocks => palette::GREEN,
             PageKind::Caffeine => Color::hex(0xA2845E),
+            PageKind::Translate => palette::CYAN,
+            PageKind::Email => palette::BLUE,
             PageKind::Downloads => palette::BLUE,
             PageKind::Notifications => palette::ORANGE,
             PageKind::Addons => Color::hex(0x0A84FF),
@@ -285,6 +301,8 @@ fn row(st: &AppState, open: Option<PageKind>) -> Vec<PageKind> {
             PageKind::Script => st.script_on(),
             PageKind::Stocks => st.stocks_on(),
             PageKind::Caffeine => st.caffeine_on(),
+            PageKind::Translate => st.translate_on(),
+            PageKind::Email => st.email_on(),
             PageKind::Widgets => st.widgets_on(),
             PageKind::Downloads => st.downloader_on(),
             PageKind::Record => st.record_on(),
@@ -331,6 +349,8 @@ pub fn content_height(p: PageKind, st: &AppState) -> f32 {
         PageKind::Prayer => prayer::height(st),
         PageKind::Stocks => stocks::height(st),
         PageKind::Caffeine => caffeine::height(st),
+        PageKind::Translate => translate::height(st),
+        PageKind::Email => email::height(st),
         PageKind::Downloads => downloads::height(st),
         PageKind::Notifications => notifications::height(st),
         PageKind::Addons => addons::height(st),
@@ -680,6 +700,8 @@ pub(crate) fn draw_page(ui: &mut Ui, st: &mut AppState, area: Rect, page: PageKi
         PageKind::Prayer => prayer::draw(ui, st, area),
         PageKind::Stocks => stocks::draw(ui, st, area),
         PageKind::Caffeine => caffeine::draw(ui, st, area),
+        PageKind::Translate => translate::draw(ui, st, area),
+        PageKind::Email => email::draw(ui, st, area),
         PageKind::Downloads => downloads::draw(ui, st, area),
         PageKind::Notifications => notifications::draw(ui, st, area),
         PageKind::Addons => addons::draw(ui, st, area),
@@ -935,12 +957,18 @@ pub(crate) fn draw_header(ui: &mut Ui, st: &mut AppState, r: Rect, page: PageKin
         }
     }
 
+    // Capsule track behind primary tabs (and `...` overflow if shown).
+    let track_end = if more.is_empty() { tabs_end } else { snap(tabs_end + TAB_GAP, scale) + TAB_MIN_W };
+    let track_r = Rect::new(tabs[0].x - 3.0, cy - (TAB_H + 6.0) / 2.0, (track_end - tabs[0].x) + 6.0, TAB_H + 6.0);
+    ui.c.fill_rrect(track_r, track_r.h / 2.0, palette::SURFACE);
+    ui.c.stroke_rrect(track_r, track_r.h / 2.0, palette::BORDER, 1.0);
+
     // Selection pill, gliding from the old tab to the new one. To or from
     // Settings it stays on its tab and fades while the gear takes it.
     let (a, b) = (if from.tabbed() { fi } else { pi }, if page.tabbed() { pi } else { fi });
     let pill = Rect::new(lerp(lay_from[a].0, lay_to[b].0, e), cy - TAB_H / 2.0, lerp(lay_from[a].1, lay_to[b].1, e), TAB_H);
     if gear_k < 1.0 {
-        ui.c.with_alpha(1.0 - gear_k, |c| c.fill_rrect(pill, TAB_H / 2.0, Color::white(0.14)));
+        ui.c.with_alpha(1.0 - gear_k, |c| c.fill_rrect(pill, TAB_H / 2.0, palette::SURFACE_HOVER));
     }
 
     let mut hover: Option<(usize, Rect)> = None;
@@ -1041,6 +1069,11 @@ pub(crate) fn draw_header(ui: &mut Ui, st: &mut AppState, r: Rect, page: PageKin
     let gear_r = Rect::new(snap(left - PIN_GAP - GEAR, scale), cy - GEAR / 2.0, GEAR, GEAR);
     let power_r = Rect::new(snap(gear_r.x - GEAR_GAP - POWER, scale), cy - POWER / 2.0, POWER, POWER);
     let pin_r = Rect::new(pin_x(left), cy - PIN / 2.0, PIN, PIN);
+    let util_r = Rect::new(pin_r.x - 3.0, cy - (TAB_H + 6.0) / 2.0, (gear_r.right() - pin_r.x) + 6.0, TAB_H + 6.0);
+    ui.c.fill_rrect(util_r, util_r.h / 2.0, palette::SURFACE);
+    ui.c.stroke_rrect(util_r, util_r.h / 2.0, palette::BORDER, 1.0);
+    let div_x = snap((util_r.right() + left) * 0.5, scale);
+    ui.c.fill_rrect(Rect::new(div_x, cy - 8.0, 1.0, 16.0), 0.5, palette::BORDER);
     let halo_cx = pin_r.x - HALO_GAP - HALO_W / 2.0;
     if fits.face {
         // Eyes on the cursor while it is over the island; asleep at night.
@@ -1069,7 +1102,7 @@ pub(crate) fn draw_header(ui: &mut Ui, st: &mut AppState, r: Rect, page: PageKin
     // Power menu: opens an in-island popover with Shut down, Restart, Sleep, Lock.
     {
         if st.ui.power_menu_open {
-            ui.c.fill_rrect(power_r, POWER / 2.0, Color::white(0.14));
+            ui.c.fill_rrect(power_r, POWER / 2.0, palette::SURFACE_HOVER);
         }
         let color = if st.ui.power_menu_open { palette::TEXT } else { palette::TEXT_FAINT };
         let resp = ui.icon_button(wid(POWER_ID), power_r, Icon::Power, color, 15.0);
@@ -1214,8 +1247,10 @@ pub(crate) fn draw_power_popover(ui: &mut Ui, st: &mut AppState, body: Rect, anc
     let origin = Point::new(pop_r.center().x, pop_r.y);
     ui.c.scale_about(origin, sc);
     ui.c.with_alpha(k, |c| {
-        c.fill_rrect(pop_r, POP_R, Color::rgba(0.14, 0.14, 0.16, 0.98));
-        c.stroke_rrect(pop_r, POP_R, Color::white(0.12), 1.0);
+        let look = c.look();
+        c.fill_rrect(pop_r, POP_R, palette::ISLAND);
+        c.fill_rrect(pop_r, POP_R, palette::SURFACE);
+        c.stroke_rrect(pop_r, POP_R, look.border, 1.0);
     });
 
     if let Some(action) = confirming {
@@ -1244,7 +1279,7 @@ pub(crate) fn draw_power_popover(ui: &mut Ui, st: &mut AppState, body: Rect, anc
         let confirm_r = Rect::new(snap(cancel_r.right() + btn_gap, scale), btn_y, snap(btn_w, scale), btn_h);
 
         let c_resp = ui.button(wid("power.confirm.cancel"), cancel_r);
-        let c_fill = if c_resp.pressed { palette::SURFACE_HOVER } else if c_resp.hovered { Color::white(0.14) } else { palette::SURFACE };
+        let c_fill = if c_resp.pressed || c_resp.hovered { palette::SURFACE_HOVER } else { palette::SURFACE };
         ui.c.fill_rrect(cancel_r, 8.0, c_fill);
         ui.c.text("Cancel", cancel_r, &TextStyle::caption().weight(Weight::Semibold).center());
         if c_resp.clicked {
@@ -1282,7 +1317,7 @@ pub(crate) fn draw_power_popover(ui: &mut Ui, st: &mut AppState, body: Rect, anc
             ui.c.fill_rrect(badge, 13.0, badge_fill);
             ui.c.stroke_rrect(badge, 13.0, badge_rim, 1.0);
             ui.c.icon(icon, Rect::from_center(badge.center(), 14.0, 14.0), tint);
-            let lbl_col = if resp.hovered { palette::TEXT } else { Color::white(0.84) };
+            let lbl_col = if resp.hovered { palette::TEXT } else { palette::TEXT_DIM };
             let lbl_r = Rect::new(tr.x + 2.0, tr.y + 35.0, tr.w - 4.0, 15.0);
             ui.c.text(action.label(), lbl_r, &TextStyle::caption().color(lbl_col).center());
             if resp.clicked {
@@ -1345,8 +1380,10 @@ pub(crate) fn draw_tab_popover(ui: &mut Ui, st: &mut AppState, body: Rect, ancho
     let origin = Point::new(pop_r.center().x, pop_r.y);
     ui.c.scale_about(origin, sc);
     ui.c.with_alpha(k, |c| {
-        c.fill_rrect(pop_r, POP_R, Color::rgba(0.14, 0.14, 0.16, 0.98));
-        c.stroke_rrect(pop_r, POP_R, Color::white(0.12), 1.0);
+        let look = c.look();
+        c.fill_rrect(pop_r, POP_R, palette::ISLAND);
+        c.fill_rrect(pop_r, POP_R, palette::SURFACE);
+        c.stroke_rrect(pop_r, POP_R, look.border, 1.0);
     });
 
     for (idx, &p) in items.iter().enumerate() {
@@ -1750,7 +1787,7 @@ mod tests {
         assert_eq!(tabs(&st)[..2], [PageKind::Media, PageKind::Widgets]);
         assert_eq!(tabs(&st).into_iter().filter(|p| *p != PageKind::Widgets).collect::<Vec<_>>(), core);
         st.clips.push("copied", 5);
-        st.store.weather_last = Some((halo_core::halo::Weather { temp_c: 30.0, code: 1 }, 1));
+        st.store.weather_last = Some((halo_core::halo::Weather { temp_c: 30.0, code: 1, ..Default::default() }, 1));
         st.weather.last = st.store.weather_last;
         st.settings.water_every_min = 60;
         // Off (the switch) and removed (its state cleared): the row is the core's again.

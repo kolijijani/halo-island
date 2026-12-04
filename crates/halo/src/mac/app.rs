@@ -1786,6 +1786,7 @@ impl App {
                 }
             }
             AppEvent::BluetoothSeed { .. } => {}
+            AppEvent::BluetoothBatteries(_) => {}
             AppEvent::Fullscreen(on) => {
                 self.front_full_screen = on;
                 self.apply_fullscreen();
@@ -2998,6 +2999,9 @@ impl App {
                     let secs = AppState::popup_secs(&kind);
                     self.st.show_hud(kind, secs);
                 }
+                Command::CleanDevice => {}
+                Command::Translate { .. } => {}
+                Command::EmailRun { .. } => {}
             }
         }
         self.sync_phone_offer();
@@ -3544,6 +3548,8 @@ impl App {
             PageKind::Games => !self.st.games_on(),
             PageKind::Stocks => !self.st.stocks_on(),
             PageKind::Caffeine => !self.st.caffeine_on(),
+            PageKind::Translate => !self.st.translate_on(),
+            PageKind::Email => !self.st.email_on(),
             PageKind::Widgets => !self.st.widgets_on(),
             PageKind::Record => !self.st.record_on(),
             PageKind::Downloads => !self.st.downloader_on(),

@@ -175,11 +175,13 @@ pub fn open_app(app_id: &str) {
     });
 }
 
-/// Launch a dock app specification (`shell:AppsFolder\<AUMID>`, `.lnk`, or `.exe` path) asynchronously.
+/// Launch a dock app specification (`shell:AppsFolder\<AUMID>`, `folder:<path>`, `.lnk`, or `.exe` path) asynchronously.
 pub fn open_dock_spec(spec: &str) {
     const APPS_PREFIX: &str = "shell:AppsFolder\\";
     let s = spec.trim();
-    if s.len() > APPS_PREFIX.len()
+    if let Some(folder) = s.strip_prefix("folder:") {
+        open(folder.trim());
+    } else if s.len() > APPS_PREFIX.len()
         && s.is_char_boundary(APPS_PREFIX.len())
         && s[..APPS_PREFIX.len()].eq_ignore_ascii_case(APPS_PREFIX)
     {
@@ -187,6 +189,160 @@ pub fn open_dock_spec(spec: &str) {
     } else {
         open(s);
     }
+}
+
+/// Open Windows' modern folder picker on the `halo-shell` STA thread and send `DockPinFolder` on selection.
+pub fn pick_folder_for_dock(owner: windows::Win32::Foundation::HWND, sink: crate::events::EventSink) {
+    let raw_owner = owner.0 as isize;
+    run("pick_folder_for_dock", move || unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        };
+        let Ok(dlg) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else {
+            return;
+        };
+        if let Ok(opts) = dlg.GetOptions() {
+            let _ = dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        }
+        let _ = dlg.SetTitle(w!("Pin Folder to Halo Dock"));
+        if dlg.Show(HWND(raw_owner as *mut _)).is_err() {
+            return;
+        }
+        if let Ok(item) = dlg.GetResult() {
+            if let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                let chosen = pwstr.to_string().ok();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                if let Some(p) = chosen.filter(|p| !p.trim().is_empty()) {
+                    sink.send(crate::events::AppEvent::DockPinFolder(format!("folder:{}", p.trim())));
+                }
+            }
+        }
+    });
+}
+
+/// Query `(total_desktops, active_index)` from Explorer's `VirtualDesktops` registry state (0 COM GUID fragility).
+pub fn virtual_desktop_info() -> (usize, usize) {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops"),
+            0,
+            KEY_READ,
+            &mut key,
+        )
+        .is_err()
+            || key.is_invalid()
+        {
+            return (1, 0);
+        }
+        let mut ids_len = 0u32;
+        let _ = RegQueryValueExW(key, w!("VirtualDesktopIDs"), None, None, None, Some(&mut ids_len));
+        let mut ids = vec![0u8; ids_len as usize];
+        if ids_len >= 16 {
+            let _ = RegQueryValueExW(key, w!("VirtualDesktopIDs"), None, None, Some(ids.as_mut_ptr()), Some(&mut ids_len));
+        }
+        let count = (ids_len as usize / 16).max(1);
+
+        let mut cur = [0u8; 16];
+        let mut cur_len = 16u32;
+        let mut active = 0usize;
+        if RegQueryValueExW(key, w!("CurrentVirtualDesktop"), None, None, Some(cur.as_mut_ptr()), Some(&mut cur_len)).is_ok()
+            && cur_len == 16
+        {
+            for (idx, chunk) in ids.chunks_exact(16).enumerate() {
+                if chunk == cur {
+                    active = idx;
+                    break;
+                }
+            }
+        }
+        let _ = RegCloseKey(key);
+        (count, active.min(count.saturating_sub(1)))
+    }
+}
+
+/// Marker written to `KEYBDINPUT.dwExtraInfo` so Halo's own Win-key hook ignores synthetic chords.
+pub const HALO_SYNTH_EXTRA: usize = 0x4841_4C4F;
+
+/// Trigger a Windows Virtual Desktops (Spaces) shortcut asynchronously via `SendInput`.
+pub fn spaces_action(cmd: &str) {
+    let cmd = cmd.to_string();
+    run("spaces_action", move || unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
+            VK_D, VK_F4, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_RIGHT, VK_TAB,
+        };
+        let is_ext = |vk: VIRTUAL_KEY| matches!(vk, VK_LWIN | VK_LEFT | VK_RIGHT);
+        let key_ev = |vk: VIRTUAL_KEY, up: bool| {
+            let mut flags = KEYBD_EVENT_FLAGS(0);
+            if is_ext(vk) {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if up {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: HALO_SYNTH_EXTRA,
+                    },
+                },
+            }
+        };
+        let send = |events: &[INPUT]| {
+            let _ = SendInput(events, std::mem::size_of::<INPUT>() as i32);
+        };
+        // Give the Spaces popover ~65ms to finish dismissing so Explorer's desktop hotkey
+        // listener receives the chord cleanly (especially Ctrl+Win+F4 to close a workspace).
+        std::thread::sleep(std::time::Duration::from_millis(65));
+        let chord = |mods: &[VIRTUAL_KEY], tap: VIRTUAL_KEY| {
+            let down_mods: Vec<INPUT> = mods.iter().map(|&m| key_ev(m, false)).collect();
+            send(&down_mods);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            send(&[key_ev(tap, false)]);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            send(&[key_ev(tap, true)]);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let up_mods: Vec<INPUT> = mods.iter().rev().map(|&m| key_ev(m, true)).collect();
+            send(&up_mods);
+        };
+        if cmd == "task_view" {
+            chord(&[VK_LWIN], VK_TAB);
+        } else if cmd == "new" {
+            chord(&[VK_LCONTROL, VK_LWIN], VK_D);
+        } else if cmd == "close" {
+            chord(&[VK_LCONTROL, VK_LWIN], VK_F4);
+        } else if let Some(rest) = cmd.strip_prefix("switch:") {
+            let mut parts = rest.split(':');
+            if let (Some(Ok(target)), Some(Ok(cur))) = (parts.next().map(str::parse::<isize>), parts.next().map(str::parse::<isize>)) {
+                let diff = target - cur;
+                let dir = if diff > 0 { VK_RIGHT } else { VK_LEFT };
+                let steps = diff.unsigned_abs().min(16);
+                if steps == 0 {
+                    chord(&[VK_LWIN], VK_TAB);
+                } else {
+                    for i in 0..steps {
+                        if i > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(45));
+                        }
+                        chord(&[VK_LCONTROL, VK_LWIN], dir);
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Move `files` to the Windows Recycle Bin asynchronously (undoable, respects Explorer confirmation settings),
@@ -223,6 +379,7 @@ pub fn recycle_files_and_notify(files: &[String], sink: Option<crate::events::Ev
 }
 
 /// Move `files` to the Windows Recycle Bin asynchronously (undoable, respects Explorer confirmation settings).
+#[allow(dead_code)]
 pub fn recycle_files(files: &[String]) {
     recycle_files_and_notify(files, None);
 }

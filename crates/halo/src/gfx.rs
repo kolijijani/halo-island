@@ -33,7 +33,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use windows::core::{w, Interface, Result, GUID, HRESULT, PCWSTR};
+use windows::core::{w, Interface, IUnknown, Result, GUID, HRESULT, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{BOOL, COLORREF, E_NOTIMPL, HMODULE, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -421,6 +421,7 @@ struct GpuTarget {
     _dcomp: IDCompositionDevice,
     target_bmp: Option<ID2D1Bitmap1>,
     dc: ID2D1DeviceContext,
+    d2d_dev: ID2D1Device,
     swap: IDXGISwapChain1,
     staging: Option<(ID3D11Texture2D, i32, i32)>,
     ctx: ID3D11DeviceContext,
@@ -433,6 +434,20 @@ struct GpuTarget {
     soft_adapter: bool,
     /// The adapter's name, for the log.
     adapter: String,
+}
+
+impl Drop for GpuTarget {
+    fn drop(&mut self) {
+        // Explicitly unbind swapchain from Direct2D and the shared IDCompositionDevice
+        // and commit before `swap` drops, preventing dangling references inside dxgi.dll.
+        unsafe {
+            self.dc.SetTarget(None::<&ID2D1Image>);
+            self.target_bmp = None;
+            let _ = self._visual.SetContent(None::<&IUnknown>);
+            let _ = self._target.SetRoot(None::<&IDCompositionVisual>);
+            let _ = self._dcomp.Commit();
+        }
+    }
 }
 
 /// Microsoft's PCI vendor id and the Basic Render Driver's device id: a
@@ -486,16 +501,38 @@ pub(crate) unsafe fn dcomp_create_device(dxgi: &IDXGIDevice) -> Result<IDComposi
     Ok(IDCompositionDevice::from_raw(out))
 }
 
-pub type SharedD3d = (ID3D11Device, ID3D11DeviceContext, bool);
+#[derive(Clone)]
+pub struct SharedD3d {
+    d3d: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    d2d_dev: ID2D1Device,
+    d2d_factory_raw: usize,
+    dcomp: IDCompositionDevice,
+    warp: bool,
+}
 
 impl GpuTarget {
     unsafe fn new(d2d: &ID2D1Factory1, hwnd: HWND, w: i32, h: i32, shared: Option<SharedD3d>) -> Result<Self> {
-        let (d3d, ctx, warp) = match shared {
-            Some(s) => s,
-            None => create_d3d_device()?,
+        let (d3d, ctx, d2d_dev, dcomp, warp) = match shared {
+            Some(s) => {
+                let d2d_dev = if s.d2d_factory_raw == d2d.as_raw() as usize {
+                    s.d2d_dev
+                } else {
+                    let dxgi: IDXGIDevice = s.d3d.cast()?;
+                    d2d.CreateDevice(&dxgi)?
+                };
+                (s.d3d, s.ctx, d2d_dev, s.dcomp, s.warp)
+            }
+            None => {
+                let (d3d, ctx, warp) = create_d3d_device()?;
+                let dxgi: IDXGIDevice = d3d.cast()?;
+                let d2d_dev = d2d.CreateDevice(&dxgi)?;
+                let dcomp = dcomp_create_device(&dxgi)?;
+                (d3d, ctx, d2d_dev, dcomp, warp)
+            }
         };
         let dxgi: IDXGIDevice = d3d.cast()?;
-        let dc = d2d.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        let dc = d2d_dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
         let dxgi_adapter = dxgi.GetAdapter()?;
         let (soft_adapter, adapter) = match dxgi_adapter.GetDesc() {
             Ok(d) => {
@@ -520,13 +557,12 @@ impl GpuTarget {
             Flags: 0,
         };
         let swap = factory.CreateSwapChainForComposition(&d3d, &desc, None)?;
-        let dcomp = dcomp_create_device(&dxgi)?;
         let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
         let visual = dcomp.CreateVisual()?;
         visual.SetContent(&swap)?;
         target.SetRoot(&visual)?;
         dcomp.Commit()?;
-        Ok(Self { _target: target, _visual: visual, _dcomp: dcomp, target_bmp: None, dc, swap, staging: None, ctx, d3d, w, h, warp, soft_adapter, adapter })
+        Ok(Self { _target: target, _visual: visual, _dcomp: dcomp, target_bmp: None, dc, d2d_dev, swap, staging: None, ctx, d3d, w, h, warp, soft_adapter, adapter })
     }
 
     unsafe fn resize(&mut self, w: i32, h: i32) -> Result<()> {
@@ -882,10 +918,43 @@ fn setup_target(rt: &ID2D1RenderTarget) {
     }
 }
 
+thread_local! {
+    static THREAD_D2D_FACTORY: std::cell::RefCell<Option<ID2D1Factory>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Share one multi-threaded `ID2D1Factory` across all `Gfx` surfaces on a thread so
+/// secondary GPU windows (Dock, Launchpad, Spaces, Control Center) share a single
+/// `ID2D1Factory1` + `ID2D1Device` without `D2DERR_WRONG_FACTORY` or multi-device contention.
+unsafe fn shared_thread_d2d_factory() -> Result<ID2D1Factory> {
+    THREAD_D2D_FACTORY.with(|slot| {
+        if let Some(f) = slot.borrow().as_ref() {
+            return Ok(f.clone());
+        }
+        let f: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?;
+        *slot.borrow_mut() = Some(f.clone());
+        Ok(f)
+    })
+}
+
+impl Drop for Gfx {
+    fn drop(&mut self) {
+        // Deterministically release all GPU-bound D2D effects, bitmaps, layers, shadows,
+        // and brushes BEFORE `GpuTarget` (`dc`, `d2d_dev`, `swap`) and `d2d` drop.
+        self.glass = None;
+        self.bitmaps.clear();
+        self.layers.clear();
+        self.shadows.clear();
+        if let Ok(m) = self.soft.rt.cast::<ID2D1RenderTarget>() {
+            let _ = self.use_main(m);
+        }
+        self.gpu = None;
+    }
+}
+
 impl Gfx {
     pub fn new(dpi: f32, hwnd: HWND) -> Result<Self> {
         unsafe {
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d: ID2D1Factory = shared_thread_d2d_factory()?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let soft = SoftTarget::new(&d2d)?;
             let mask_brush = soft.rt.CreateSolidColorBrush(&d2d_color(Color::black(1.0 / 255.0)), None)?;
@@ -972,7 +1041,15 @@ impl Gfx {
     }
 
     pub fn d3d_handles(&self) -> Option<SharedD3d> {
-        self.gpu.as_ref().map(|g| (g.d3d.clone(), g.ctx.clone(), g.warp))
+        let f1: ID2D1Factory1 = self.d2d.cast().ok()?;
+        self.gpu.as_ref().map(|g| SharedD3d {
+            d3d: g.d3d.clone(),
+            ctx: g.ctx.clone(),
+            d2d_dev: g.d2d_dev.clone(),
+            d2d_factory_raw: f1.as_raw() as usize,
+            dcomp: g._dcomp.clone(),
+            warp: g.warp,
+        })
     }
 
     pub fn has_gpu(&self) -> bool {
@@ -1145,6 +1222,10 @@ impl Gfx {
     fn gpu_lost(&mut self, what: &str, e: windows::core::Error) {
         crate::pwarn!("GPU renderer lost at {what} ({e})");
         self.glass = None;
+        // Release all D2D resources bound to the GPU device context before dropping GpuTarget.
+        if let Ok(m) = self.soft.rt.cast::<ID2D1RenderTarget>() {
+            let _ = self.use_main(m);
+        }
         self.gpu = None;
         // The software renderer draws in the island's own window.
         if let Some(v) = self.visual {
@@ -1161,9 +1242,6 @@ impl Gfx {
             crate::pwarn!("renderer: staying on software after {} GPU failures", self.gpu_failures);
         }
         self.soft_full = true;
-        if let Ok(m) = self.soft.rt.cast::<ID2D1RenderTarget>() {
-            let _ = self.use_main(m);
-        }
     }
 
     /// Ensure the GPU target is initialized on first use (before `prepare_glass`
@@ -1423,10 +1501,22 @@ impl Gfx {
         }
     }
 
+    /// Whether the window is currently visible on screen.
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
     /// The app shows or hides the island: the visual window follows while
     /// the GPU renderer draws in it.
     pub fn set_shown(&mut self, on: bool) {
         self.shown = on;
+        if on {
+            if let Some(g) = self.gpu.as_ref() {
+                unsafe {
+                    let _ = g._dcomp.Commit();
+                }
+            }
+        }
         if let Some(v) = self.visual.filter(|_| self.gpu.is_some() && self.visual_at.is_some()) {
             unsafe {
                 let _ = ShowWindow(v, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });

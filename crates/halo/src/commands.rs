@@ -20,6 +20,7 @@ pub enum Sound {
     /// Gentle chime (timer finished, reminder).
     Chime,
     /// Short tick (button feedback) — currently unused.
+    #[allow(dead_code)]
     Tick,
 }
 
@@ -122,6 +123,7 @@ pub enum Command {
     /// Request a thumbnail for a shelf item (async; arrives as `AppEvent::ShelfThumb`).
     LoadThumb(String),
     /// Give the island keyboard focus for a text field.
+    #[allow(dead_code)]
     FocusText,
     /// The Script page's Paste: the clipboard's text, line breaks kept,
     /// becomes the script.
@@ -176,6 +178,7 @@ pub enum Command {
     /// answer: `AppEvent::Cities`).
     GetCities(String),
     /// "…" at the end of a crowded tab row: these tabs, in a menu.
+    #[allow(dead_code)]
     TabMenu(Vec<PageKind>),
     /// User's choice on the in-app license conflict modal.
     LicenseConflictChoice { take_over: bool, code: Option<String> },
@@ -196,6 +199,12 @@ pub enum Command {
     PreviewHud(crate::state::HudKind),
     /// Notch power menu: run a system power action via `services::power`.
     Power(PowerAction),
+    /// 1-Click Device Cleaner (`services::cleaner`).
+    CleanDevice,
+    /// Live Google Translate request (`services::translate`).
+    Translate { req_id: u64, text: String, sl: String, tl: String },
+    /// On-demand Email Rephrase/Generate request (`services::email`).
+    EmailRun { req_id: u64, mode: crate::state::EmailMode, tone: crate::state::EmailTone, text: String },
 }
 
 /// System power actions offered by the notch power menu.

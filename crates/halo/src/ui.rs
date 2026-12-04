@@ -70,6 +70,10 @@ pub struct Hit {
 pub struct Input {
     /// Cursor position in canvas DIPs (None when outside the island).
     pub mouse: Option<Point>,
+    /// Global cursor position in canvas DIPs for idle eye tracking when outside the island.
+    pub gaze_mouse: Option<Point>,
+    /// Monotonic time (s) when `gaze_mouse` last moved significantly.
+    pub gaze_moved_at: f64,
     /// Left button is held.
     pub down: bool,
     /// Widget under the cursor when the button went down.

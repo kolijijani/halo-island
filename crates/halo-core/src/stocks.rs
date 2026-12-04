@@ -529,7 +529,7 @@ pub struct Names {
 
 /// Bursa's built-in list as [`Names`].
 pub fn bursa() -> Names {
-    Names { list: BURSA.iter().map(|(c, short, name)| (c.to_string(), format!("{name} \u{b7} {}", &c[..c.len() - 3]))).collect() }
+    Names { list: BURSA.iter().map(|(c, _short, name)| (c.to_string(), format!("{name} \u{b7} {}", &c[..c.len() - 3]))).collect() }
 }
 
 impl Names {

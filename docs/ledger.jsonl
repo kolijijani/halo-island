@@ -246,3 +246,27 @@
 {"id": "dock-recycle-bin-with-size-details-and-a", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
 {"id": "keep-hidden-tray-popup-open-on-right-cli", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
 {"id": "fix-widget-not-appearing-on-desktop", "ev": "done", "owner": "ag", "who": "ag", "commit": "456bd41", "note": "Completed in v0.3.1 Fasa 3", "ts": 1795883088}
+{"id": "v032-multi-page-island-widgets", "ev": "open", "title": "Multi-page island widget system (Media, Hardware, Calendar, Weather, Pill)", "owner": "", "who": "ag", "ref": "", "note": "v0.3.2", "ts": 1796144720}
+{"id": "v032-power-button-theme-blend", "ev": "open", "title": "Blend power button background and icon for all themes", "owner": "", "who": "ag", "ref": "", "note": "v0.3.2", "ts": 1796144720}
+{"id": "v032-dock-optimize-auto-lite-mode", "ev": "open", "title": "Optimize dock for low-end to high-end PCs with Auto Lite Mode", "owner": "", "who": "ag", "ref": "", "note": "v0.3.2", "ts": 1796144720}
+{"id": "v032-move-pro-theme-between-pcs", "ev": "open", "title": "Move Premium Theme and Between PCs out of Halo Pro to Settings", "owner": "", "who": "ag", "ref": "", "note": "v0.3.2", "ts": 1796144720}
+{"id": "v032-redesign-halo-pro-license-info", "ev": "open", "title": "Redesign Halo Pro license information layout", "owner": "", "who": "ag", "ref": "", "note": "v0.3.2", "ts": 1796144720}
+{"id": "v032-auto-migrate-old-settings", "ev": "open", "title": "Auto-apply previous version settings on update", "owner": "", "who": "ag", "ref": "", "note": "v0.3.2", "ts": 1796144720}
+{"id": "v032-azan-mp3-hover-stop-fade-vol", "ev": "open", "title": "Replace Azan with MP3, stop on hover with 0.3s fade-out and volume slider", "owner": "", "who": "ag", "ref": "", "note": "v0.3.2", "ts": 1796144720}
+{"id": "v032-remove-makkah-pill-tone-preview", "ev": "open", "title": "Remove Makkah from pill and add audio tone preview", "owner": "", "who": "ag", "ref": "", "note": "v0.3.2", "ts": 1796144720}
+{"id": "v032-stop-audio-preview-click-outside", "ev": "open", "title": "Stop Azan and tone preview audio when clicking elsewhere", "owner": "", "who": "ag", "ref": "", "note": "v0.3.2", "ts": 1796144720}
+{"id": "v032-fix-read-quran-button", "ev": "open", "title": "Fix Read Quran button action", "owner": "", "who": "ag", "ref": "", "note": "v0.3.2", "ts": 1796144720}
+{"id": "v032-translate-addon-and-device-cleaner", "ev": "open", "title": "Add live Google Translate addon and 1-click device cleaner (%temp%, Recycle Bin, DNS, Thumbnails)", "owner": "", "who": "ag", "ref": "", "note": "v0.3.2", "ts": 1796144720}
+{"id": "v032-control-center-popup-items", "ev": "open", "title": "Add Control Center pop-up items (Audio Output, Night Light, Power Mode, DND)", "owner": "", "who": "ag", "ref": "", "note": "v0.3.2", "ts": 1796144720}
+{"id": "v032-multi-page-island-widgets", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 4", "ts": 1796148796}
+{"id": "v032-power-button-theme-blend", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 2", "ts": 1796148796}
+{"id": "v032-dock-optimize-auto-lite-mode", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 5", "ts": 1796148796}
+{"id": "v032-move-pro-theme-between-pcs", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 2", "ts": 1796148796}
+{"id": "v032-redesign-halo-pro-license-info", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 2", "ts": 1796148796}
+{"id": "v032-auto-migrate-old-settings", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 5", "ts": 1796148796}
+{"id": "v032-azan-mp3-hover-stop-fade-vol", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 3", "ts": 1796148796}
+{"id": "v032-remove-makkah-pill-tone-preview", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 2-3", "ts": 1796148796}
+{"id": "v032-stop-audio-preview-click-outside", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 3", "ts": 1796148796}
+{"id": "v032-fix-read-quran-button", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 3", "ts": 1796148796}
+{"id": "v032-translate-addon-and-device-cleaner", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 4", "ts": 1796148796}
+{"id": "v032-control-center-popup-items", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 3", "ts": 1796148796}

@@ -21,7 +21,7 @@ pub struct AdzanPlayer {
 impl AdzanPlayer {
     /// Start the recording at `path`. An error means nothing plays (the
     /// caller plays the tone instead).
-    pub fn play(&mut self, path: &Path, sink: &EventSink) -> Result<(), String> {
+    pub fn play(&mut self, path: &Path, volume: f64, sink: &EventSink) -> Result<(), String> {
         self.stop();
         let uri = Uri::CreateUri(&HSTRING::from(file_uri(path))).map_err(|e| format!("bad path ({e})"))?;
         let player = MediaPlayer::new().map_err(|e| format!("no media player ({e})"))?;
@@ -29,6 +29,7 @@ impl AdzanPlayer {
         if let Ok(cm) = player.CommandManager() {
             let _ = cm.SetIsEnabled(false);
         }
+        let _ = player.SetVolume(volume.clamp(0.0, 1.0));
         let source = MediaSource::CreateFromUri(&uri).map_err(|e| format!("can't open the recording ({e})"))?;
         player.SetSource(&source).map_err(|e| format!("can't open the recording ({e})"))?;
         let ended = sink.clone();
@@ -45,6 +46,37 @@ impl AdzanPlayer {
         player.Play().map_err(|e| format!("can't play ({e})"))?;
         self.player = Some(player);
         Ok(())
+    }
+
+    /// Adjust volume while playing (e.g. from the Prayer volume slider).
+    #[allow(dead_code)]
+    pub fn set_volume(&self, volume: f64) {
+        if let Some(p) = &self.player {
+            let _ = p.SetVolume(volume.clamp(0.0, 1.0));
+        }
+    }
+
+    /// Smoothly fade out over `duration_ms` (e.g. 300 ms on island hover) then
+    /// pause and close. Runs only for the fade window; nothing stays alive at rest.
+    pub fn fade_out_stop(&mut self, duration_ms: u64) {
+        let Some(p) = self.player.take() else { return };
+        if duration_ms == 0 {
+            let _ = p.Pause();
+            let _ = p.Close();
+            return;
+        }
+        let start_vol = p.Volume().unwrap_or(1.0).clamp(0.0, 1.0);
+        std::thread::spawn(move || {
+            let steps: u64 = 15;
+            let step_ms = (duration_ms / steps).max(1);
+            for i in 1..=steps {
+                let frac = 1.0 - (i as f64 / steps as f64);
+                let _ = p.SetVolume((start_vol * frac).max(0.0));
+                std::thread::sleep(std::time::Duration::from_millis(step_ms));
+            }
+            let _ = p.Pause();
+            let _ = p.Close();
+        });
     }
 
     /// Stop it now (Stop in the notice, the add-on switched off), or forget a

@@ -33,7 +33,10 @@ use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HMONITOR, SRCCOPY,
+};
 
 /// One copy of the window's rectangle: BGRA, top-down, `w * 4` bytes a row,
 /// taken with the window's top-left at (`left`, `top`) screen pixels.
@@ -57,6 +60,7 @@ pub enum Status {
 struct Slot {
     /// The window's rectangle in screen pixels.
     rect: Mutex<RECT>,
+    dirty_rect: AtomicBool,
     latest: Mutex<Option<Arc<Frame>>>,
     generation: AtomicU64,
     status: Mutex<Status>,
@@ -68,14 +72,15 @@ struct Worker {
     monitor: isize,
     sink: EventSink,
     slots: Mutex<Vec<Arc<Slot>>>,
-    /// Bumped when a slot is added or moved: the thread starts a fresh
-    /// duplication, which hands over the whole screen at once.
-    layout_gen: AtomicU64,
     stop: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 static WORKERS: Mutex<Vec<Arc<Worker>>> = Mutex::new(Vec::new());
+/// Stopping worker threads handed off from `Backdrop::drop` so the UI thread never blocks
+/// on `JoinHandle::join()`, while a subsequent worker on the same monitor awaits full
+/// `IDXGIOutputDuplication` teardown before calling `DuplicateOutput1`.
+static STOPPING: Mutex<Vec<(isize, JoinHandle<()>)>> = Mutex::new(Vec::new());
 
 pub struct Backdrop {
     slot: Arc<Slot>,
@@ -90,6 +95,7 @@ impl Backdrop {
     pub fn start(sink: EventSink, monitor: isize, rect: RECT) -> Self {
         let slot = Arc::new(Slot {
             rect: Mutex::new(rect),
+            dirty_rect: AtomicBool::new(true),
             latest: Mutex::new(None),
             generation: AtomicU64::new(0),
             status: Mutex::new(Status::Starting),
@@ -101,14 +107,12 @@ impl Backdrop {
             pool.retain(|w| !w.stop.load(Ordering::Relaxed));
             if let Some(existing) = pool.iter().find(|w| w.monitor == monitor).cloned() {
                 existing.slots.lock().unwrap_or_else(|p| p.into_inner()).push(slot.clone());
-                existing.layout_gen.fetch_add(1, Ordering::Relaxed);
                 existing
             } else {
                 let w = Arc::new(Worker {
                     monitor,
                     sink: sink.clone(),
                     slots: Mutex::new(vec![slot.clone()]),
-                    layout_gen: AtomicU64::new(1),
                     stop: AtomicBool::new(false),
                     thread: Mutex::new(None),
                 });
@@ -152,7 +156,7 @@ impl Backdrop {
         let mut r = self.slot.rect.lock().unwrap_or_else(|p| p.into_inner());
         if *r != rect {
             *r = rect;
-            self.worker.layout_gen.fetch_add(1, Ordering::Relaxed);
+            self.slot.dirty_rect.store(true, Ordering::Release);
         }
     }
 
@@ -186,8 +190,12 @@ impl Drop for Backdrop {
             }
             let thread = self.worker.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
             if let Some(t) = thread {
-                // The thread wakes at least every 250 ms (frame wait timeout).
-                let _ = t.join();
+                // Never join on the UI thread (would block WndProc up to 250 ms);
+                // hand off to STOPPING so any subsequent worker on this monitor joins it first.
+                if let Ok(mut stopping) = STOPPING.lock() {
+                    stopping.retain(|(_, h)| !h.is_finished());
+                    stopping.push((self.worker.monitor, t));
+                }
             }
         }
     }
@@ -367,6 +375,25 @@ struct SlotCache {
 /// Copy loop. Ok(()) when asked to stop; Err(why) when it can't go on.
 fn run(s: &Worker) -> std::result::Result<(), String> {
     let monitor = s.monitor;
+    // Ensure any retiring duplication worker on this monitor has fully released its
+    // IDXGIOutputDuplication before opening a new one (prevents concurrent DuplicateOutput1 races).
+    let prev_threads: Vec<JoinHandle<()>> = {
+        let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+        let mut take = Vec::new();
+        let mut keep = Vec::new();
+        for (m, h) in stopping.drain(..) {
+            if m == monitor || h.is_finished() {
+                take.push(h);
+            } else {
+                keep.push((m, h));
+            }
+        }
+        *stopping = keep;
+        take
+    };
+    for h in prev_threads {
+        let _ = h.join();
+    }
     unsafe {
         let started = Instant::now();
         let mut device: Option<(ID3D11Device, ID3D11DeviceContext)> = None;
@@ -376,6 +403,7 @@ fn run(s: &Worker) -> std::result::Result<(), String> {
         let mut to_srgb: Option<HalfToSrgb> = None;
         let (mut moves, mut dirty) = (Vec::new(), Vec::new());
         let mut caches: Vec<SlotCache> = Vec::new();
+        let mut desktop_tex: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)> = None;
         let mut announced = false;
         let mut tries = 0u32;
         // Retry after an interruption, unless stopping or this display never
@@ -401,7 +429,6 @@ fn run(s: &Worker) -> std::result::Result<(), String> {
                     continue;
                 }
             };
-            let layout_gen = s.layout_gen.load(Ordering::Relaxed);
             // The adapter that worked last time first, then the others.
             let mut order: Vec<usize> = (0..found.len()).collect();
             order.sort_by_key(|&i| luid(&found[i].0) != device_on_luid);
@@ -417,6 +444,7 @@ fn run(s: &Worker) -> std::result::Result<(), String> {
                         Ok(d) => {
                             device = Some(d);
                             device_on_luid = luid(adapter);
+                            desktop_tex = None;
                             for c in &mut caches {
                                 c.staging = None;
                             }
@@ -468,46 +496,88 @@ fn run(s: &Worker) -> std::result::Result<(), String> {
                 if s.stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                if s.layout_gen.load(Ordering::Relaxed) != layout_gen {
-                    continue 'dup;
-                }
+                let active_needs_fresh = {
+                    let g = s.slots.lock().unwrap_or_else(|p| p.into_inner());
+                    g.iter().any(|sl| {
+                        !sl.stop.load(Ordering::Relaxed)
+                            && (sl.dirty_rect.load(Ordering::Acquire) || !sl.announced.load(Ordering::Relaxed))
+                    })
+                };
+                let wait_ms = if active_needs_fresh && desktop_tex.is_some() { 32 } else { 250 };
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut res: Option<IDXGIResource> = None;
-                match dup.AcquireNextFrame(250, &mut info, &mut res) {
-                    Ok(()) => {}
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
+                let got_new_frame = match dup.AcquireNextFrame(wait_ms, &mut info, &mut res) {
+                    Ok(()) => true,
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        if !active_needs_fresh || desktop_tex.is_none() {
+                            continue;
+                        }
+                        false
+                    }
                     Err(e) => {
                         // Lost (desktop switch, mode change) or the GPU was reset:
                         // start over from the display, after a pause.
                         if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET {
                             device = None;
+                            desktop_tex = None;
                         }
                         if !retry(&mut tries, announced, format!("frame wait failed: {e}"))? {
                             return Ok(());
                         }
                         continue 'dup;
                     }
-                }
+                };
                 let active: Vec<Arc<Slot>> = {
                     let mut g = s.slots.lock().unwrap_or_else(|p| p.into_inner());
                     g.retain(|sl| !sl.stop.load(Ordering::Relaxed));
                     g.clone()
                 };
                 if active.is_empty() {
-                    let _ = dup.ReleaseFrame();
+                    if got_new_frame {
+                        let _ = dup.ReleaseFrame();
+                    }
                     return Ok(());
                 }
                 caches.retain(|c| active.iter().any(|sl| Arc::as_ptr(sl) as usize == c.key));
-                let tex = res.as_ref().and_then(|r| r.cast::<ID3D11Texture2D>().ok());
                 let mut tdesc = D3D11_TEXTURE2D_DESC::default();
-                if let Some(t) = tex.as_ref() {
-                    t.GetDesc(&mut tdesc);
-                    let half = tdesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-                    if tdesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && !half {
-                        let _ = dup.ReleaseFrame();
-                        return Err(format!("the display sends {:?} pixels", tdesc.Format));
+                if got_new_frame {
+                    if let Some(t) = res.as_ref().and_then(|r| r.cast::<ID3D11Texture2D>().ok()) {
+                        t.GetDesc(&mut tdesc);
+                        let half = tdesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+                        if tdesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && !half {
+                            let _ = dup.ReleaseFrame();
+                            return Err(format!("the display sends {:?} pixels", tdesc.Format));
+                        }
+                        if info.LastPresentTime != 0 {
+                            let need_alloc = desktop_tex.as_ref().is_none_or(|(_, tw, th, tf)| {
+                                *tw != tdesc.Width || *th != tdesc.Height || *tf != tdesc.Format
+                            });
+                            if need_alloc {
+                                let mut copy_desc = tdesc;
+                                copy_desc.Usage = D3D11_USAGE_DEFAULT;
+                                copy_desc.BindFlags = 0;
+                                copy_desc.CPUAccessFlags = 0;
+                                copy_desc.MiscFlags = 0;
+                                let mut dt = None;
+                                if dev.CreateTexture2D(&copy_desc, None, Some(&mut dt)).is_ok() {
+                                    desktop_tex = dt.map(|tex2d| (tex2d, tdesc.Width, tdesc.Height, tdesc.Format));
+                                }
+                            }
+                            if let Some((dt, _, _, _)) = desktop_tex.as_ref() {
+                                ctx.CopyResource(dt, &t);
+                            }
+                        }
                     }
+                } else if let Some((_, tw, th, tf)) = desktop_tex.as_ref() {
+                    tdesc.Width = *tw;
+                    tdesc.Height = *th;
+                    tdesc.Format = *tf;
                 }
+                let src_tex: Option<ID3D11Texture2D> = if got_new_frame && info.LastPresentTime != 0 {
+                    res.as_ref().and_then(|r| r.cast::<ID3D11Texture2D>().ok())
+                } else {
+                    desktop_tex.as_ref().map(|(dt, _, _, _)| dt.clone())
+                };
                 let half = tdesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
                 let convert = if half { to_srgb.as_ref() } else { None };
                 let mut woke = false;
@@ -521,6 +591,9 @@ fn run(s: &Worker) -> std::result::Result<(), String> {
                         }
                     };
                     let cache = &mut caches[idx];
+                    if slot.dirty_rect.swap(false, Ordering::AcqRel) {
+                        cache.fresh = true;
+                    }
                     let rect = *slot.rect.lock().unwrap_or_else(|p| p.into_inner());
                     let area = local(rect, origin, ow, oh);
                     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
@@ -528,11 +601,13 @@ fn run(s: &Worker) -> std::result::Result<(), String> {
                         && h > 0
                         && area.right > area.left
                         && area.bottom > area.top
-                        && info.LastPresentTime != 0
-                        && (cache.fresh || frame_touches(&dup, info.TotalMetadataBufferSize, &area, &mut moves, &mut dirty));
+                        && (cache.fresh
+                            || (got_new_frame
+                                && info.LastPresentTime != 0
+                                && frame_touches(&dup, info.TotalMetadataBufferSize, &area, &mut moves, &mut dirty)));
                     let mut copied = None;
                     if wanted {
-                        if let Some(t) = tex.as_ref() {
+                        if let Some(t) = src_tex.as_ref() {
                             match copy_area(&dev, &ctx, t, tdesc.Format, convert, &mut cache.staging, area, rect, origin, w, h) {
                                 Ok(px) => copied = Some(px),
                                 Err(e) => crate::pwarn!("glass: copying the screen failed ({e})"),
@@ -562,7 +637,9 @@ fn run(s: &Worker) -> std::result::Result<(), String> {
                         }
                     }
                 }
-                let _ = dup.ReleaseFrame();
+                if got_new_frame {
+                    let _ = dup.ReleaseFrame();
+                }
                 tries = 0;
                 if woke {
                     s.sink.send(AppEvent::Backdrop);
@@ -639,4 +716,62 @@ unsafe fn copy_area(
     }
     ctx.Unmap(st, 0);
     Ok(out)
+}
+
+/// Fast one-shot GDI capture of `rect` (screen pixels) used to seed Liquid Glass
+/// popups before their window is shown, avoiding any dark smoked-glass flash while
+/// `halo-backdrop` waits on `AcquireNextFrame`.
+pub fn capture_rect_once(rect: RECT) -> Option<Vec<u8>> {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(dib) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        };
+        let old = SelectObject(mem_dc, dib);
+        let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, SRCCOPY).is_ok() && !bits.is_null();
+        let out = if ok {
+            let _ = GdiFlush();
+            let len = (w as usize) * (h as usize) * 4;
+            let mut px = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
+            for a in px.iter_mut().skip(3).step_by(4) {
+                *a = 255;
+            }
+            Some(px)
+        } else {
+            None
+        };
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(dib);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        out
+    }
 }

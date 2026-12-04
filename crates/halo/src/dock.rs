@@ -39,25 +39,25 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const SURF_H: f32 = 136.0;
 pub const MAX_SURF_W: f32 = 1360.0;
 pub const SIDE_MARGIN: f32 = 24.0;
-pub const SHELF_H: f32 = 58.0;
-pub const SHELF_R: f32 = 20.0;
-pub const FLOAT_GAP: f32 = 4.0;
+pub const SHELF_H: f32 = 60.0;
+pub const SHELF_R: f32 = 18.0;
+pub const FLOAT_GAP: f32 = 6.0;
 pub const PEEK_W: f32 = 120.0;
 pub const PEEK_H: f32 = 4.0;
 pub const PEEK_HIT_H: f32 = 10.0;
-pub const SLOT_MAX: f32 = 44.0;
+pub const SLOT_MAX: f32 = 46.0;
 pub const SLOT_MIN: f32 = 28.0;
-pub const SLOT_GAP: f32 = 8.0;
+pub const SLOT_GAP: f32 = 6.0;
 pub const SHELF_PAD_X: f32 = 12.0;
 pub const SEP_W: f32 = 12.0;
-pub const MAX_MAG: f32 = 1.48;
-pub const MAG_RADIUS_SLOTS: f32 = 2.6;
+pub const MAX_MAG: f32 = 1.46;
+pub const MAG_RADIUS_SLOTS: f32 = 2.75;
 const MASK_INTERVAL: f64 = 1.0 / 30.0;
 const TUCK_EPS: f32 = 0.004;
 const MAG_EPS: f32 = 0.004;
-/// Duration (seconds) and peak amplitude (DIPs) of the macOS parabolic launch/click bounce.
-pub const BOUNCE_DURATION: f32 = 0.72;
-pub const BOUNCE_PEAK_Y: f32 = 25.0;
+/// Duration (seconds) and peak amplitude (DIPs) of Wizzly's snappy 520ms macOS launch/click bounce.
+pub const BOUNCE_DURATION: f32 = 0.54;
+pub const BOUNCE_PEAK_Y: f32 = 24.0;
 
 /// Parabolic 2-hop damped bounce offset (`<= 0.0`, upward in DIPs) for normalized `progress` (`0.0..1.0`).
 /// Matches `full_ecosystem.html` (`-27 * |sin(p * 2π)| * exp(-1.9 * p)`) and returns `0.0` at rest.
@@ -114,54 +114,57 @@ pub fn dock_glass_params_with_material(
     let th = halo_core::glass::thickness(body.h);
     let mix = if look.light { 1.0 } else { 0.0 };
     let (mut ground_dark, mut ground_light) = if look.light {
-        (look::GLASS_DARK.ground, look.ground)
+        (Color::hex(0x16181E), Color::hex(0xF8FAFD))
     } else {
-        (look.ground, look::GLASS_LIGHT.ground)
+        (Color::hex(0x16181E), Color::hex(0xF8FAFD))
     };
 
     let (tint_dark, tint_light, rim, glow, frost_mix, saturation, dispersion) = match mat {
         DockGlassMaterial::Dynamic => (
-            0.34,
-            0.42,
-            0.80 + 0.15 * mix,
-            0.09 + 0.01 * mix,
+            0.38,
+            0.46,
+            0.88 + 0.10 * mix,
+            0.10 + 0.02 * mix,
             th.t,
-            1.45,
-            0.03,
+            1.48,
+            0.028,
         ),
         DockGlassMaterial::SmokedDark => {
-            ground_dark = Color::hex(0x05070A);
+            ground_dark = Color::hex(0x0E1016);
             (
+                0.68,
                 0.62,
-                0.58,
-                0.92,
+                0.94,
                 0.12,
-                (th.t + 0.12).min(1.0),
-                1.15,
+                (th.t + 0.14).min(1.0),
+                1.18,
                 0.015,
             )
         }
         DockGlassMaterial::CrystalLight => {
-            ground_light = Color::hex(0xF8FAFC);
+            ground_light = Color::hex(0xFCFDFF);
             (
-                0.18,
-                0.24,
-                0.96,
-                0.14,
-                (th.t * 0.72).max(0.15),
-                1.60,
-                0.055,
+                0.20,
+                0.26,
+                0.98,
+                0.15,
+                (th.t * 0.72).max(0.16),
+                1.62,
+                0.052,
             )
         }
-        DockGlassMaterial::FrostedMatte => (
-            0.44,
-            0.50,
-            0.70,
-            0.06,
-            (th.t + 0.35).min(1.0),
-            1.20,
-            0.01,
-        ),
+        DockGlassMaterial::FrostedMatte => {
+            ground_dark = Color::hex(0x1A1D26);
+            (
+                0.52,
+                0.56,
+                0.78,
+                0.08,
+                (th.t + 0.36).min(1.0),
+                1.22,
+                0.01,
+            )
+        }
     };
 
     GlassParams {
@@ -262,7 +265,7 @@ fn sync_window_glass(
     if !gfx.has_gpu() && shared.is_some() {
         gfx.set_shared_d3d(shared);
     }
-    if want && !gfx.has_gpu() {
+    if !gfx.has_gpu() {
         let _ = gfx.set_surface(at.2, at.3);
         gfx.ensure_gpu_ready();
     }
@@ -312,6 +315,7 @@ pub struct DockConfig {
     pub show_apps: bool,
     pub show_downloads: bool,
     pub show_tray: bool,
+    pub lite: bool,
 }
 
 impl Default for DockConfig {
@@ -325,6 +329,7 @@ impl Default for DockConfig {
             show_apps: true,
             show_downloads: true,
             show_tray: true,
+            lite: false,
         }
     }
 }
@@ -332,9 +337,9 @@ impl Default for DockConfig {
 impl DockConfig {
     pub fn slot_max(self) -> f32 {
         match self.icon_size {
-            DockIconSize::Compact => 36.0,
+            DockIconSize::Compact => 38.0,
             DockIconSize::Default => SLOT_MAX,
-            DockIconSize::Large => 52.0,
+            DockIconSize::Large => 54.0,
         }
     }
 
@@ -342,7 +347,7 @@ impl DockConfig {
         match self.icon_size {
             DockIconSize::Compact => 50.0,
             DockIconSize::Default => SHELF_H,
-            DockIconSize::Large => 66.0,
+            DockIconSize::Large => 68.0,
         }
     }
 }
@@ -383,7 +388,33 @@ pub struct DockLive {
     pub wifi_security: String,
     pub bt_name: String,
     pub bt_battery: Option<u8>,
+    pub media: Option<DockMedia>,
 }
+
+/// What the Control Center's media card shows (the current Windows media session).
+#[derive(Clone, Debug)]
+pub struct DockMedia {
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub can_prev: bool,
+    pub can_next: bool,
+    pub can_play_pause: bool,
+    pub art: Option<Image>,
+}
+
+impl PartialEq for DockMedia {
+    fn eq(&self, o: &Self) -> bool {
+        self.title == o.title
+            && self.artist == o.artist
+            && self.playing == o.playing
+            && self.can_prev == o.can_prev
+            && self.can_next == o.can_next
+            && self.can_play_pause == o.can_play_pause
+            && self.art.as_ref().map(|i| i.id) == o.art.as_ref().map(|i| i.id)
+    }
+}
+impl Eq for DockMedia {}
 
 impl DockTrayState {
     pub fn clock_text(&self) -> String {
@@ -473,6 +504,7 @@ pub enum DockCmd {
     ToggleTuck,
     OpenSettings,
     DisableDock,
+    PinFolder,
     ActivateWindow(HWND),
     LaunchApp(String),
     KeepInDock(String),
@@ -495,11 +527,13 @@ pub enum DockAction {
     None,
     RequestFrame,
     OpenLaunchpad,
+    ToggleSpacesStack(Rect),
     ToggleIsland,
     OpenPage(PageKind),
     OpenSettings,
     ToggleAppWindow { hwnd: HWND, minimized: bool, focused: bool, icon_rect: Rect },
     LaunchPinnedApp(String),
+    ToggleFolderStack { path: String, icon_rect: Rect },
     ToggleDownloadsStack(Rect),
     ToggleRecycleBinStack(Rect),
     CloseAppWindow(HWND),
@@ -527,13 +561,18 @@ struct AnchorSlot {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SlotAction {
     Launchpad,
+    Spaces,
+    #[allow(dead_code)]
     ToggleIsland,
+    #[allow(dead_code)]
     Page(PageKind),
+    #[allow(dead_code)]
     Settings,
 }
 
 const ANCHOR_SLOTS: &[AnchorSlot] = &[
     AnchorSlot { icon: Icon::AppWindow, label: "Launchpad & Search", accent: Color::hex(0x38BDF8), action: SlotAction::Launchpad, active: false },
+    AnchorSlot { icon: Icon::AppWindow, label: "Spaces", accent: Color::hex(0x6366F1), action: SlotAction::Spaces, active: false },
 ];
 
 /// Register `Halo.Dock` once at process startup.
@@ -603,49 +642,50 @@ pub fn set_system_taskbar_hidden(hide: bool) {
     }
 }
 
-/// Ensure the primary monitor's work area extends to `rcMonitor.bottom` while the taskbar is hidden.
-/// Returns `true` if `SPI_SETWORKAREA` was updated.
+/// Ensure every monitor's work area extends to `rcMonitor.bottom` while the taskbar is hidden.
+/// Returns `true` if `SPI_SETWORKAREA` was updated on any monitor.
 pub fn ensure_primary_work_area_full() -> bool {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
     if cfg!(test) || !is_system_taskbar_hidden() {
         return false;
     }
-    unsafe {
-        let mut work = RECT::default();
-        if SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut work as *mut RECT as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .is_ok()
-        {
-            let hmon = MonitorFromPoint(POINT { x: work.left, y: work.top }, MONITOR_DEFAULTTOPRIMARY);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() && work.bottom < mi.rcMonitor.bottom {
+    const MONITORINFOF_PRIMARY: u32 = 1;
+    unsafe extern "system" fn enum_mon(hmon: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> windows::Win32::Foundation::BOOL {
+        let updated = &mut *(data.0 as *mut bool);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() && mi.rcWork.bottom < mi.rcMonitor.bottom {
+            if (mi.dwFlags & MONITORINFOF_PRIMARY) != 0 {
                 if let Ok(mut slot) = PREV_WORK_AREA.lock() {
                     if slot.is_none() {
-                        *slot = Some(work);
+                        *slot = Some(mi.rcWork);
                     }
                 }
-                let mut full = work;
-                full.bottom = mi.rcMonitor.bottom;
-                // Update work area silently (flags = 0) so we never broadcast WM_SETTINGCHANGE
-                // to Explorer / live-wallpaper WorkerW hosts or stall other apps.
-                return SystemParametersInfoW(
-                    SPI_SETWORKAREA,
-                    0,
-                    Some(&mut full as *mut RECT as *mut _),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                )
-                .is_ok();
+            }
+            let mut full = mi.rcWork;
+            full.bottom = mi.rcMonitor.bottom;
+            // Update work area silently (flags = 0) so we never broadcast synchronous WM_SETTINGCHANGE
+            // to Explorer / every desktop window (which stalls the UI thread and causes Explorer to reset rcWork).
+            if SystemParametersInfoW(
+                SPI_SETWORKAREA,
+                0,
+                Some(&mut full as *mut RECT as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+            {
+                *updated = true;
             }
         }
+        windows::Win32::Foundation::BOOL(1)
     }
-    false
+    let mut updated = false;
+    unsafe {
+        let _ = EnumDisplayMonitors(HDC::default(), None, Some(enum_mon), LPARAM(&mut updated as *mut bool as isize));
+    }
+    updated
 }
 
 /// Whether Halo currently has the Windows system taskbar hidden.
@@ -948,15 +988,15 @@ fn slot_rect(shelf: Rect, index: usize, count: usize, surf_w: f32) -> Rect {
 }
 
 fn mag_spring(value: f32) -> Spring {
-    // Critically damped (damping ~= 2 * sqrt(stiffness)) so magnification rises and
-    // settles smoothly without overshoot or rebound tremor on adjacent slots.
-    Spring::new(value, 420.0, 41.0)
+    // Critically damped (`damping >= 2 * sqrt(stiffness)`, `50 >= 49.8`) matching Wizzly's fast
+    // cursor-locked magnification without overshoot or adjacent-slot tremor.
+    Spring::new(value, 620.0, 50.0)
 }
 
 const SLOT_SHIFT_EPS: f32 = 0.25;
 
 fn shift_spring(value: f32) -> Spring {
-    Spring::new(value, 520.0, 38.0)
+    Spring::new(value, 640.0, 46.0)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1101,6 +1141,10 @@ impl Dock {
         let _ = gfx.set_surface(w, h);
         unsafe {
             DragAcceptFiles(hwnd, true);
+            // Allow drag-and-drop from medium-integrity Explorer when Halo runs elevated.
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(hwnd, 0x0049, MSGFLT_ALLOW, None);
         }
         let halo_icon = std::env::current_exe().ok().and_then(|p| {
             crate::services::dock_apps::extract_app_icon(HWND::default(), p.to_str(), None)
@@ -1179,13 +1223,17 @@ impl Dock {
         let Some(gfx) = self.gfx.as_mut() else { return };
         let want = allow_copy
             && !self.fs_hidden
-            && !self.tucked
+            && !(self.tucked && self.tuck.value >= 0.99)
             && self.theme_look.material == look::Material::Glass;
         sync_window_glass(&mut self.glass, gfx, self.hwnd, self.at, want, sink, monitor, shared);
     }
 
     /// Receive a new desktop frame behind the dock; returns `true` if the dock must redraw.
     pub fn on_backdrop(&mut self) -> bool {
+        // Skip heavy screen-copy blur updates in Lite Mode or while the dock is offscreen/fullscreen-hidden.
+        if self.cfg.lite || self.fs_hidden || (self.tucked && self.tuck.value >= 0.99) {
+            return false;
+        }
         let Some(gfx) = self.gfx.as_mut() else { return false };
         if self.glass.on_backdrop(self.hwnd, gfx) {
             self.dirty = true;
@@ -1253,9 +1301,12 @@ impl Dock {
     }
 
     fn refresh_trash_stats_throttled(&mut self) {
-        let due = self
-            .trash_checked_at
-            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3));
+        let interval = if self.cfg.lite {
+            std::time::Duration::from_secs(15)
+        } else {
+            std::time::Duration::from_secs(3)
+        };
+        let due = self.trash_checked_at.is_none_or(|t| t.elapsed() >= interval);
         if due {
             let _ = self.refresh_trash_stats();
         }
@@ -1315,7 +1366,7 @@ impl Dock {
         self.scales.resize_with(total, || mag_spring(1.0));
         self.slot_x_offsets.resize_with(total, || shift_spring(0.0));
         self.bounces.resize(total, 0.0);
-        if !cfg.magnification {
+        if cfg.lite || !cfg.magnification {
             self.reset_mag_targets(true);
         }
         if self.hovered.is_some_and(|i| i >= total) {
@@ -1471,6 +1522,10 @@ impl Dock {
         )
     }
 
+    pub fn apps(&self) -> &[RunningApp] {
+        &self.apps
+    }
+
     /// Replace the running-apps slice; returns `true` only if the dock changed visually.
     /// Preserves any captured window thumbnail while an app remains minimized.
     pub fn set_apps(&mut self, mut apps: Vec<RunningApp>) -> bool {
@@ -1580,8 +1635,8 @@ impl Dock {
     fn update_mag_targets(&mut self, instant: bool) {
         let total = self.total_slots();
         self.scales.resize_with(total, || mag_spring(1.0));
-        if !self.cfg.magnification || self.tucked || self.tuck.value >= 0.25 || self.fs_hidden {
-            self.reset_mag_targets(instant);
+        if self.cfg.lite || !self.cfg.magnification || self.tucked || self.tuck.value >= 0.25 || self.fs_hidden {
+            self.reset_mag_targets(instant || self.cfg.lite);
             return;
         }
         let Some(p) = self.mouse else {
@@ -1656,6 +1711,8 @@ impl Dock {
 
     pub fn stack_icon_screen_rect(&self, mode: StackMode) -> Rect {
         let idx = match mode {
+            StackMode::Spaces => 1usize.min(self.total_slots().saturating_sub(1)),
+            StackMode::Folder => self.downloads_slot_index().unwrap_or_else(|| self.trash_slot_index()),
             StackMode::Downloads => self.downloads_slot_index().unwrap_or_else(|| self.trash_slot_index()),
             StackMode::RecycleBin => self.trash_slot_index(),
         };
@@ -2193,6 +2250,7 @@ impl Dock {
                         self.trigger_bounce(i, instant);
                         let act = match ANCHOR_SLOTS[i].action {
                             SlotAction::Launchpad => DockAction::OpenLaunchpad,
+                            SlotAction::Spaces => DockAction::ToggleSpacesStack(self.slot_screen_rect(i)),
                             SlotAction::ToggleIsland => DockAction::ToggleIsland,
                             SlotAction::Page(pk) => DockAction::OpenPage(pk),
                             SlotAction::Settings => DockAction::OpenSettings,
@@ -2205,6 +2263,15 @@ impl Dock {
                             let spec = app.launch.clone().or_else(|| app.exe.clone());
                             self.trigger_bounce(i, instant);
                             if let Some(spec) = spec {
+                                if let Some(folder) = spec.strip_prefix("folder:") {
+                                    return (
+                                        Some(LRESULT(0)),
+                                        DockAction::ToggleFolderStack {
+                                            path: folder.trim().to_string(),
+                                            icon_rect: self.slot_screen_rect(i),
+                                        },
+                                    );
+                                }
                                 return (Some(LRESULT(0)), DockAction::LaunchPinnedApp(spec));
                             }
                             return (Some(LRESULT(0)), DockAction::RequestFrame);
@@ -2531,20 +2598,41 @@ impl Dock {
         }
 
         if gfx.needs_hit_mask() {
+            // Keep the hit mask stable during icon magnification hover so we NEVER trigger
+            // full-width CPU `UpdateLayeredWindow` calls while sweeping across Dock icons.
+            let stable_shelf = if !self.tucked && tuck_t < 0.05 {
+                let pad_x = if self.cfg.magnification { 44.0 } else { 8.0 };
+                let x0 = (shelf.x - pad_x).max(0.0);
+                let x1 = (shelf.right() + pad_x).min(surf_w);
+                Rect::new(x0, shelf.y, (x1 - x0).max(shelf.w), shelf.h)
+            } else {
+                shelf
+            };
+            let stable_lift = if !self.tucked && tuck_t < 0.05 {
+                if self.cfg.magnification { 34.0 } else { 8.0 }
+            } else {
+                max_lift
+            };
             let mask = hit_mask_for_shelf(
                 surf_w,
-                shelf,
-                max_lift,
+                stable_shelf,
+                stable_lift,
                 self.tucked,
                 tuck_t,
                 self.auto_tuck && !self.manual_tuck,
             );
-            let settled = self.tuck.is_settled_eps(TUCK_EPS)
-                && self.scales.iter().all(|s| s.is_settled_eps(MAG_EPS))
-                && self.bounces.iter().all(|&b| b <= 0.0);
+            let tuck_settled = self.tuck.is_settled_eps(TUCK_EPS);
+            let mag_active = self.scales.iter().any(|s| !s.is_settled_eps(MAG_EPS))
+                || self.mouse.is_some();
             let due = match &self.mask {
                 None => true,
-                Some((m, at)) => *m != mask && (settled || now - at >= MASK_INTERVAL),
+                Some((m, at)) => {
+                    if mag_active && !self.tucked && tuck_settled {
+                        false
+                    } else {
+                        *m != mask && (tuck_settled || now - at >= MASK_INTERVAL)
+                    }
+                }
             };
             if due {
                 let prev = self.mask.map(|(m, _)| m);
@@ -2570,26 +2658,50 @@ impl Dock {
     }
 }
 
+const SHELF_SHADOW: &[(f32, f32)] = &[(-1.0, 0.36), (1.0, 0.28), (4.0, 0.16), (9.0, 0.07), (15.0, 0.0)];
+
 fn draw_glass_divider(c: &mut Canvas<'_>, sx: f32, shelf: Rect, light: bool) {
-    let div_h = (shelf.h * 0.62).clamp(22.0, 38.0);
+    // Matches Wizzly `.dock-divider { background: linear-gradient(#fff0 0%, #ffffff2e 22% 78%, #fff0 100%); height: 30px (22px compact) }`
+    let div_h = if shelf.h <= 52.0 { 22.0 } else { 30.0 };
     let div_y = shelf.y + (shelf.h - div_h) * 0.5;
-    let mid_y = div_y + div_h * 0.5;
-    let col = if light { Color::black(1.0) } else { Color::white(1.0) };
-    let peak = if light { 0.18 } else { 0.28 };
-    let top_seg = crate::pill::shape::segments(Rect::new(sx - 0.5, div_y, 1.0, div_h * 0.5), 0.5);
-    let bot_seg = crate::pill::shape::segments(Rect::new(sx - 0.5, mid_y, 1.0, div_h * 0.5), 0.5);
-    c.fill_path_fade(&top_seg, col, div_y, mid_y, 0.0, peak);
-    c.fill_path_fade(&bot_seg, col, mid_y, div_y + div_h, peak, 0.0);
+    let y22 = div_y + div_h * 0.22;
+    let y78 = div_y + div_h * 0.78;
+    let col = if light { Color::hex(0x0F172A) } else { Color::white(1.0) };
+    let peak = if light { 0.16 } else { 0.20 };
+    let top_seg = crate::pill::shape::segments(Rect::new(sx - 0.5, div_y, 1.0, y22 - div_y), 0.5);
+    let mid_seg = crate::pill::shape::segments(Rect::new(sx - 0.5, y22, 1.0, y78 - y22), 0.5);
+    let bot_seg = crate::pill::shape::segments(Rect::new(sx - 0.5, y78, 1.0, div_y + div_h - y78), 0.5);
+    c.fill_path_fade(&top_seg, col, div_y, y22, 0.0, peak);
+    c.fill_path_fade(&mid_seg, col, y22, y78, peak, peak);
+    c.fill_path_fade(&bot_seg, col, y78, div_y + div_h, peak, 0.0);
 }
 
 fn draw_liquid_glass_shelf(c: &mut Canvas<'_>, surf_w: f32, shelf: Rect, r: f32, look: &Look, glass: Option<&GlassParams>, spec_x: Option<f32>) {
+    let light = look.light;
     if let Some(gp) = glass {
-        // True Halo Island Glass theme shader pass: live frosted + lens-refracted backdrop,
-        // directional rim highlight, inner edge glow, and adaptive drop shadow from res/glass.hlsl.
         c.glass(gp, Rect::new(0.0, 0.0, surf_w, SURF_H));
+        // Wizzly's crisp 1px outer glass border + top inner specular highlight
+        let border = if light { Color::white(0.78) } else { Color::white(0.16) };
+        c.stroke_rrect(shelf, r, border, 1.0);
+        c.fill_rect(Rect::new(shelf.x + r, shelf.y + 0.5, (shelf.w - 2.0 * r).max(0.0), 1.0), Color::white(if light { 0.85 } else { 0.18 }));
     } else {
-        // Non-Glass theme body (Classic, Halo, Pill, Diorama, Custom): 100% identical to Halo Island's pill::shape::draw_body.
-        crate::pill::shape::draw_body(c, shelf, r, look.ground, Some(look.border));
+        // Wizzly `.dock-glass.glass-frosted`: dual drop shadow + vertical slate gradient + top 38% frosted sheen + 1px specular border
+        c.rrect_shadow(shelf.offset(0.0, 3.0), r, Color::black(if light { 0.28 } else { 0.78 }), SHELF_SHADOW);
+        let segs = crate::pill::shape::segments(shelf, r);
+        let base = if light {
+            Color::rgba(0.95, 0.96, 0.99, 0.91)
+        } else if look.frame.is_some() {
+            look.ground.with_alpha(0.92)
+        } else {
+            Color::rgba(0.086, 0.094, 0.118, 0.88)
+        };
+        c.fill_rrect(shelf, r, base);
+        // Top-to-bottom Wizzly frosted sheen (`linear-gradient(#ffffff16 0%, #ffffff04 38%, #fff0 68%)`)
+        c.fill_path_fade(&segs, Color::white(1.0), shelf.y, shelf.y + shelf.h * 0.68, if light { 0.45 } else { 0.10 }, 0.0);
+        c.fill_path_fade(&segs, Color::black(1.0), shelf.y + shelf.h * 0.55, shelf.bottom(), 0.0, if light { 0.05 } else { 0.26 });
+        let border = if light { Color::white(0.78) } else { Color::white(0.16) };
+        c.stroke_rrect(shelf, r, border, 1.0);
+        c.fill_rect(Rect::new(shelf.x + r, shelf.y + 0.5, (shelf.w - 2.0 * r).max(0.0), 1.0), Color::white(if light { 0.92 } else { 0.22 }));
     }
 
     // Subtle pointer-reactive #dockSpecular highlight along the top edge while hovering.
@@ -2647,42 +2759,28 @@ fn draw_active_dot(c: &mut Canvas<'_>, center: Point, radius: f32, ink: Color, a
     c.fill_circle(center, radius, ink.with_alpha(alpha));
 }
 
-/// Draw the 9-dot colorful Launchpad squircle icon (3×3 rounded squares matching the mockup).
-fn draw_launchpad_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, light: bool, is_hover: bool) {
+/// Draw the Wizzly Launchpad squircle icon (`#F1F5F9` tile + 3×3 colorful rounded squares).
+fn draw_launchpad_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, _light: bool, is_hover: bool) {
     const DOTS: [u32; 9] = [
-        0x38BDF8, 0xF5A524, 0x4ADE80,
-        0xF43F5E, 0xA78BFA, 0x2DD4BF,
-        0xFBBF24, 0x60A5FA, 0xE879F9,
+        0xEF4444, 0xF59E0B, 0x10B981,
+        0x3B82F6, 0x8B5CF6, 0xEC4899,
+        0x06B6D4, 0x6366F1, 0x64748B,
     ];
-    let bg = if light {
-        Color::rgba(0.92, 0.94, 0.98, 0.94)
-    } else {
-        Color::hex(0x131D2E).with_alpha(0.96)
-    };
-    c.fill_rrect(tile, tr, bg);
+    c.fill_rrect(tile, tr, Color::hex(0xF1F5F9));
     let tile_segs = crate::pill::shape::segments(tile, tr);
-    c.fill_path_fade(
-        &tile_segs,
-        Color::white(1.0),
-        tile.y,
-        tile.y + tile.h * 0.55,
-        if light { 0.36 } else { 0.18 },
-        0.0,
-    );
+    c.fill_path_fade(&tile_segs, Color::white(1.0), tile.y, tile.y + tile.h * 0.48, 0.35, 0.0);
     let rim = if is_hover {
         Color::hex(0x38BDF8).with_alpha(0.75)
-    } else if light {
-        Color::black(0.14)
     } else {
-        Color::white(0.24)
+        Color::hex(0x0F172A).with_alpha(0.14)
     };
-    c.stroke_rrect(tile, tr, rim, 1.1);
+    c.stroke_rrect(tile, tr, rim, 1.0);
 
-    let pad = tile.w * 0.17;
+    let pad = tile.w * 0.165;
     let inner = (tile.w - pad * 2.0).max(6.0);
-    let gap = inner * 0.13;
+    let gap = inner * 0.10;
     let cell = ((inner - gap * 2.0) / 3.0).max(2.0);
-    let cell_r = (cell * 0.30).clamp(1.2, 3.5);
+    let cell_r = (cell * 0.30).clamp(1.5, 3.5);
     for (idx, &hex) in DOTS.iter().enumerate() {
         let row = (idx / 3) as f32;
         let col = (idx % 3) as f32;
@@ -2698,7 +2796,7 @@ fn draw_halo_island_slot_icon(
     c: &mut Canvas<'_>,
     tile: Rect,
     tr: f32,
-    light: bool,
+    _light: bool,
     is_hover: bool,
     halo_icon: Option<&Image>,
 ) {
@@ -2855,41 +2953,25 @@ fn draw_focus_slot_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, _light: bool, i
     c.fill_circle(cpt, 2.5, Color::white(0.96));
 }
 
-/// Draw the Dock Settings icon: dual intermeshing aluminum gears (macOS System Settings style).
+/// Draw the Wizzly Control / Settings squircle icon (`#1E3A8A -> #0F172A` + 2×2 sky-blue tiles).
 fn draw_settings_slot_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, _light: bool, is_hover: bool) {
-    c.fill_rrect(tile, tr, Color::hex(0x64748B));
+    c.fill_rrect(tile, tr, Color::hex(0x0F172A));
     let tile_segs = crate::pill::shape::segments(tile, tr);
-    c.fill_path_fade(&tile_segs, Color::white(1.0), tile.y, tile.y + tile.h * 0.55, 0.35, 0.0);
-    c.fill_path_fade(&tile_segs, Color::black(1.0), tile.y + tile.h * 0.50, tile.bottom(), 0.0, 0.28);
-    let rim = if is_hover { Color::white(0.60) } else { Color::white(0.28) };
+    c.fill_path_fade(&tile_segs, Color::hex(0x1E3A8A), tile.y, tile.bottom(), 0.98, 0.0);
+    let pad = tile.w * 0.19;
+    let gap = (tile.w * 0.055).max(2.0);
+    let cell = ((tile.w - pad * 2.0 - gap) * 0.5).max(5.0);
+    let cr = (cell * 0.20).clamp(2.0, 3.5);
+    for row in 0..2 {
+        for col in 0..2 {
+            let pane = Rect::new(tile.x + pad + col as f32 * (cell + gap), tile.y + pad + row as f32 * (cell + gap), cell, cell);
+            c.fill_rrect(pane, cr, Color::hex(0x0284C7));
+            let ps = crate::pill::shape::segments(pane, cr);
+            c.fill_path_fade(&ps, Color::hex(0x7DD3FC), pane.y, pane.bottom(), 0.95, 0.0);
+        }
+    }
+    let rim = if is_hover { Color::hex(0x7DD3FC).with_alpha(0.75) } else { Color::white(0.24) };
     c.stroke_rrect(tile, tr, rim, 1.0);
-
-    let g1 = Point::new(tile.x + tile.w * 0.44, tile.y + tile.h * 0.54);
-    let r1 = tile.w * 0.24;
-
-    for i in 0..8 {
-        let ang = (i as f32) * std::f32::consts::PI / 4.0;
-        let tc = Point::new(g1.x + ang.cos() * r1, g1.y + ang.sin() * r1);
-        c.fill_circle(tc, r1 * 0.28, Color::hex(0xE2E8F0));
-    }
-    c.fill_circle(g1, r1, Color::hex(0xF1F5F9));
-    c.stroke_circle(g1, r1, Color::hex(0x94A3B8), 1.0);
-    c.stroke_circle(g1, r1 * 0.65, Color::hex(0xCBD5E1), 1.2);
-    c.fill_circle(g1, r1 * 0.36, Color::hex(0x334155));
-    c.fill_circle(g1, r1 * 0.16, Color::hex(0xE2E8F0));
-
-    let g2 = Point::new(tile.x + tile.w * 0.66, tile.y + tile.h * 0.34);
-    let r2 = tile.w * 0.16;
-
-    for i in 0..6 {
-        let ang = (i as f32) * std::f32::consts::PI / 3.0 + std::f32::consts::FRAC_PI_6;
-        let tc = Point::new(g2.x + ang.cos() * r2, g2.y + ang.sin() * r2);
-        c.fill_circle(tc, r2 * 0.30, Color::hex(0xCBD5E1));
-    }
-    c.fill_circle(g2, r2, Color::hex(0xE2E8F0));
-    c.stroke_circle(g2, r2, Color::hex(0x64748B), 1.0);
-    c.fill_circle(g2, r2 * 0.38, Color::hex(0x334155));
-    c.fill_circle(g2, r2 * 0.16, Color::hex(0xCBD5E1));
 }
 
 /// Draw a macOS-style top-right notification badge pill or minimalist dot based on [`DockBadgeMode`].
@@ -2957,110 +3039,151 @@ pub fn minimized_card_rects(tile: Rect) -> (Rect, Rect, Rect) {
     (card, bar, badge)
 }
 
-/// Draw the macOS Downloads Folder Stack tile icon (`#dockDownloads`: stacked document sheets
-/// peeking out of a vivid sky-blue folder pocket with downward arrow).
+/// Draw the Wizzly Downloads squircle tile (`#38BDF8 -> #1D4ED8` + translucent folder + white download arrow).
 fn draw_downloads_stack_icon(
     c: &mut Canvas<'_>,
     tile: Rect,
     tr: f32,
-    accent: Color,
-    light: bool,
+    _accent: Color,
+    _light: bool,
     is_hover: bool,
     stack_open: bool,
 ) {
-    let base_a = if stack_open { 0.28 } else if is_hover { 0.22 } else { 0.14 };
-    c.fill_rrect(tile, tr, accent.with_alpha(base_a));
-
-    // Back folder tab
-    let tab_w = tile.w * 0.36;
-    let tab_h = tile.h * 0.18;
-    let tab = Rect::new(tile.x + tile.w * 0.14, tile.y + tile.h * 0.17, tab_w, tab_h);
-    c.fill_rrect(tab, (tab_h * 0.4).max(2.0), Color::hex(0x0284C7).with_alpha(0.82));
-
-    // Two stacked white document sheets peeking out above the folder pocket
-    let doc1 = Rect::new(tile.x + tile.w * 0.21, tile.y + tile.h * 0.15, tile.w * 0.54, tile.h * 0.36);
-    let doc2 = Rect::new(tile.x + tile.w * 0.26, tile.y + tile.h * 0.18, tile.w * 0.54, tile.h * 0.36);
-    c.fill_rrect(doc1, 3.0, Color::hex(0xCBD5E1).with_alpha(0.92));
-    c.fill_rrect(doc2, 3.0, Color::white(0.98));
-
-    // Front folder pocket (#38bdf8 -> #0284c7)
-    let pocket = Rect::new(
-        tile.x + tile.w * 0.10,
-        tile.y + tile.h * 0.33,
-        tile.w * 0.80,
-        tile.h * 0.54,
-    );
-    let pr = (pocket.h * 0.24).clamp(4.0, 8.0);
-    c.fill_rrect(pocket, pr, Color::hex(0x0284C7).with_alpha(0.95));
-    let p_segs = crate::pill::shape::segments(pocket, pr);
-    c.fill_path_fade(&p_segs, Color::hex(0x38BDF8), pocket.y, pocket.bottom(), 0.92, 0.0);
-    c.stroke_rrect(pocket, pr, Color::white(0.36), 1.0);
-
-    // Crisp white download arrow centered on the folder pocket
-    let ic_sz = (pocket.h * 0.58).clamp(11.0, 18.0);
-    let ic_box = Rect::new(
-        pocket.x + (pocket.w - ic_sz) * 0.5,
-        pocket.y + (pocket.h - ic_sz) * 0.5,
-        ic_sz,
-        ic_sz,
-    );
-    c.icon(Icon::Download, ic_box, Color::white(0.98));
-
-    // Outer squircle bevel & rim
+    c.fill_rrect(tile, tr, Color::hex(0x1D4ED8));
     let tile_segs = crate::pill::shape::segments(tile, tr);
-    c.fill_path_fade(&tile_segs, Color::white(1.0), tile.y, tile.y + tile.h * 0.45, if light { 0.24 } else { 0.14 }, 0.0);
+    c.fill_path_fade(&tile_segs, Color::hex(0x38BDF8), tile.y, tile.bottom(), 0.98, 0.0);
+
+    // Translucent white folder body (`rgba(255, 255, 255, 0.22)`)
+    let tab = Rect::new(tile.x + tile.w * 0.17, tile.y + tile.h * 0.22, tile.w * 0.28, tile.h * 0.12);
+    c.fill_rrect(tab, (tab.h * 0.45).max(2.0), Color::white(0.22));
+    let body = Rect::new(tile.x + tile.w * 0.17, tile.y + tile.h * 0.29, tile.w * 0.66, tile.h * 0.50);
+    c.fill_rrect(body, (body.h * 0.20).clamp(4.0, 7.0), Color::white(0.22));
+
+    // Crisp white downward arrow centered inside folder
+    let ic_sz = (body.h * 0.64).clamp(13.0, 22.0);
+    let ic_box = Rect::new(
+        body.x + (body.w - ic_sz) * 0.5,
+        body.y + (body.h - ic_sz) * 0.5,
+        ic_sz,
+        ic_sz,
+    );
+    c.icon(Icon::Download, ic_box, Color::white(1.0));
+
     let tile_rim = if is_hover || stack_open {
-        Color::hex(0x38BDF8).with_alpha(0.74)
-    } else if light {
-        Color::black(0.11)
+        Color::white(0.55)
     } else {
-        Color::white(0.18)
+        Color::white(0.24)
     };
     c.stroke_rrect(tile, tr, tile_rim, 1.0);
 }
 
-/// Draw the Recycle Bin squircle tile icon matching Halo Island's unified dock icon style.
-fn draw_trash_slot_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, light: bool, is_hover: bool, has_items: bool) {
-    let (base, tint) = if has_items {
-        if light {
-            (Color::hex(0x475569).with_alpha(0.95), Color::hex(0xF97316).with_alpha(0.22))
-        } else {
-            (Color::hex(0x334155).with_alpha(0.95), Color::hex(0xFB923C).with_alpha(0.24))
-        }
-    } else if light {
-        (Color::hex(0x64748B).with_alpha(0.92), Color::hex(0x94A3B8).with_alpha(0.18))
-    } else {
-        (Color::hex(0x1E293B).with_alpha(0.94), Color::hex(0x64748B).with_alpha(0.20))
-    };
-    c.fill_rrect(tile, tr, base);
-    c.fill_rrect(tile, tr, tint);
-
-    let ic_sz = (tile.w * 0.50).clamp(16.0, 26.0);
-    let ic_box = Rect::new(
-        tile.center().x - ic_sz * 0.5,
-        tile.center().y - ic_sz * 0.5,
-        ic_sz,
-        ic_sz,
-    );
-    c.icon(Icon::Trash, ic_box, Color::white(0.96));
-
-    // Top specular glass highlight & crisp rim (matches Downloads & Launchpad tiles)
+/// Draw the Wizzly Bento Spaces tile icon (`#27272A -> #111114` + 2×2 tiles with bottom-right `#38BDF8` accent).
+fn draw_spaces_slot_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, _light: bool, is_hover: bool) {
+    c.fill_rrect(tile, tr, Color::hex(0x111114));
     let tile_segs = crate::pill::shape::segments(tile, tr);
-    c.fill_path_fade(
-        &tile_segs,
-        Color::white(1.0),
-        tile.y,
-        tile.y + tile.h * 0.48,
-        if light { 0.24 } else { 0.14 },
-        0.0,
-    );
+    c.fill_path_fade(&tile_segs, Color::hex(0x27272A), tile.y, tile.bottom(), 0.96, 0.0);
+
+    let pad = tile.w * 0.185;
+    let gap = (tile.w * 0.055).max(2.0);
+    let cell = ((tile.w - pad * 2.0 - gap) * 0.5).max(5.0);
+    let cr = (cell * 0.29).clamp(2.5, 4.5);
+    for row in 0..2 {
+        for col in 0..2 {
+            let pane = Rect::new(tile.x + pad + col as f32 * (cell + gap), tile.y + pad + row as f32 * (cell + gap), cell, cell);
+            let col_fill = match (row, col) {
+                (0, 0) => Color::hex(0xF8FAFC),
+                (1, 1) => Color::hex(0x38BDF8),
+                _ => Color::hex(0xF8FAFC).with_alpha(0.72),
+            };
+            c.fill_rrect(pane, cr, col_fill);
+        }
+    }
+
     let rim = if is_hover {
-        Color::hex(0x38BDF8).with_alpha(0.74)
+        Color::hex(0x38BDF8).with_alpha(0.75)
+    } else {
+        Color::white(0.24)
+    };
+    c.stroke_rrect(tile, tr, rim, 1.0);
+}
+
+/// Draw Wizzly Pinned Custom Folder Stack tile icon: stacked sheets + warm amber/gold folder pocket.
+fn draw_folder_stack_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, light: bool, is_hover: bool) {
+    c.fill_rrect(tile, tr, Color::hex(0xF59E0B).with_alpha(if is_hover { 0.22 } else { 0.14 }));
+    let tab = Rect::new(tile.x + tile.w * 0.14, tile.y + tile.h * 0.17, tile.w * 0.36, tile.h * 0.18);
+    c.fill_rrect(tab, (tab.h * 0.4).max(2.0), Color::hex(0xD97706).with_alpha(0.88));
+
+    let doc1 = Rect::new(tile.x + tile.w * 0.21, tile.y + tile.h * 0.15, tile.w * 0.54, tile.h * 0.36);
+    let doc2 = Rect::new(tile.x + tile.w * 0.26, tile.y + tile.h * 0.18, tile.w * 0.54, tile.h * 0.36);
+    c.fill_rrect(doc1, 3.0, Color::hex(0xFDE68A).with_alpha(0.90));
+    c.fill_rrect(doc2, 3.0, Color::white(0.98));
+
+    let pocket = Rect::new(tile.x + tile.w * 0.10, tile.y + tile.h * 0.33, tile.w * 0.80, tile.h * 0.54);
+    let pr = (pocket.h * 0.24).clamp(4.0, 8.0);
+    c.fill_rrect(pocket, pr, Color::hex(0xD97706).with_alpha(0.96));
+    let p_segs = crate::pill::shape::segments(pocket, pr);
+    c.fill_path_fade(&p_segs, Color::hex(0xFBBF24), pocket.y, pocket.bottom(), 0.92, 0.0);
+    c.stroke_rrect(pocket, pr, Color::white(0.38), 1.0);
+
+    let ic_sz = (pocket.h * 0.56).clamp(11.0, 17.0);
+    let ic_box = Rect::new(pocket.x + (pocket.w - ic_sz) * 0.5, pocket.y + (pocket.h - ic_sz) * 0.5, ic_sz, ic_sz);
+    c.icon(Icon::Folder, ic_box, Color::white(0.96));
+
+    let tile_segs = crate::pill::shape::segments(tile, tr);
+    c.fill_path_fade(&tile_segs, Color::white(1.0), tile.y, tile.y + tile.h * 0.45, if light { 0.24 } else { 0.14 }, 0.0);
+    let rim = if is_hover {
+        Color::hex(0xFBBF24).with_alpha(0.78)
     } else if light {
         Color::black(0.11)
     } else {
         Color::white(0.18)
     };
+    c.stroke_rrect(tile, tr, rim, 1.0);
+}
+
+/// Draw the Wizzly Recycle Bin squircle icon (`#475569/#334155 -> #0F172A` + metallic ribbed bin + paper when full).
+fn draw_trash_slot_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, _light: bool, is_hover: bool, has_items: bool) {
+    let top_col = if has_items { Color::hex(0x334155) } else { Color::hex(0x475569) };
+    c.fill_rrect(tile, tr, Color::hex(0x0F172A));
+    let tile_segs = crate::pill::shape::segments(tile, tr);
+    c.fill_path_fade(&tile_segs, top_col, tile.y, tile.bottom(), 0.96, 0.0);
+
+    let cx = tile.x + tile.w * 0.5;
+    let bin_w = tile.w * 0.44;
+    let bin_h = tile.h * 0.46;
+    let bin_top = tile.y + tile.h * 0.34;
+
+    if has_items {
+        // Crumpled paper puffs peeking out of the bin rim
+        c.fill_circle(Point::new(cx - bin_w * 0.22, bin_top - bin_h * 0.06), bin_w * 0.20, Color::hex(0xFFFFFF));
+        c.fill_circle(Point::new(cx + bin_w * 0.04, bin_top - bin_h * 0.10), bin_w * 0.22, Color::hex(0xF1F5F9));
+        c.fill_circle(Point::new(cx + bin_w * 0.24, bin_top - bin_h * 0.04), bin_w * 0.17, Color::hex(0xE0F2FE));
+    }
+
+    // Metallic ribbed bin body
+    let body = Rect::new(cx - bin_w * 0.46, bin_top, bin_w * 0.92, bin_h);
+    let br = (bin_w * 0.16).clamp(3.0, 5.0);
+    c.fill_rrect(body, br, Color::hex(0xCBD5E1));
+    let bsegs = crate::pill::shape::segments(body, br);
+    c.fill_path_fade(&bsegs, Color::hex(0xF8FAFC), body.y, body.bottom(), 0.72, 0.0);
+
+    // Top rim pill
+    let rim_r = Rect::new(cx - bin_w * 0.52, bin_top - bin_h * 0.08, bin_w * 1.04, (bin_h * 0.22).max(4.0));
+    c.fill_rrect(rim_r, rim_r.h * 0.5, Color::hex(0xE2E8F0));
+    c.stroke_rrect(rim_r, rim_r.h * 0.5, Color::hex(0x94A3B8), 1.0);
+    if !has_items {
+        let hole = rim_r.inset(rim_r.w * 0.14, rim_r.h * 0.26);
+        c.fill_rrect(hole, hole.h * 0.5, Color::hex(0x475569));
+    }
+
+    // 3 vertical metallic ribs
+    let rib_y0 = bin_top + bin_h * 0.24;
+    let rib_y1 = bin_top + bin_h * 0.84;
+    for dx in [-bin_w * 0.22, 0.0, bin_w * 0.22] {
+        c.line(Point::new(cx + dx, rib_y0), Point::new(cx + dx * 0.88, rib_y1), Color::hex(0x94A3B8), 1.3);
+    }
+
+    let rim = if is_hover { Color::hex(0x38BDF8).with_alpha(0.75) } else { Color::white(0.24) };
     c.stroke_rrect(tile, tr, rim, 1.0);
 }
 
@@ -3166,6 +3289,9 @@ fn draw_dock(
                     match slot.action {
                         SlotAction::Launchpad => {
                             draw_launchpad_icon(c, tile, tr, light, is_hover);
+                        }
+                        SlotAction::Spaces => {
+                            draw_spaces_slot_icon(c, tile, tr, light, is_hover);
                         }
                         SlotAction::ToggleIsland => {
                             draw_halo_island_slot_icon(c, tile, tr, light, is_hover, halo_icon);
@@ -3284,7 +3410,9 @@ fn draw_dock(
                             draw_progress_ring(c, tile, p);
                         }
 
-                        if let Some(img) = app.icon.as_ref() {
+                        if app.launch.as_deref().is_some_and(|l| l.starts_with("folder:")) {
+                            draw_folder_stack_icon(c, tile, tr, light, is_hover);
+                        } else if let Some(img) = app.icon.as_ref() {
                             c.image_hq(img, tile.inset(0.5, 0.5));
                             if is_hover {
                                 c.stroke_rrect(tile, tr, theme_accent.with_alpha(0.42), 1.0);
@@ -3327,11 +3455,18 @@ fn draw_dock(
                             draw_dock_badge(c, tile, app.badge, DockBadgeStyle::Red, badge_mode);
                         }
 
-                        // Active running-app indicator dot (only when running; pinned idle apps have no dot).
+                        // Wizzly running-app indicator: focused = glowing capsule pill, minimized = amber dot, running = crisp dot.
                         if app.running {
-                            let dot_r = if app.focused { 2.3 } else if app.minimized { 1.6 } else { 1.9 };
-                            let dot_a = if app.focused { 0.96 } else if app.minimized { 0.55 } else { 0.78 };
-                            draw_active_dot(c, Point::new(sr.x + sr.w * 0.5, dot_y), dot_r, dot_ink, dot_a);
+                            let cx = sr.x + sr.w * 0.5;
+                            if app.focused {
+                                let pill_col = if light { Color::hex(0x0A84FF) } else { Color::hex(0xF8FAFC) };
+                                c.fill_rrect(Rect::from_center(Point::new(cx, dot_y), 11.0, 5.2), 2.6, pill_col.with_alpha(0.24));
+                                c.fill_rrect(Rect::from_center(Point::new(cx, dot_y), 8.2, 3.2), 1.6, pill_col.with_alpha(0.96));
+                            } else if app.minimized {
+                                draw_active_dot(c, Point::new(cx, dot_y), 1.9, Color::hex(0xF59E0B), 0.90);
+                            } else {
+                                draw_active_dot(c, Point::new(cx, dot_y), 2.0, dot_ink, 0.84);
+                            }
                         }
                     });
                 }
@@ -3378,19 +3513,18 @@ fn draw_dock(
                 }
 
                 if let Some(tr) = tray_rect {
-                    // Outer recessed glass well (#dockSysTray: rgba(8, 12, 20, 0.34), border rgba(255,255,255,0.11)).
+                    // Wizzly `.status-control-pill` (#ffffff14, border #ffffff21, inset top #ffffff29, radius 12px)
                     let well = tr.inset(-3.0, -3.0);
-                    let well_r = (well.h * 0.38).min(16.0);
+                    let well_r = 12.0f32.min(well.h * 0.42);
                     let well_bg = if light {
-                        Color::black(0.055)
-                    } else if glass.is_some() {
-                        Color::white(0.055)
+                        Color::rgba(1.0, 1.0, 1.0, 0.42)
                     } else {
-                        Color::rgba(0.03, 0.05, 0.08, 0.36)
+                        Color::white(0.078)
                     };
-                    let well_rim = if light { Color::black(0.08) } else { Color::white(0.12) };
+                    let well_rim = if light { Color::hex(0x0F172A).with_alpha(0.08) } else { Color::white(0.13) };
                     c.fill_rrect(well, well_r, well_bg);
                     c.stroke_rrect(well, well_r, well_rim, 1.0);
+                    c.fill_rect(Rect::new(well.x + well_r, well.y + 0.5, (well.w - 2.0 * well_r).max(0.0), 1.0), Color::white(if light { 0.85 } else { 0.16 }));
 
                     let (weather_r, full_status_r, clock_r) = tray_zone_rects(tr, tray);
                     let (chev_r, status_r) = tray_chevron_and_status_rects(full_status_r);
@@ -3670,7 +3804,14 @@ pub fn show_menu(owner: HWND, pt: POINT, tucked: bool, target: &DockMenuTarget) 
                     }
                 }
                 if let Some(spec) = app.launch.clone().or_else(|| app.exe.clone()) {
-                    push_item(if app.running { "New Window" } else { "Open" }, DockCmd::LaunchApp(spec.clone()));
+                    let open_lbl = if spec.starts_with("folder:") {
+                        "Open in Explorer"
+                    } else if app.running {
+                        "New Window"
+                    } else {
+                        "Open"
+                    };
+                    push_item(open_lbl, DockCmd::LaunchApp(spec.clone()));
                     if app.pinned {
                         push_item("Remove from Dock", DockCmd::RemoveFromDock(spec));
                     } else {
@@ -3708,6 +3849,8 @@ pub fn show_menu(owner: HWND, pt: POINT, tucked: bool, target: &DockMenuTarget) 
                 push_item("Dock Settings…", DockCmd::OpenSettings);
             }
             DockMenuTarget::Shelf => {
+                push_item("Pin Folder to Dock…", DockCmd::PinFolder);
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 push_item(if tucked { "Show shelf" } else { "Hide shelf" }, DockCmd::ToggleTuck);
                 push_item("Dock Settings…", DockCmd::OpenSettings);
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -3746,6 +3889,8 @@ pub struct DownloadItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StackMode {
     Downloads,
+    Folder,
+    Spaces,
     RecycleBin,
 }
 
@@ -3754,6 +3899,7 @@ pub enum StackAction {
     None,
     RequestFrame,
     OpenPath(String),
+    SpacesCmd(String),
     EmptyRecycleBin,
     OpenRecycleBin,
     Close,
@@ -3888,6 +4034,9 @@ pub struct DockStack {
 
 impl Drop for DockStack {
     fn drop(&mut self) {
+        if let Some(gfx) = self.gfx.as_mut() {
+            self.glass.stop(self.hwnd, gfx);
+        }
         let visual = self.gfx.as_ref().and_then(|g| g.visual_hwnd());
         self.gfx = None;
         unsafe {
@@ -3905,6 +4054,62 @@ impl DockStack {
         let items = scan_downloads_in(&dir, STACK_MAX_ITEMS);
         let count = items.len() as u64;
         Self::open_with(mon, anchor_screen, look, shared, StackMode::Downloads, dir, items, count, 0)
+    }
+
+    pub fn open_folder(
+        mon: &MonitorInfo,
+        anchor_screen: Rect,
+        look: &'static Look,
+        shared: Option<SharedD3d>,
+        path: &str,
+    ) -> Result<Self> {
+        let dir = std::path::PathBuf::from(path);
+        let items = scan_downloads_in(&dir, STACK_MAX_ITEMS);
+        let count = items.len() as u64;
+        Self::open_with(mon, anchor_screen, look, shared, StackMode::Folder, dir, items, count, 0)
+    }
+
+    pub fn open_spaces(
+        mon: &MonitorInfo,
+        anchor_screen: Rect,
+        look: &'static Look,
+        shared: Option<SharedD3d>,
+    ) -> Result<Self> {
+        let (count, active) = crate::shell::virtual_desktop_info();
+        let mut items = Vec::with_capacity(count.min(6) + 2);
+        for idx in 0..count.min(6) {
+            items.push(DownloadItem {
+                name: format!("Desktop {}", idx + 1),
+                path: std::path::PathBuf::from(format!("switch:{idx}:{active}")),
+                is_dir: true,
+                size: u64::from(idx == active),
+            });
+        }
+        items.push(DownloadItem {
+            name: "+ New Desktop".to_string(),
+            path: std::path::PathBuf::from("new"),
+            is_dir: false,
+            size: 0,
+        });
+        if count > 1 {
+            items.push(DownloadItem {
+                name: "Close Current Desktop".to_string(),
+                path: std::path::PathBuf::from("close"),
+                is_dir: false,
+                size: 0,
+            });
+        }
+        Self::open_with(
+            mon,
+            anchor_screen,
+            look,
+            shared,
+            StackMode::Spaces,
+            std::path::PathBuf::new(),
+            items,
+            count as u64,
+            0,
+        )
     }
 
     pub fn open_recycle_bin(
@@ -3953,6 +4158,8 @@ impl DockStack {
         let (x, y, w, h) = stack_surface_rect(mon, anchor_screen, items.len());
         let title = match mode {
             StackMode::Downloads => w!("Halo Downloads Stack"),
+            StackMode::Folder => w!("Halo Folder Stack"),
+            StackMode::Spaces => w!("Halo Spaces Stack"),
             StackMode::RecycleBin => w!("Halo Recycle Bin Stack"),
         };
         let hwnd = unsafe {
@@ -4020,12 +4227,12 @@ impl DockStack {
         self.defer_show = false;
         if !self.shown {
             self.shown = true;
+            if let Some(gfx) = self.gfx.as_mut() {
+                gfx.set_shown(true);
+            }
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-            if let Some(gfx) = self.gfx.as_mut() {
-                gfx.set_shown(true);
             }
         }
     }
@@ -4146,9 +4353,13 @@ impl DockStack {
                 match hit {
                     Some(usize::MAX) => {
                         return match self.mode {
-                            StackMode::Downloads => (
+                            StackMode::Downloads | StackMode::Folder => (
                                 Some(LRESULT(0)),
                                 StackAction::OpenPath(self.dir.to_string_lossy().into_owned()),
+                            ),
+                            StackMode::Spaces => (
+                                Some(LRESULT(0)),
+                                StackAction::SpacesCmd("task_view".into()),
                             ),
                             StackMode::RecycleBin => {
                                 if self.total_items > 0 || !self.items.is_empty() {
@@ -4162,9 +4373,13 @@ impl DockStack {
                     Some(i) => {
                         if let Some(item) = self.items.get(i) {
                             return match self.mode {
-                                StackMode::Downloads => (
+                                StackMode::Downloads | StackMode::Folder => (
                                     Some(LRESULT(0)),
                                     StackAction::OpenPath(item.path.to_string_lossy().into_owned()),
+                                ),
+                                StackMode::Spaces => (
+                                    Some(LRESULT(0)),
+                                    StackAction::SpacesCmd(item.path.to_string_lossy().into_owned()),
                                 ),
                                 StackMode::RecycleBin => (Some(LRESULT(0)), StackAction::OpenRecycleBin),
                             };
@@ -4235,11 +4450,43 @@ impl DockStack {
 
                 // Header (.stk-head: icon + title + count subtitle + action button)
                 let is_trash = self.mode == StackMode::RecycleBin;
-                let hdr_icon = if is_trash { Icon::Trash } else { Icon::Download };
-                let hdr_icon_c = if is_trash { Color::hex(0xFB7185) } else { Color::hex(0x38BDF8) };
+                let is_spaces = self.mode == StackMode::Spaces;
+                let is_folder = self.mode == StackMode::Folder;
+                let hdr_icon = if is_trash {
+                    Icon::Trash
+                } else if is_spaces {
+                    Icon::AppWindow
+                } else if is_folder {
+                    Icon::Folder
+                } else {
+                    Icon::Download
+                };
+                let hdr_icon_c = if is_trash {
+                    Color::hex(0xFB7185)
+                } else if is_spaces {
+                    Color::hex(0x818CF8)
+                } else if is_folder {
+                    Color::hex(0xFBBF24)
+                } else {
+                    Color::hex(0x38BDF8)
+                };
                 c.icon(hdr_icon, Rect::new(STACK_PAD + 2.0, STACK_PAD + 6.0, 15.0, 15.0), hdr_icon_c);
                 let hdr_st = TextStyle::body().weight(Weight::Semibold).color(ink);
-                let hdr_title = if is_trash { "Recycle Bin" } else { "Downloads Stack" };
+                let folder_title = self
+                    .dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Folder Stack");
+                let hdr_title = if is_trash {
+                    "Recycle Bin"
+                } else if is_spaces {
+                    "Spaces"
+                } else if is_folder {
+                    folder_title
+                } else {
+                    "Downloads Stack"
+                };
                 c.text(hdr_title, Rect::new(STACK_PAD + 23.0, STACK_PAD + 3.0, 136.0, 22.0), &hdr_st);
                 let sub_label = if is_trash {
                     if self.total_items == 0 && self.items.is_empty() {
@@ -4249,6 +4496,9 @@ impl DockStack {
                     } else {
                         format!("{} items", self.total_items)
                     }
+                } else if is_spaces {
+                    let u = if self.total_items == 1 { "desktop" } else { "desktops" };
+                    format!("{} {u}", self.total_items)
                 } else {
                     format!("{} recent", self.items.len())
                 };
@@ -4291,14 +4541,27 @@ impl DockStack {
                     ink
                 };
                 let btn_st = TextStyle::caption().weight(Weight::Medium).center().color(btn_color);
-                c.text(if is_trash { "Clear All" } else { "Open" }, open_btn, &btn_st);
+                let btn_lbl = if is_trash {
+                    "Clear All"
+                } else if is_spaces {
+                    "Task View"
+                } else {
+                    "Open"
+                };
+                c.text(btn_lbl, open_btn, &btn_st);
 
                 let div_y = STACK_PAD + STACK_HDR_H;
                 c.fill_rrect(Rect::new(STACK_PAD, div_y, card.w - 2.0 * STACK_PAD, 1.0), 0.5, rim.with_alpha(0.10));
 
                 if self.items.is_empty() {
                     let empty_st = TextStyle::caption().center().color(sub);
-                    let empty_msg = if is_trash { "Recycle Bin is empty" } else { "No recent downloads" };
+                    let empty_msg = if is_trash {
+                        "Recycle Bin is empty"
+                    } else if is_folder {
+                        "Folder is empty"
+                    } else {
+                        "No recent downloads"
+                    };
                     c.text(empty_msg, Rect::new(STACK_PAD, div_y + 10.0, card.w - 2.0 * STACK_PAD, 28.0), &empty_st);
                 } else {
                     let count = self.items.len();
@@ -4330,20 +4593,42 @@ impl DockStack {
                         c.stroke_rrect(rr, card_r, card_rim, 1.0);
 
                         // Left squircle file-type icon badge (.stk-ico)
-                        let (badge_c, kind_tag) = download_file_badge(item);
+                        let (badge_c, kind_tag) = if is_spaces {
+                            if item.is_dir {
+                                (Color::hex(0x818CF8), "Workspace")
+                            } else if item.path == std::path::Path::new("new") {
+                                (Color::hex(0x38BDF8), "Ctrl+Win+D")
+                            } else {
+                                (Color::hex(0xFB7185), "Ctrl+Win+F4")
+                            }
+                        } else {
+                            download_file_badge(item)
+                        };
                         let ico_box = Rect::new(rr.x + 7.0, rr.y + (rr.h - 30.0) * 0.5, 30.0, 30.0);
                         c.fill_rrect(ico_box, 8.0, badge_c.with_alpha(if light { 0.18 } else { 0.24 }));
                         c.stroke_rrect(ico_box, 8.0, badge_c.with_alpha(0.45), 1.0);
-                        let ic = if item.is_dir { Icon::Folder } else { Icon::File };
+                        let ic = if is_spaces {
+                            Icon::AppWindow
+                        } else if item.is_dir {
+                            Icon::Folder
+                        } else {
+                            Icon::File
+                        };
                         c.icon(ic, ico_box.inset(7.0, 7.0), badge_c);
 
-                        // Right "NEW" tag on newest download item (.stk-tag)
-                        let right_pad = if !is_trash && i == 0 {
-                            let tag_r = Rect::new(rr.right() - 42.0, rr.y + (rr.h - 17.0) * 0.5, 34.0, 17.0);
+                        // Right "NEW" / "ACTIVE" tag (.stk-tag)
+                        let show_tag = if is_spaces {
+                            item.is_dir && item.size == 1
+                        } else {
+                            !is_trash && i == 0
+                        };
+                        let right_pad = if show_tag {
+                            let (tag_w, tag_txt) = if is_spaces { (48.0, "ACTIVE") } else { (34.0, "NEW") };
+                            let tag_r = Rect::new(rr.right() - tag_w - 8.0, rr.y + (rr.h - 17.0) * 0.5, tag_w, 17.0);
                             c.fill_rrect(tag_r, 5.5, Color::hex(0x2ED573).with_alpha(0.20));
                             let tag_st = TextStyle::new(9.0).weight(Weight::Bold).center().color(Color::hex(0x4ADE80));
-                            c.text("NEW", tag_r, &tag_st);
-                            48.0
+                            c.text(tag_txt, tag_r, &tag_st);
+                            tag_w + 14.0
                         } else {
                             10.0
                         };
@@ -4352,7 +4637,17 @@ impl DockStack {
                         let tx = ico_box.right() + 9.0;
                         let tw = (rr.right() - tx - right_pad).max(30.0);
                         c.text(&item.name, Rect::new(tx, rr.y + 5.0, tw, 16.0), &name_st);
-                        let info = if is_trash {
+                        let info = if is_spaces {
+                            if item.is_dir {
+                                if item.size == 1 {
+                                    "Current virtual desktop".to_string()
+                                } else {
+                                    "Click to switch workspace".to_string()
+                                }
+                            } else {
+                                format!("Shortcut · {kind_tag}")
+                            }
+                        } else if is_trash {
                             if item.is_dir {
                                 "Folder · Recycle Bin".to_string()
                             } else if item.size > 0 {
@@ -4361,7 +4656,7 @@ impl DockStack {
                                 format!("{kind_tag} · Recycle Bin")
                             }
                         } else if item.is_dir {
-                            "Folder · Downloads".to_string()
+                            format!("Folder · {hdr_title}")
                         } else {
                             format!("{} · {kind_tag}", format_file_size(item.size))
                         };
@@ -4510,6 +4805,9 @@ pub struct DockLaunchpad {
 
 impl Drop for DockLaunchpad {
     fn drop(&mut self) {
+        if let Some(gfx) = self.gfx.as_mut() {
+            self.glass.stop(self.hwnd, gfx);
+        }
         let visual = self.gfx.as_ref().and_then(|g| g.visual_hwnd());
         self.gfx.take();
         unsafe {
@@ -4558,8 +4856,7 @@ impl DockLaunchpad {
         };
         gfx.set_shared_d3d(shared);
         let _ = gfx.set_surface(w, h);
-        let apps = crate::services::dock_apps::launchpad_snapshot();
-        crate::services::dock_apps::refresh_launchpad_async(hwnd);
+        let apps = crate::services::dock_apps::launchpad_open_snapshot(hwnd, &pinned);
         let mut lp = Self {
             gfx: Some(gfx),
             glass: crate::glass::Glass::new_secondary(look.light),
@@ -4597,15 +4894,15 @@ impl DockLaunchpad {
     pub fn reveal(&mut self) {
         self.defer_show = false;
         if !self.shown {
+            self.shown = true;
+            if let Some(gfx) = self.gfx.as_mut() {
+                gfx.set_shown(true);
+            }
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                 let _ = SetForegroundWindow(self.hwnd);
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
-            }
-            self.shown = true;
-            if let Some(gfx) = self.gfx.as_mut() {
-                gfx.set_shown(true);
             }
         }
     }
@@ -5192,14 +5489,14 @@ impl DockLaunchpad {
             let _ = gfx.push_hit_mask(x, y, &mask, None);
         }
         if !self.shown && !self.defer_show {
+            self.shown = true;
+            gfx.set_shown(true);
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                 let _ = SetForegroundWindow(self.hwnd);
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
             }
-            self.shown = true;
-            gfx.set_shown(true);
         }
         self.dirty = false;
     }
@@ -5221,6 +5518,7 @@ pub enum CcView {
     Wifi,
     Bluetooth,
     Audio,
+    Mixer,
     Battery,
     Calendar,
     Ai,
@@ -5255,6 +5553,7 @@ pub enum FlyoutAction {
     OpenUri(&'static str),
     OpenSystemPage,
     OpenAiPage,
+    Media(crate::commands::MediaCmd),
     Close,
 }
 
@@ -5264,17 +5563,24 @@ pub enum FlyoutZone {
     TileBluetooth,
     TileFocus,
     TileSnip,
+    MediaPrev,
+    MediaPlay,
+    MediaNext,
+    #[allow(dead_code)]
     NetworkBox,
     BrightnessIcon,
     BrightnessSlider,
     VolumeIcon,
     VolumeSlider,
+    VolumeMixer,
     VolumeOutput,
+    #[allow(dead_code)]
     SubWifi,
     SubBattery,
     SubCalendar,
     SubAi,
     SubTray,
+    #[allow(dead_code)]
     FooterBattery,
     FooterSystem,
     SubBack,
@@ -5284,50 +5590,110 @@ pub enum FlyoutZone {
     BatterySysTile,
     AiRow(usize),
     PickerRow(usize),
+    MixerMute(usize),
+    MixerSlider(usize),
     CalPrev,
     CalNext,
     CalToday,
     TrayCell(usize),
+    TrayPrev,
+    TrayNext,
 }
 
 /// Physical pixel bounds `(x, y, w, h)` for the Control Center flyout anchored above `anchor_screen`.
 pub fn flyout_surface_rect(mon: &MonitorInfo, anchor_screen: Rect) -> (i32, i32, i32, i32) {
-    let scale = mon.scale().max(1.0);
+    flyout_surface_rect_in(mon.rect, mon.scale(), anchor_screen)
+}
+
+fn flyout_surface_rect_in(mon_rect: RECT, scale: f32, anchor_screen: Rect) -> (i32, i32, i32, i32) {
+    let scale = scale.max(1.0);
     let w = ((FLYOUT_W * scale).ceil() as i32).max(180);
     let h = ((FLYOUT_H * scale).ceil() as i32).max(160);
     let gap = (10.0 * scale).round() as i32;
     let cx = (anchor_screen.x + anchor_screen.w * 0.5).round() as i32;
-    let min_x = mon.rect.left + (8.0 * scale) as i32;
-    let max_x = (mon.rect.right - w - (8.0 * scale) as i32).max(min_x);
+    let min_x = mon_rect.left + (8.0 * scale) as i32;
+    let max_x = (mon_rect.right - w - (8.0 * scale) as i32).max(min_x);
     let x = (cx - (w * 78) / 100).clamp(min_x, max_x);
-    let y = (anchor_screen.y.round() as i32 - h - gap).max(mon.rect.top + (8.0 * scale) as i32);
+    let y = (anchor_screen.y.round() as i32 - h - gap).max(mon_rect.top + (8.0 * scale) as i32);
     (x, y, w, h)
 }
 
-/// 2×2 Quick Tile rectangle inside `card` (`idx` in `0..4`).
-pub fn flyout_tile_rect(card: Rect, idx: usize) -> Rect {
-    let gap = 9.0;
-    let inner_w = (card.w - 2.0 * FLYOUT_PAD).max(80.0);
-    let tile_w = (inner_w - gap) * 0.5;
-    let tile_h = 50.0;
-    let col = (idx % 2) as f32;
-    let row = (idx / 2) as f32;
-    Rect::new(
-        FLYOUT_PAD + col * (tile_w + gap),
-        FLYOUT_PAD + row * (tile_h + gap),
-        tile_w,
-        tile_h,
-    )
+/// Physical pixel bounds `(x, y, w, h)` for the compact Wizzly-style Background Apps tray popover.
+pub fn flyout_tray_surface_rect(
+    mon_rect: RECT,
+    scale: f32,
+    anchor_screen: Rect,
+    icon_count: usize,
+) -> (i32, i32, i32, i32) {
+    let scale = scale.max(1.0);
+    let w_dip = TRAY_POPUP_W;
+    let h_dip = cc_tray_popup_height(icon_count);
+    let w = ((w_dip * scale).ceil() as i32).max(120);
+    let h = ((h_dip * scale).ceil() as i32).max(96);
+    let gap = (10.0 * scale).round() as i32;
+    let cx = (anchor_screen.x + anchor_screen.w * 0.5).round() as i32;
+    let min_x = mon_rect.left + (8.0 * scale) as i32;
+    let max_x = (mon_rect.right - w - (8.0 * scale) as i32).max(min_x);
+    let x = (cx - w / 2).clamp(min_x, max_x);
+    let y = (anchor_screen.y.round() as i32 - h - gap).max(mon_rect.top + (8.0 * scale) as i32);
+    (x, y, w, h)
 }
 
-/// Recessed Available Networks card rectangle (`.cc-net-box`).
-pub fn flyout_net_box_rect(card: Rect) -> Rect {
-    Rect::new(FLYOUT_PAD, 132.0, (card.w - 2.0 * FLYOUT_PAD).max(80.0), 78.0)
+const CC_CONN_W: f32 = 150.0;
+const CC_TOP_H: f32 = 200.0;
+const CC_GAP: f32 = 9.0;
+
+/// Left bento card holding the Wi-Fi / Bluetooth / Battery rows (`.cc-bento-stack`).
+pub fn flyout_conn_card_rect(_card: Rect) -> Rect {
+    Rect::new(FLYOUT_PAD, FLYOUT_PAD, CC_CONN_W, CC_TOP_H)
+}
+
+/// One connectivity row (`idx` in `0..3`: Wi-Fi, Bluetooth, Battery).
+pub fn flyout_conn_row_rect(card: Rect, idx: usize) -> Rect {
+    let c = flyout_conn_card_rect(card);
+    let h = c.h / 3.0;
+    Rect::new(c.x, c.y + idx as f32 * h, c.w, h)
+}
+
+const CC_MEDIA_H: f32 = 104.0;
+
+fn cc_right_col(card: Rect) -> (f32, f32) {
+    let left = FLYOUT_PAD + CC_CONN_W + CC_GAP;
+    (left, (card.w - FLYOUT_PAD - left).max(60.0))
+}
+
+/// Now Playing card above the mini tiles (`.cc-bento-media`).
+pub fn flyout_media_card_rect(card: Rect) -> Rect {
+    let (left, w) = cc_right_col(card);
+    Rect::new(left, FLYOUT_PAD, w, CC_MEDIA_H)
+}
+
+/// Media control hit box (`idx`: 0 previous, 1 play/pause, 2 next).
+pub fn flyout_media_btn_rect(card: Rect, idx: usize) -> Rect {
+    let m = flyout_media_card_rect(card);
+    let cx = m.x + m.w * 0.5 + (idx as f32 - 1.0) * 42.0;
+    Rect::new(cx - 17.0, m.bottom() - 42.0, 34.0, 34.0)
+}
+
+/// Mini tile under the media card (`idx` in `0..2`: Focus, Snip).
+pub fn flyout_mini_rect(card: Rect, idx: usize) -> Rect {
+    let (left, right_w) = cc_right_col(card);
+    let w = (right_w - CC_GAP) * 0.5;
+    let top = FLYOUT_PAD + CC_MEDIA_H + CC_GAP;
+    let h = CC_TOP_H - CC_MEDIA_H - CC_GAP;
+    Rect::new(left + idx as f32 * (w + CC_GAP), top, w, h)
+}
+
+/// Footer link (`idx`: 0 Calendar, 1 AI, 2 Background apps).
+pub fn flyout_footer_link_rect(card: Rect, idx: usize) -> Rect {
+    let ft = flyout_footer_rect(card);
+    let (dx, w) = [(0.0, 62.0), (74.0, 28.0), (114.0, 110.0)][idx.min(2)];
+    Rect::new(ft.x + dx, ft.y, w, ft.h)
 }
 
 /// Display Brightness slider card rectangle (`.cc-bright-card`).
 pub fn flyout_brightness_card_rect(card: Rect) -> Rect {
-    Rect::new(FLYOUT_PAD, 218.0, (card.w - 2.0 * FLYOUT_PAD).max(80.0), 58.0)
+    Rect::new(FLYOUT_PAD, 223.0, (card.w - 2.0 * FLYOUT_PAD).max(80.0), 58.0)
 }
 
 /// Interactive pill track inside the Display Brightness slider card.
@@ -5344,13 +5710,19 @@ pub fn flyout_brightness_icon_rect(card: Rect) -> Rect {
 
 /// Sound Master Volume slider card rectangle (`.cc-slider-card`).
 pub fn flyout_slider_card_rect(card: Rect) -> Rect {
-    Rect::new(FLYOUT_PAD, 284.0, (card.w - 2.0 * FLYOUT_PAD).max(80.0), 58.0)
+    Rect::new(FLYOUT_PAD, 289.0, (card.w - 2.0 * FLYOUT_PAD).max(80.0), 58.0)
 }
 
 /// Interactive pill track inside the Sound slider card (`.cc-sl-track`).
 pub fn flyout_slider_track_rect(card: Rect) -> Rect {
     let sc = flyout_slider_card_rect(card);
-    Rect::new(sc.x + 12.0, sc.y + 30.0, (sc.w - 24.0 - 54.0).max(40.0), 20.0)
+    Rect::new(sc.x + 12.0, sc.y + 30.0, (sc.w - 24.0 - 104.0).max(40.0), 20.0)
+}
+
+/// "Per-app Volume Mixer" pill button next to the sound slider track.
+pub fn flyout_volume_mixer_rect(card: Rect) -> Rect {
+    let sc = flyout_slider_card_rect(card);
+    Rect::new(sc.right() - 12.0 - 48.0 - 4.0 - 46.0, sc.y + 30.0, 46.0, 20.0)
 }
 
 /// "Select sound output" pill button next to the sound slider track.
@@ -5359,43 +5731,109 @@ pub fn flyout_volume_output_rect(card: Rect) -> Rect {
     Rect::new(sc.right() - 12.0 - 48.0, sc.y + 30.0, 48.0, 20.0)
 }
 
+fn cc_mixer_row_rect(card: Rect, row_i: usize) -> Rect {
+    Rect::new(FLYOUT_PAD, 82.0 + row_i as f32 * 48.0, (card.w - 2.0 * FLYOUT_PAD).max(80.0), 42.0)
+}
+
+fn cc_mixer_mute_rect(row: Rect) -> Rect {
+    Rect::new(row.x + 4.0, row.y + 6.0, 28.0, 30.0)
+}
+
+fn cc_mixer_slider_rect(row: Rect) -> Rect {
+    Rect::new(row.x + 36.0, row.y + 24.0, (row.w - 48.0).max(40.0), 10.0)
+}
+
 /// Speaker mute-toggle hit box inside `.cc-sl-top`.
 pub fn flyout_volume_icon_rect(card: Rect) -> Rect {
     let sc = flyout_slider_card_rect(card);
     Rect::new(sc.x + 6.0, sc.y + 4.0, 165.0, 22.0)
 }
 
-/// Quick sub-flyout pill button (`idx` in `0..5`: Wi-Fi, Battery, Calendar, AI, Tray ^).
-pub fn flyout_sub_pill_rect(card: Rect, idx: usize) -> Rect {
-    let gap = 5.0;
-    let inner_w = (card.w - 2.0 * FLYOUT_PAD).max(120.0);
-    let w = (inner_w - 4.0 * gap) * 0.20;
-    Rect::new(FLYOUT_PAD + idx as f32 * (w + gap), 350.0, w, 24.0)
+
+
+pub const CC_TRAY_COLS: usize = 4;
+pub const CC_TRAY_ROWS: usize = 5;
+pub const CC_TRAY_MAX: usize = CC_TRAY_COLS * CC_TRAY_ROWS;
+pub const TRAY_POPUP_PAD: f32 = 8.0;
+pub const TRAY_CELL_SZ: f32 = 34.0;
+pub const TRAY_CELL_GAP: f32 = 4.0;
+pub const TRAY_POPUP_W: f32 = TRAY_POPUP_PAD * 2.0
+    + (CC_TRAY_COLS as f32) * TRAY_CELL_SZ
+    + (CC_TRAY_COLS as f32 - 1.0) * TRAY_CELL_GAP;
+pub const TRAY_POPUP_R: f32 = 14.0;
+const TRAY_GRID_Y: f32 = 28.0;
+const TRAY_PAGER_H: f32 = 22.0;
+const TRAY_FOOTER_H: f32 = 24.0;
+
+/// Number of pages needed to display `icon_count` tray icons in the 4×5 grid.
+pub fn cc_tray_page_count(icon_count: usize) -> usize {
+    icon_count.div_ceil(CC_TRAY_MAX).max(1)
 }
 
-pub const CC_TRAY_COLS: usize = 5;
-pub const CC_TRAY_ROWS: usize = 4;
-pub const CC_TRAY_MAX: usize = CC_TRAY_COLS * CC_TRAY_ROWS;
+/// Clamped `(page, start, end)` slice bounds for `CcView::Tray` pagination.
+pub fn cc_tray_page_range(icon_count: usize, page: usize) -> (usize, usize, usize) {
+    let pages = cc_tray_page_count(icon_count);
+    let clamped = page.min(pages - 1);
+    let start = clamped * CC_TRAY_MAX;
+    let end = (start + CC_TRAY_MAX).min(icon_count);
+    (clamped, start, end)
+}
 
-/// Cell rectangle inside the `CcView::Tray` 5×4 notification area grid (`idx` in `0..20`).
+/// Compact DIP height of the Wizzly-style Background Apps popover for `icon_count` icons.
+pub fn cc_tray_popup_height(icon_count: usize) -> f32 {
+    let grid_h = if icon_count == 0 {
+        52.0
+    } else {
+        let rows = icon_count.min(CC_TRAY_MAX).div_ceil(CC_TRAY_COLS).max(1);
+        rows as f32 * TRAY_CELL_SZ + (rows.saturating_sub(1)) as f32 * TRAY_CELL_GAP
+    };
+    let pager_h = if icon_count > CC_TRAY_MAX {
+        TRAY_PAGER_H + 4.0
+    } else {
+        0.0
+    };
+    // top header (TRAY_GRID_Y) + grid + optional pager + 6px gap + 1px divider + 5px gap + footer + bottom pad
+    TRAY_GRID_Y + grid_h + pager_h + 6.0 + 1.0 + 5.0 + TRAY_FOOTER_H + TRAY_POPUP_PAD
+}
+
+/// Pager bar rectangles `(prev_btn, label_rect, next_btn)` shown when `icon_count > CC_TRAY_MAX`.
+fn cc_tray_pager_rects(card: Rect) -> (Rect, Rect, Rect) {
+    let footer_y = card.h - TRAY_POPUP_PAD - TRAY_FOOTER_H;
+    let div_y = footer_y - 6.0;
+    let y = div_y - 4.0 - TRAY_PAGER_H;
+    let btn_w = 28.0;
+    let prev = Rect::new(TRAY_POPUP_PAD, y, btn_w, TRAY_PAGER_H);
+    let next = Rect::new(card.w - TRAY_POPUP_PAD - btn_w, y, btn_w, TRAY_PAGER_H);
+    let lbl = Rect::new(prev.right() + 4.0, y, (next.x - prev.right() - 8.0).max(24.0), TRAY_PAGER_H);
+    (prev, lbl, next)
+}
+
+/// Cell rectangle inside the compact Wizzly-style `CcView::Tray` 4×5 icon grid (`idx` in `0..20`).
 pub fn cc_tray_cell_rect(card: Rect, idx: usize) -> Rect {
-    let gap = 8.0;
-    let inner_w = (card.w - 2.0 * FLYOUT_PAD).max(150.0);
-    let cell_w = (inner_w - (CC_TRAY_COLS as f32 - 1.0) * gap) / (CC_TRAY_COLS as f32);
-    let cell_h = 46.0;
+    let grid_w = (CC_TRAY_COLS as f32) * TRAY_CELL_SZ + (CC_TRAY_COLS as f32 - 1.0) * TRAY_CELL_GAP;
+    let x0 = ((card.w - grid_w) * 0.5).max(TRAY_POPUP_PAD);
     let col = (idx % CC_TRAY_COLS) as f32;
     let row = (idx / CC_TRAY_COLS) as f32;
     Rect::new(
-        FLYOUT_PAD + col * (cell_w + gap),
-        90.0 + row * (cell_h + gap),
-        cell_w,
-        cell_h,
+        x0 + col * (TRAY_CELL_SZ + TRAY_CELL_GAP),
+        TRAY_GRID_Y + row * (TRAY_CELL_SZ + TRAY_CELL_GAP),
+        TRAY_CELL_SZ,
+        TRAY_CELL_SZ,
     )
 }
 
-/// Footer status row rectangle (`.cc-foot`).
+/// Footer action rectangles `(refresh_link, settings_btn)` inside the compact `CcView::Tray` popover.
+fn cc_tray_footer_rects(card: Rect) -> (Rect, Rect) {
+    let y = card.h - TRAY_POPUP_PAD - TRAY_FOOTER_H;
+    let gear_w = TRAY_FOOTER_H;
+    let gear = Rect::new(card.w - TRAY_POPUP_PAD - gear_w, y, gear_w, TRAY_FOOTER_H);
+    let link = Rect::new(TRAY_POPUP_PAD, y, (gear.x - TRAY_POPUP_PAD - 4.0).max(60.0), TRAY_FOOTER_H);
+    (link, gear)
+}
+
+/// Footer row rectangle (`.cc-foot`): background-apps link + System link.
 pub fn flyout_footer_rect(card: Rect) -> Rect {
-    Rect::new(FLYOUT_PAD, 382.0, (card.w - 2.0 * FLYOUT_PAD).max(80.0), 20.0)
+    Rect::new(FLYOUT_PAD, 363.0, (card.w - 2.0 * FLYOUT_PAD).max(80.0), 24.0)
 }
 
 fn cc_back_rect() -> Rect {
@@ -5464,6 +5902,8 @@ pub struct DockControlCenter {
     glass: crate::glass::Glass,
     glass_moving: bool,
     pub hwnd: HWND,
+    mon_rect: RECT,
+    anchor_screen: Rect,
     at: (i32, i32, i32, i32),
     dpi: u32,
     light: bool,
@@ -5478,6 +5918,7 @@ pub struct DockControlCenter {
     tray_hosted: bool,
     tray_opened_at: std::time::Instant,
     tray_shown: Vec<(u32, u32)>,
+    tray_page: usize,
     tray_hot: Option<usize>,
     tray_menu_until: Option<std::time::Instant>,
     tray_menu_pid: Option<u32>,
@@ -5485,6 +5926,7 @@ pub struct DockControlCenter {
     picker_scroll: usize,
     dragging_vol: bool,
     dragging_bright: bool,
+    dragging_mixer: Option<u32>,
     tracking: bool,
     defer_show: bool,
     shown: bool,
@@ -5494,6 +5936,9 @@ pub struct DockControlCenter {
 impl Drop for DockControlCenter {
     fn drop(&mut self) {
         self.stop_tray_host();
+        if let Some(gfx) = self.gfx.as_mut() {
+            self.glass.stop(self.hwnd, gfx);
+        }
         let visual = self.gfx.as_ref().and_then(|g| g.visual_hwnd());
         self.gfx = None;
         unsafe {
@@ -5549,6 +5994,8 @@ impl DockControlCenter {
             glass: crate::glass::Glass::new_secondary(look.light),
             glass_moving: false,
             hwnd,
+            mon_rect: mon.rect,
+            anchor_screen,
             at: (x, y, w, h),
             dpi: mon.dpi,
             light: look.light,
@@ -5563,6 +6010,7 @@ impl DockControlCenter {
             tray_hosted: false,
             tray_opened_at: std::time::Instant::now(),
             tray_shown: Vec::new(),
+            tray_page: 0,
             tray_hot: None,
             tray_menu_until: None,
             tray_menu_pid: None,
@@ -5570,6 +6018,7 @@ impl DockControlCenter {
             picker_scroll: 0,
             dragging_vol: false,
             dragging_bright: false,
+            dragging_mixer: None,
             tracking: false,
             defer_show: false,
             shown: false,
@@ -5589,12 +6038,12 @@ impl DockControlCenter {
         self.defer_show = false;
         if !self.shown {
             self.shown = true;
+            if let Some(gfx) = self.gfx.as_mut() {
+                gfx.set_shown(true);
+            }
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-            if let Some(gfx) = self.gfx.as_mut() {
-                gfx.set_shown(true);
             }
         }
     }
@@ -5653,6 +6102,25 @@ impl DockControlCenter {
         }
     }
 
+    fn sync_surface_bounds(&mut self, tray_count: usize) {
+        let target = if self.view == CcView::Tray {
+            flyout_tray_surface_rect(self.mon_rect, self.scale(), self.anchor_screen, tray_count)
+        } else {
+            flyout_surface_rect_in(self.mon_rect, self.scale(), self.anchor_screen)
+        };
+        if target != self.at {
+            self.at = target;
+            let (x, y, w, h) = target;
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            }
+            if let Some(gfx) = self.gfx.as_mut() {
+                let _ = gfx.set_surface(w, h);
+            }
+            self.dirty = true;
+        }
+    }
+
     pub fn set_view(&mut self, view: CcView) {
         if self.view == view {
             return;
@@ -5665,6 +6133,7 @@ impl DockControlCenter {
         self.picker_scroll = 0;
         match view {
             CcView::Tray => {
+                self.tray_page = 0;
                 self.tray_opened_at = std::time::Instant::now();
                 self.tray_hosted = crate::services::tray_host::start(self.hwnd);
                 unsafe {
@@ -5680,8 +6149,19 @@ impl DockControlCenter {
             CcView::Audio => {
                 crate::services::system_pickers::refresh_audio_outputs_async(self.hwnd);
             }
+            CcView::Mixer => {
+                crate::services::system_pickers::refresh_app_mixer_async(self.hwnd);
+            }
             _ => {}
         }
+        let tray_cnt = if view == CcView::Tray {
+            crate::services::tray_host::with_icons(|icons| {
+                icons.map(|v| select_tray_icon_indices(v, true).len()).unwrap_or(0)
+            })
+        } else {
+            0
+        };
+        self.sync_surface_bounds(tray_cnt);
         self.dirty = true;
     }
 
@@ -5823,6 +6303,33 @@ impl DockControlCenter {
 
     fn hit_test(&self, p: Point) -> Option<FlyoutZone> {
         let card = self.card_dip();
+        if self.view == CcView::Tray {
+            let total = self.tray_shown.len();
+            let (page, start, end) = cc_tray_page_range(total, self.tray_page);
+            for (local, global) in (start..end).enumerate() {
+                if cc_tray_cell_rect(card, local).contains(p) {
+                    return Some(FlyoutZone::TrayCell(global));
+                }
+            }
+            let pages = cc_tray_page_count(total);
+            if pages > 1 {
+                let (prev_r, _, next_r) = cc_tray_pager_rects(card);
+                if prev_r.contains(p) && page > 0 {
+                    return Some(FlyoutZone::TrayPrev);
+                }
+                if next_r.contains(p) && page + 1 < pages {
+                    return Some(FlyoutZone::TrayNext);
+                }
+            }
+            let (refresh_r, cc_r) = cc_tray_footer_rects(card);
+            if refresh_r.contains(p) {
+                return Some(FlyoutZone::SubAction1);
+            }
+            if cc_r.contains(p) {
+                return Some(FlyoutZone::SubAction2);
+            }
+            return None;
+        }
         if self.view != CcView::Main {
             if cc_back_rect().contains(p) {
                 return Some(FlyoutZone::SubBack);
@@ -5839,13 +6346,6 @@ impl DockControlCenter {
                     return Some(FlyoutZone::CalToday);
                 }
             }
-            if self.view == CcView::Tray {
-                for cell in 0..self.tray_shown.len().min(CC_TRAY_MAX) {
-                    if cc_tray_cell_rect(card, cell).contains(p) {
-                        return Some(FlyoutZone::TrayCell(cell));
-                    }
-                }
-            }
             if self.view == CcView::Battery {
                 let hero = Rect::new(FLYOUT_PAD, 58.0, card.w - 2.0 * FLYOUT_PAD, 90.0);
                 if hero.contains(p) {
@@ -5857,6 +6357,21 @@ impl DockControlCenter {
                 }
                 if Rect::new(FLYOUT_PAD + 2.0 * (tile_w + 6.0), 158.0, tile_w, 64.0).contains(p) {
                     return Some(FlyoutZone::BatteryEnergyTile);
+                }
+            }
+            if self.view == CcView::Mixer {
+                let snap = crate::services::system_pickers::snapshot();
+                let total = snap.mixer.len();
+                let start = self.picker_scroll.min(total.saturating_sub(5));
+                let count = total.saturating_sub(start).min(5);
+                for row_i in 0..count {
+                    let rr = cc_mixer_row_rect(card, row_i);
+                    if cc_mixer_mute_rect(rr).contains(p) {
+                        return Some(FlyoutZone::MixerMute(start + row_i));
+                    }
+                    if cc_mixer_slider_rect(rr).inset(-4.0, -5.0).contains(p) {
+                        return Some(FlyoutZone::MixerSlider(start + row_i));
+                    }
                 }
             }
             if matches!(self.view, CcView::Wifi | CcView::Bluetooth | CcView::Audio) {
@@ -5899,6 +6414,9 @@ impl DockControlCenter {
         if flyout_brightness_icon_rect(card).contains(p) {
             return Some(FlyoutZone::BrightnessIcon);
         }
+        if flyout_volume_mixer_rect(card).contains(p) {
+            return Some(FlyoutZone::VolumeMixer);
+        }
         if flyout_volume_output_rect(card).contains(p) {
             return Some(FlyoutZone::VolumeOutput);
         }
@@ -5908,33 +6426,18 @@ impl DockControlCenter {
         if flyout_volume_icon_rect(card).contains(p) {
             return Some(FlyoutZone::VolumeIcon);
         }
-        for (i, z) in [
-            FlyoutZone::TileWifi,
-            FlyoutZone::TileBluetooth,
-            FlyoutZone::TileFocus,
-            FlyoutZone::TileSnip,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if flyout_tile_rect(card, i).contains(p) {
+        for (i, z) in [FlyoutZone::TileWifi, FlyoutZone::TileBluetooth, FlyoutZone::SubBattery].into_iter().enumerate() {
+            if flyout_conn_row_rect(card, i).contains(p) {
                 return Some(z);
             }
         }
-        if flyout_net_box_rect(card).contains(p) {
-            return Some(FlyoutZone::NetworkBox);
+        for (i, z) in [FlyoutZone::MediaPrev, FlyoutZone::MediaPlay, FlyoutZone::MediaNext].into_iter().enumerate() {
+            if flyout_media_btn_rect(card, i).contains(p) {
+                return Some(z);
+            }
         }
-        for (i, z) in [
-            FlyoutZone::SubWifi,
-            FlyoutZone::SubBattery,
-            FlyoutZone::SubCalendar,
-            FlyoutZone::SubAi,
-            FlyoutZone::SubTray,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if flyout_sub_pill_rect(card, i).contains(p) {
+        for (i, z) in [FlyoutZone::TileFocus, FlyoutZone::TileSnip].into_iter().enumerate() {
+            if flyout_mini_rect(card, i).contains(p) {
                 return Some(z);
             }
         }
@@ -5943,7 +6446,11 @@ impl DockControlCenter {
             if p.x >= ft.right() - 96.0 {
                 return Some(FlyoutZone::FooterSystem);
             }
-            return Some(FlyoutZone::FooterBattery);
+            for (i, z) in [FlyoutZone::SubCalendar, FlyoutZone::SubAi, FlyoutZone::SubTray].into_iter().enumerate() {
+                if flyout_footer_link_rect(card, i).contains(p) {
+                    return Some(z);
+                }
+            }
         }
         None
     }
@@ -5957,6 +6464,24 @@ impl DockControlCenter {
         let tr = flyout_brightness_track_rect(self.card_dip());
         let frac = ((x - tr.x) / tr.w.max(1.0)).clamp(0.0, 1.0);
         (frac * 100.0).round() as u8
+    }
+
+    fn step_tray_page(&mut self, delta: isize) -> bool {
+        let pages = cc_tray_page_count(self.tray_shown.len());
+        let next = (self.tray_page as isize + delta).clamp(0, pages.saturating_sub(1) as isize) as usize;
+        if next != self.tray_page {
+            self.update_tray_hover(None);
+            self.tray_page = next;
+            self.hovered = None;
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    fn mixer_volume_at_x(&self, x: f32) -> f32 {
+        let tr = cc_mixer_slider_rect(cc_mixer_row_rect(self.card_dip(), 0));
+        ((x - tr.x) / tr.w.max(1.0)).clamp(0.0, 1.0)
     }
 
     pub fn handle_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, FlyoutAction) {
@@ -5978,7 +6503,7 @@ impl DockControlCenter {
                 (Some(LRESULT(0)), FlyoutAction::None)
             }
             m if m == crate::services::system_pickers::WM_CC_PICKER_DATA => {
-                if matches!(self.view, CcView::Wifi | CcView::Bluetooth | CcView::Audio) {
+                if matches!(self.view, CcView::Wifi | CcView::Bluetooth | CcView::Audio | CcView::Mixer) {
                     self.dirty = true;
                     return (Some(LRESULT(0)), FlyoutAction::RequestFrame);
                 }
@@ -5991,6 +6516,13 @@ impl DockControlCenter {
                 }
                 (Some(LRESULT(0)), FlyoutAction::None)
             }
+            WM_MOUSEWHEEL if self.view == CcView::Tray => {
+                let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
+                if delta != 0 && self.step_tray_page(if delta > 0 { -1 } else { 1 }) {
+                    return (Some(LRESULT(0)), FlyoutAction::RequestFrame);
+                }
+                (Some(LRESULT(0)), FlyoutAction::None)
+            }
             WM_MOUSEWHEEL if self.view == CcView::Calendar => {
                 let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
                 if delta != 0 {
@@ -5999,7 +6531,7 @@ impl DockControlCenter {
                 }
                 (Some(LRESULT(0)), FlyoutAction::None)
             }
-            WM_MOUSEWHEEL if matches!(self.view, CcView::Wifi | CcView::Bluetooth | CcView::Audio) => {
+            WM_MOUSEWHEEL if matches!(self.view, CcView::Wifi | CcView::Bluetooth | CcView::Audio | CcView::Mixer) => {
                 let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
                 if delta != 0 {
                     let snap = crate::services::system_pickers::snapshot();
@@ -6007,6 +6539,7 @@ impl DockControlCenter {
                         CcView::Wifi => snap.wifi.len(),
                         CcView::Bluetooth => snap.bt.len(),
                         CcView::Audio => snap.audio.len(),
+                        CcView::Mixer => snap.mixer.len(),
                         _ => 0,
                     };
                     let max_scroll = total.saturating_sub(5);
@@ -6037,6 +6570,12 @@ impl DockControlCenter {
                     }
                 }
                 let p = to_dip(lp, self.scale());
+                if let Some(pid) = self.dragging_mixer {
+                    let v = self.mixer_volume_at_x(p.x);
+                    crate::services::system_pickers::set_app_mixer_volume_async(pid, v, self.hwnd);
+                    self.dirty = true;
+                    return (Some(LRESULT(0)), FlyoutAction::RequestFrame);
+                }
                 if self.dragging_bright {
                     let pct = self.brightness_at_x(p.x);
                     if self.brightness_pct != pct {
@@ -6076,7 +6615,7 @@ impl DockControlCenter {
                 if self.view == CcView::Tray {
                     self.update_tray_hover(None);
                 }
-                if !self.dragging_vol && !self.dragging_bright && self.hovered.take().is_some() {
+                if !self.dragging_vol && !self.dragging_bright && self.dragging_mixer.is_none() && self.hovered.take().is_some() {
                     self.dirty = true;
                     return (Some(LRESULT(0)), FlyoutAction::RequestFrame);
                 }
@@ -6085,6 +6624,19 @@ impl DockControlCenter {
             WM_LBUTTONDOWN => {
                 let p = to_dip(lp, self.scale());
                 match self.hit_test(p) {
+                    Some(FlyoutZone::MixerSlider(idx)) => {
+                        let snap = crate::services::system_pickers::snapshot();
+                        if let Some(sess) = snap.mixer.get(idx) {
+                            let v = self.mixer_volume_at_x(p.x);
+                            self.dragging_mixer = Some(sess.pid);
+                            unsafe {
+                                SetCapture(self.hwnd);
+                            }
+                            crate::services::system_pickers::set_app_mixer_volume_async(sess.pid, v, self.hwnd);
+                            self.dirty = true;
+                            return (Some(LRESULT(0)), FlyoutAction::RequestFrame);
+                        }
+                    }
                     Some(FlyoutZone::BrightnessSlider) => {
                         self.dragging_bright = true;
                         unsafe {
@@ -6119,6 +6671,15 @@ impl DockControlCenter {
             }
             WM_LBUTTONUP => {
                 let p = to_dip(lp, self.scale());
+                if let Some(pid) = self.dragging_mixer.take() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    let v = self.mixer_volume_at_x(p.x);
+                    crate::services::system_pickers::set_app_mixer_volume_async(pid, v, self.hwnd);
+                    self.dirty = true;
+                    return (Some(LRESULT(0)), FlyoutAction::RequestFrame);
+                }
                 if self.dragging_bright {
                     self.dragging_bright = false;
                     unsafe {
@@ -6208,6 +6769,14 @@ impl DockControlCenter {
                         });
                         FlyoutAction::None
                     }
+                    Some(FlyoutZone::TrayPrev) => {
+                        self.step_tray_page(-1);
+                        FlyoutAction::RequestFrame
+                    }
+                    Some(FlyoutZone::TrayNext) => {
+                        self.step_tray_page(1);
+                        FlyoutAction::RequestFrame
+                    }
                     Some(FlyoutZone::CalPrev) => {
                         self.step_calendar_month(-1);
                         FlyoutAction::RequestFrame
@@ -6239,6 +6808,11 @@ impl DockControlCenter {
                             self.dirty = true;
                             FlyoutAction::RequestFrame
                         }
+                        CcView::Mixer => {
+                            crate::services::system_pickers::refresh_app_mixer_async(self.hwnd);
+                            self.dirty = true;
+                            FlyoutAction::RequestFrame
+                        }
                         CcView::Battery => FlyoutAction::OpenSystemPage,
                         CcView::Calendar => {
                             let (y, m, _) = cc_today_ymd();
@@ -6250,6 +6824,7 @@ impl DockControlCenter {
                         CcView::Ai => FlyoutAction::OpenAiPage,
                         CcView::Tray => {
                             self.stop_tray_host();
+                            self.tray_page = 0;
                             self.tray_opened_at = std::time::Instant::now();
                             self.tray_hosted = crate::services::tray_host::start(self.hwnd);
                             self.dirty = true;
@@ -6271,7 +6846,14 @@ impl DockControlCenter {
                             self.set_view(CcView::Audio);
                             FlyoutAction::RequestFrame
                         }
-                        CcView::Audio => FlyoutAction::ToggleMute,
+                        CcView::Audio => {
+                            self.set_view(CcView::Mixer);
+                            FlyoutAction::RequestFrame
+                        }
+                        CcView::Mixer => {
+                            self.set_view(CcView::Audio);
+                            FlyoutAction::RequestFrame
+                        }
                         CcView::Battery => FlyoutAction::OpenSystemPage,
                         CcView::Calendar => {
                             self.set_view(CcView::Main);
@@ -6288,6 +6870,9 @@ impl DockControlCenter {
                         self.set_view(CcView::Bluetooth);
                         FlyoutAction::RequestFrame
                     }
+                    Some(FlyoutZone::MediaPrev) => FlyoutAction::Media(crate::commands::MediaCmd::Prev),
+                    Some(FlyoutZone::MediaPlay) => FlyoutAction::Media(crate::commands::MediaCmd::PlayPause),
+                    Some(FlyoutZone::MediaNext) => FlyoutAction::Media(crate::commands::MediaCmd::Next),
                     Some(FlyoutZone::TileFocus) => FlyoutAction::ToggleFocus,
                     Some(FlyoutZone::TileSnip) => FlyoutAction::OpenUri("ms-screenclip:"),
                     Some(FlyoutZone::BrightnessIcon) => {
@@ -6309,8 +6894,29 @@ impl DockControlCenter {
                     }
                     Some(FlyoutZone::VolumeIcon) => FlyoutAction::ToggleMute,
                     Some(FlyoutZone::VolumeSlider) => FlyoutAction::SetVolume(self.volume_at_x(p.x)),
+                    Some(FlyoutZone::VolumeMixer) => {
+                        self.set_view(CcView::Mixer);
+                        FlyoutAction::RequestFrame
+                    }
                     Some(FlyoutZone::VolumeOutput) => {
                         self.set_view(CcView::Audio);
+                        FlyoutAction::RequestFrame
+                    }
+                    Some(FlyoutZone::MixerMute(idx)) => {
+                        let snap = crate::services::system_pickers::snapshot();
+                        if let Some(sess) = snap.mixer.get(idx) {
+                            crate::services::system_pickers::toggle_app_mixer_mute_async(sess.pid, self.hwnd);
+                            self.dirty = true;
+                        }
+                        FlyoutAction::RequestFrame
+                    }
+                    Some(FlyoutZone::MixerSlider(idx)) => {
+                        let snap = crate::services::system_pickers::snapshot();
+                        if let Some(sess) = snap.mixer.get(idx) {
+                            let v = self.mixer_volume_at_x(p.x);
+                            crate::services::system_pickers::set_app_mixer_volume_async(sess.pid, v, self.hwnd);
+                            self.dirty = true;
+                        }
                         FlyoutAction::RequestFrame
                     }
                     Some(FlyoutZone::BatteryEnergyTile) | Some(FlyoutZone::BatterySysTile) | Some(FlyoutZone::FooterSystem) => {
@@ -6324,6 +6930,7 @@ impl DockControlCenter {
             WM_CAPTURECHANGED => {
                 self.dragging_vol = false;
                 self.dragging_bright = false;
+                self.dragging_mixer = None;
                 (Some(LRESULT(0)), FlyoutAction::None)
             }
             WM_RBUTTONUP => {
@@ -6358,7 +6965,7 @@ impl DockControlCenter {
             }
             WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
                 unsafe {
-                    let id = if self.hovered.is_some() || self.dragging_vol || self.dragging_bright {
+                    let id = if self.hovered.is_some() || self.dragging_vol || self.dragging_bright || self.dragging_mixer.is_some() {
                         IDC_HAND
                     } else {
                         IDC_ARROW
@@ -6377,9 +6984,7 @@ impl DockControlCenter {
         if !self.dirty && !self.glass_moving {
             return;
         }
-        let (x, y, w, h) = self.at;
         let scale = self.scale();
-        let card = self.card_dip();
         let look = self.look;
         let light = look.light;
         let tray = self.tray;
@@ -6394,17 +6999,25 @@ impl DockControlCenter {
         let tray_elapsed = self.tray_opened_at.elapsed().as_secs_f32();
         let tray_hot = self.tray_hot;
         let tray_icons: Vec<crate::services::tray_host::TrayIcon> = if view == CcView::Tray {
+            let count = crate::services::tray_host::with_icons(|icons| {
+                icons.map(|v| select_tray_icon_indices(v, true).len()).unwrap_or(0)
+            });
+            let (clamped_page, page_start, page_end) = cc_tray_page_range(count, self.tray_page);
+            self.tray_page = clamped_page;
+            self.sync_surface_bounds(count);
+            let (nx, ny, nw, nh) = self.at;
+            let ncard = Rect::new(0.0, 0.0, nw as f32 / scale, nh as f32 / scale);
             let mut shown = Vec::new();
             let list = crate::services::tray_host::with_icons(|icons| {
                 let Some(icons) = icons else { return Vec::new() };
                 let picked = select_tray_icon_indices(icons, true);
                 let mut out = Vec::with_capacity(picked.len());
-                for (cell, orig_idx) in picked.into_iter().enumerate() {
+                for (global, orig_idx) in picked.into_iter().enumerate() {
                     let ic = &mut icons[orig_idx];
-                    if cell < CC_TRAY_MAX {
-                        let cr = cc_tray_cell_rect(card, cell);
-                        let l = x + (cr.x * scale).round() as i32;
-                        let t = y + (cr.y * scale).round() as i32;
+                    if global >= page_start && global < page_end {
+                        let cr = cc_tray_cell_rect(ncard, global - page_start);
+                        let l = nx + (cr.x * scale).round() as i32;
+                        let t = ny + (cr.y * scale).round() as i32;
                         ic.place = RECT {
                             left: l,
                             top: t,
@@ -6422,6 +7035,10 @@ impl DockControlCenter {
         } else {
             Vec::new()
         };
+        let tray_page = self.tray_page;
+        let (x, y, w, h) = self.at;
+        let card = Rect::new(0.0, 0.0, w as f32 / scale, h as f32 / scale);
+        let corner_r = if view == CcView::Tray { TRAY_POPUP_R } else { FLYOUT_R };
         let Some(gfx) = self.gfx.as_mut() else { return };
         if !gfx.has_gpu() && shared.is_some() {
             gfx.set_shared_d3d(shared);
@@ -6437,7 +7054,7 @@ impl DockControlCenter {
             &mut self.glass_moving,
             gfx,
             body,
-            FLYOUT_R,
+            corner_r,
             look,
             now,
             dt,
@@ -6452,7 +7069,197 @@ impl DockControlCenter {
                 if let Some(gp) = glass_params.as_ref() {
                     c.glass(gp, card);
                 } else {
-                    crate::pill::shape::draw_body(c, body, FLYOUT_R, look.ground, Some(look.border));
+                    crate::pill::shape::draw_body(c, body, corner_r, look.ground, Some(look.border));
+                }
+
+                if view == CcView::Tray {
+                    let n = tray_icons.len();
+                    let hot_tip = tray_hot
+                        .and_then(|idx| tray_icons.get(idx))
+                        .and_then(|ic| {
+                            ic.tip
+                                .lines()
+                                .next()
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| (!ic.name.is_empty()).then(|| ic.name.clone()))
+                        });
+                    let hdr_title = hot_tip.unwrap_or_else(|| "Background Apps".to_string());
+                    let hdr_st = TextStyle {
+                        size: 10.5,
+                        ..TextStyle::caption().weight(Weight::Semibold).color(if tray_hot.is_some() { ink } else { sub })
+                    };
+                    c.text(
+                        &hdr_title,
+                        Rect::new(TRAY_POPUP_PAD + 2.0, 8.0, card.w - 2.0 * TRAY_POPUP_PAD - 24.0, 15.0),
+                        &hdr_st,
+                    );
+                    if n > 0 {
+                        let cnt_st = TextStyle {
+                            size: 10.0,
+                            ..TextStyle::caption().weight(Weight::Semibold).right().color(sub.with_alpha(0.75))
+                        };
+                        c.text(
+                            &format!("{n}"),
+                            Rect::new(card.w - TRAY_POPUP_PAD - 24.0, 8.0, 22.0, 15.0),
+                            &cnt_st,
+                        );
+                    }
+
+                    if n == 0 {
+                        let empty_r = Rect::new(TRAY_POPUP_PAD, TRAY_GRID_Y, card.w - 2.0 * TRAY_POPUP_PAD, 52.0);
+                        let msg = if !tray_hosted {
+                            "Tray unavailable"
+                        } else if tray_elapsed < 1.4 {
+                            "Loading tray…"
+                        } else {
+                            "No active icons"
+                        };
+                        let m_st = TextStyle {
+                            size: 11.0,
+                            ..TextStyle::caption().weight(Weight::Medium).center().color(sub)
+                        };
+                        c.text(msg, Rect::new(empty_r.x + 6.0, empty_r.y + 18.0, empty_r.w - 12.0, 16.0), &m_st);
+                    } else {
+                        let (page, start, end) = cc_tray_page_range(n, tray_page);
+                        for (local, ic) in tray_icons[start..end].iter().enumerate() {
+                            let global = start + local;
+                            let cr = cc_tray_cell_rect(card, local);
+                            let is_h = hovered == Some(FlyoutZone::TrayCell(global));
+                            if is_h {
+                                c.fill_rrect(
+                                    cr,
+                                    8.0,
+                                    if light { Color::black(0.08) } else { Color::white(0.14) },
+                                );
+                            }
+                            if let Some(img) = ic.image.as_ref() {
+                                let sz = if is_h { 22.0 } else { 20.0 };
+                                let ir = Rect::new(
+                                    (cr.x + (cr.w - sz) * 0.5).round(),
+                                    (cr.y + (cr.h - sz) * 0.5).round(),
+                                    sz,
+                                    sz,
+                                );
+                                if ic.hidden {
+                                    c.with_alpha(if is_h { 1.0 } else { 0.78 }, |c| {
+                                        c.image_hq(img, ir);
+                                    });
+                                    c.fill_circle(
+                                        Point::new(cr.right() - 5.5, cr.bottom() - 5.5),
+                                        1.8,
+                                        sub.with_alpha(0.65),
+                                    );
+                                } else {
+                                    c.image_hq(img, ir);
+                                }
+                            }
+                        }
+
+                        let pages = cc_tray_page_count(n);
+                        if pages > 1 {
+                            let (prev_r, lbl_r, next_r) = cc_tray_pager_rects(card);
+                            let can_prev = page > 0;
+                            let can_next = page + 1 < pages;
+                            let prev_h = can_prev && hovered == Some(FlyoutZone::TrayPrev);
+                            let next_h = can_next && hovered == Some(FlyoutZone::TrayNext);
+                            let btn_bg = |hov: bool, enabled: bool| {
+                                if hov {
+                                    accent
+                                } else if !enabled {
+                                    if light { Color::black(0.025) } else { Color::white(0.03) }
+                                } else if light {
+                                    Color::black(0.06)
+                                } else {
+                                    Color::white(0.08)
+                                }
+                            };
+                            c.fill_rrect(prev_r, 6.0, btn_bg(prev_h, can_prev));
+                            c.fill_rrect(next_r, 6.0, btn_bg(next_h, can_next));
+                            let arrow_col = |hov: bool, enabled: bool| {
+                                if hov {
+                                    Color::white(0.98)
+                                } else if enabled {
+                                    ink
+                                } else {
+                                    sub.with_alpha(0.35)
+                                }
+                            };
+                            let prev_st = TextStyle {
+                                size: 11.5,
+                                ..TextStyle::caption().weight(Weight::Semibold).center().color(arrow_col(prev_h, can_prev))
+                            };
+                            let next_st = TextStyle {
+                                size: 11.5,
+                                ..TextStyle::caption().weight(Weight::Semibold).center().color(arrow_col(next_h, can_next))
+                            };
+                            c.text("‹", Rect::new(prev_r.x, prev_r.y + 2.5, prev_r.w, prev_r.h - 4.0), &prev_st);
+                            c.text("›", Rect::new(next_r.x, next_r.y + 2.5, next_r.w, next_r.h - 4.0), &next_st);
+                            let pg_st = TextStyle {
+                                size: 10.0,
+                                ..TextStyle::caption().weight(Weight::Semibold).center().color(sub)
+                            };
+                            c.text(
+                                &format!("{} / {}", page + 1, pages),
+                                Rect::new(lbl_r.x, lbl_r.y + 4.0, lbl_r.w, 14.0),
+                                &pg_st,
+                            );
+                        }
+                    }
+
+                    // Hairline divider + Wizzly-style compact footer
+                    let (refresh_r, cc_r) = cc_tray_footer_rects(card);
+                    let div_y = refresh_r.y - 6.0;
+                    c.fill_rrect(
+                        Rect::new(TRAY_POPUP_PAD, div_y, card.w - 2.0 * TRAY_POPUP_PAD, 1.0),
+                        0.5,
+                        if light { Color::black(0.08) } else { Color::white(0.10) },
+                    );
+                    let ref_h = hovered == Some(FlyoutZone::SubAction1);
+                    if ref_h {
+                        c.fill_rrect(
+                            refresh_r,
+                            6.0,
+                            if light { Color::black(0.08) } else { Color::white(0.12) },
+                        );
+                    }
+                    let dots_st = TextStyle {
+                        size: 9.5,
+                        ..TextStyle::caption().weight(Weight::Bold).color(if ref_h { ink } else { sub.with_alpha(0.75) })
+                    };
+                    c.text("•••", Rect::new(refresh_r.x + 5.0, refresh_r.y + 5.0, 22.0, 14.0), &dots_st);
+                    let lbl_st = TextStyle {
+                        size: 10.5,
+                        ..TextStyle::caption().weight(Weight::Medium).color(if ref_h { ink } else { sub })
+                    };
+                    c.text(
+                        "Refresh",
+                        Rect::new(refresh_r.x + 26.0, refresh_r.y + 4.5, refresh_r.w - 28.0, 15.0),
+                        &lbl_st,
+                    );
+
+                    let cc_h = hovered == Some(FlyoutZone::SubAction2);
+                    c.fill_rrect(
+                        cc_r,
+                        7.0,
+                        if cc_h {
+                            accent
+                        } else if light {
+                            Color::black(0.06)
+                        } else {
+                            Color::white(0.09)
+                        },
+                    );
+                    let cc_ink = if cc_h { Color::white(1.0) } else { sub };
+                    // Two mini Control Center toggle sliders inside the 24x24 button
+                    let sx = cc_r.x + 6.0;
+                    let sw = cc_r.w - 12.0;
+                    c.fill_rrect(Rect::new(sx, cc_r.y + 8.5, sw, 1.6), 0.8, cc_ink);
+                    c.fill_circle(Point::new(sx + sw - 3.0, cc_r.y + 9.3), 2.2, cc_ink);
+                    c.fill_rrect(Rect::new(sx, cc_r.y + 14.5, sw, 1.6), 0.8, cc_ink);
+                    c.fill_circle(Point::new(sx + 3.0, cc_r.y + 15.3), 2.2, cc_ink);
+                    return;
                 }
 
                 let wifi_known = tray.wifi_connected.is_some();
@@ -6488,6 +7295,7 @@ impl DockControlCenter {
                         CcView::Wifi => "WI-FI NETWORKS",
                         CcView::Bluetooth => "BLUETOOTH DEVICES",
                         CcView::Audio => "SOUND OUTPUT",
+                        CcView::Mixer => "APP VOLUME MIXER",
                         CcView::Battery => "BATTERY & POWER",
                         CcView::Calendar => "CALENDAR",
                         CcView::Ai => "AI QUOTA & USAGE",
@@ -6675,6 +7483,101 @@ impl DockControlCenter {
                                     let b_col = if dev.is_default { Color::hex(0x34C759) } else if is_h { accent } else { sub };
                                     let b_st = TextStyle { size: 10.0, ..TextStyle::caption().weight(Weight::Semibold).right().color(b_col) };
                                     c.text(badge, Rect::new(rr.right() - 68.0, rr.y + 13.0, 58.0, 16.0), &b_st);
+                                }
+                            }
+                        }
+                        CcView::Mixer => {
+                            let snap = crate::services::system_pickers::snapshot();
+                            let start = self.picker_scroll.min(snap.mixer.len().saturating_sub(5));
+                            let status_line = if !snap.mixer_status.is_empty() {
+                                snap.mixer_status.clone()
+                            } else if snap.mixer_loading && snap.mixer.is_empty() {
+                                "Loading per-app audio sessions…".to_string()
+                            } else if snap.mixer.len() > 5 {
+                                format!(
+                                    "{} audio apps · Scroll for more ({}-{})",
+                                    snap.mixer.len(),
+                                    start + 1,
+                                    (start + 5).min(snap.mixer.len())
+                                )
+                            } else {
+                                "Drag an app slider or tap speaker to mute".to_string()
+                            };
+                            let st_style = TextStyle { size: 10.5, ..TextStyle::caption().color(sub) };
+                            c.text(&status_line, Rect::new(FLYOUT_PAD, 56.0, card.w - 2.0 * FLYOUT_PAD, 16.0), &st_style);
+
+                            if snap.mixer.is_empty() {
+                                let empty_r = Rect::new(FLYOUT_PAD, 82.0, card.w - 2.0 * FLYOUT_PAD, 96.0);
+                                c.fill_rrect(empty_r, 12.0, if light { Color::black(0.05) } else { Color::white(0.06) });
+                                let msg = if snap.mixer_loading {
+                                    "Scanning audio streams…"
+                                } else {
+                                    "No active app audio streams"
+                                };
+                                c.text(
+                                    msg,
+                                    Rect::new(empty_r.x + 12.0, empty_r.y + 38.0, empty_r.w - 24.0, 18.0),
+                                    &TextStyle::caption().center().color(sub),
+                                );
+                            } else {
+                                let n_st = TextStyle { size: 11.5, ..TextStyle::caption().weight(Weight::Semibold).color(ink) };
+                                for (row_i, sess) in snap.mixer.iter().skip(start).take(5).enumerate() {
+                                    let idx = start + row_i;
+                                    let rr = cc_mixer_row_rect(card, row_i);
+                                    let mute_h = hovered == Some(FlyoutZone::MixerMute(idx));
+                                    let sl_h = hovered == Some(FlyoutZone::MixerSlider(idx))
+                                        || self.dragging_mixer == Some(sess.pid);
+                                    let bg = if sl_h || mute_h {
+                                        accent.with_alpha(if light { 0.10 } else { 0.16 })
+                                    } else if light {
+                                        Color::black(0.04)
+                                    } else {
+                                        Color::white(0.06)
+                                    };
+                                    c.fill_rrect(rr, 10.0, bg);
+                                    if sess.active || sl_h || mute_h {
+                                        c.stroke_rrect(
+                                            rr,
+                                            10.0,
+                                            accent.with_alpha(if sess.active { 0.45 } else { 0.30 }),
+                                            1.0,
+                                        );
+                                    }
+                                    let mr = cc_mixer_mute_rect(rr);
+                                    if mute_h {
+                                        c.fill_rrect(mr, 7.0, accent.with_alpha(if light { 0.16 } else { 0.24 }));
+                                    }
+                                    let pct = (sess.volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+                                    let ic = if sess.muted || pct == 0 {
+                                        Icon::VolumeMute
+                                    } else if pct < 45 {
+                                        Icon::VolumeLow
+                                    } else {
+                                        Icon::Volume
+                                    };
+                                    let ic_col = if sess.muted {
+                                        Color::hex(0xFF453A)
+                                    } else if sess.active || mute_h {
+                                        accent
+                                    } else {
+                                        ink.with_alpha(0.78)
+                                    };
+                                    c.icon(ic, Rect::new(rr.x + 10.0, rr.y + 13.0, 15.0, 15.0), ic_col);
+                                    c.text(&sess.name, Rect::new(rr.x + 36.0, rr.y + 5.0, rr.w - 96.0, 15.0), &n_st);
+                                    let val_lbl = if sess.muted { "Muted".to_string() } else { format!("{pct}%") };
+                                    let v_col = if sess.muted { Color::hex(0xFF453A) } else { sub };
+                                    let v_st = TextStyle { size: 10.5, ..TextStyle::caption().weight(Weight::Semibold).right().color(v_col) };
+                                    c.text(&val_lbl, Rect::new(rr.right() - 58.0, rr.y + 5.0, 46.0, 15.0), &v_st);
+
+                                    let tr = cc_mixer_slider_rect(rr);
+                                    let tr_r = tr.h * 0.5;
+                                    c.fill_rrect(tr, tr_r, if light { Color::black(0.14) } else { Color::rgba(0.0, 0.0, 0.0, 0.38) });
+                                    let eff_frac = if sess.muted { 0.0 } else { sess.volume.clamp(0.0, 1.0) };
+                                    if eff_frac > 0.005 {
+                                        let fw = (tr.w * eff_frac).max(tr.h);
+                                        let bar_col = if sess.active { accent } else if light { accent.with_alpha(0.75) } else { Color::white(0.88) };
+                                        c.fill_rrect(Rect::new(tr.x, tr.y, fw.min(tr.w), tr.h), tr_r, bar_col);
+                                    }
                                 }
                             }
                         }
@@ -6905,105 +7808,7 @@ impl DockControlCenter {
                                 }
                             }
                         }
-                        CcView::Tray => {
-                            let n = tray_icons.len();
-                            let hot_tip = tray_hot
-                                .and_then(|idx| tray_icons.get(idx))
-                                .and_then(|ic| {
-                                    ic.tip
-                                        .lines()
-                                        .next()
-                                        .map(str::trim)
-                                        .filter(|t| !t.is_empty())
-                                        .map(str::to_string)
-                                        .or_else(|| (!ic.name.is_empty()).then(|| ic.name.clone()))
-                                });
-                            let hdr_title = hot_tip.unwrap_or_else(|| "System Tray · Background Apps".to_string());
-                            let hdr_st = TextStyle {
-                                size: 12.5,
-                                ..TextStyle::caption().weight(Weight::Semibold).color(ink)
-                            };
-                            c.text(
-                                &hdr_title,
-                                Rect::new(FLYOUT_PAD, 58.0, card.w - 2.0 * FLYOUT_PAD - 44.0, 18.0),
-                                &hdr_st,
-                            );
-                            if n > 0 {
-                                let cnt_st = TextStyle {
-                                    size: 11.5,
-                                    ..TextStyle::caption().weight(Weight::Bold).right().color(accent)
-                                };
-                                c.text(
-                                    &format!("{n}"),
-                                    Rect::new(card.w - FLYOUT_PAD - 40.0, 58.0, 40.0, 18.0),
-                                    &cnt_st,
-                                );
-                            }
-                            if n == 0 {
-                                let empty_r = Rect::new(FLYOUT_PAD, 92.0, card.w - 2.0 * FLYOUT_PAD, 140.0);
-                                c.fill_rrect(empty_r, 14.0, if light { Color::black(0.05) } else { Color::white(0.06) });
-                                let msg = if !tray_hosted {
-                                    "The notification area could not be hosted."
-                                } else if tray_elapsed < 1.4 {
-                                    "Loading background apps…"
-                                } else {
-                                    "Nothing running in the background."
-                                };
-                                let m_st = TextStyle {
-                                    size: 12.5,
-                                    ..TextStyle::caption().weight(Weight::Semibold).center().color(ink)
-                                };
-                                let s_st = TextStyle {
-                                    size: 11.0,
-                                    ..TextStyle::caption().center().color(sub)
-                                };
-                                c.text(msg, Rect::new(empty_r.x + 12.0, empty_r.y + 44.0, empty_r.w - 24.0, 20.0), &m_st);
-                                c.text(
-                                    "Left-click an icon to open, or right-click for its tray menu.",
-                                    Rect::new(empty_r.x + 16.0, empty_r.y + 68.0, empty_r.w - 32.0, 28.0),
-                                    &s_st,
-                                );
-                            } else {
-                                for (idx, ic) in tray_icons.iter().take(CC_TRAY_MAX).enumerate() {
-                                    let cr = cc_tray_cell_rect(card, idx);
-                                    let is_h = hovered == Some(FlyoutZone::TrayCell(idx));
-                                    let cell_bg = if is_h {
-                                        accent.with_alpha(if light { 0.18 } else { 0.28 })
-                                    } else if light {
-                                        Color::black(0.05)
-                                    } else {
-                                        Color::white(0.07)
-                                    };
-                                    let cell_rim = if is_h {
-                                        accent.with_alpha(0.55)
-                                    } else if light {
-                                        Color::black(0.08)
-                                    } else {
-                                        Color::white(0.09)
-                                    };
-                                    c.fill_rrect(cr, 11.0, cell_bg);
-                                    c.stroke_rrect(cr, 11.0, cell_rim, 1.0);
-                                    if let Some(img) = ic.image.as_ref() {
-                                        let sz = if is_h { 24.0 } else { 22.0 };
-                                        let ir = Rect::new(
-                                            (cr.x + (cr.w - sz) * 0.5).round(),
-                                            (cr.y + (cr.h - sz) * 0.5).round(),
-                                            sz,
-                                            sz,
-                                        );
-                                        if ic.hidden {
-                                            c.with_alpha(if is_h { 1.0 } else { 0.82 }, |c| {
-                                                c.image_hq(img, ir);
-                                            });
-                                            c.fill_circle(Point::new(cr.right() - 7.0, cr.y + 7.0), 2.3, sub.with_alpha(0.75));
-                                        } else {
-                                            c.image_hq(img, ir);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        CcView::Main => {}
+                        CcView::Tray | CcView::Main => {}
                     }
 
                     let actions = match view {
@@ -7017,7 +7822,11 @@ impl DockControlCenter {
                         ],
                         CcView::Audio => [
                             ("Refresh Audio Outputs", FlyoutZone::SubAction1),
-                            (if tray.muted { "Unmute Audio" } else { "Mute Audio" }, FlyoutZone::SubAction2),
+                            ("App Volume Mixer →", FlyoutZone::SubAction2),
+                        ],
+                        CcView::Mixer => [
+                            ("Refresh App Sessions", FlyoutZone::SubAction1),
+                            ("Sound Output Devices →", FlyoutZone::SubAction2),
                         ],
                         CcView::Battery => [("System Power & Telemetry →", FlyoutZone::SubAction1), ("Open System Monitor →", FlyoutZone::SubAction2)],
                         CcView::Calendar => [("Jump to Today", FlyoutZone::SubAction1), ("Back to Control Center", FlyoutZone::SubAction2)],
@@ -7048,7 +7857,9 @@ impl DockControlCenter {
                     return;
                 }
 
-                // 1. 2x2 Quick Tiles Grid (.cc-grid: Wi-Fi, Bluetooth, Focus Mode, Screen Snip)
+                // 1. Wizzly bento: connectivity stack (left) + mini tiles (right)
+                let card_bg = if light { Color::black(0.05) } else { Color::white(0.06) };
+                let card_rim = if light { Color::black(0.08) } else { Color::white(0.09) };
                 let bt_sub = if live.bt_name.is_empty() {
                     "Not connected".to_string()
                 } else if let Some(b) = live.bt_battery {
@@ -7057,136 +7868,125 @@ impl DockControlCenter {
                     live.bt_name.clone()
                 };
                 let bt_on = !live.bt_name.is_empty();
-                let tiles: [(FlyoutZone, Icon, &str, &str, Option<Color>); 4] = [
+                let bat_charging = !tray.has_battery || tray.charging || tray.on_ac;
+                let bat_sub = if tray.has_battery {
+                    format!("{}% · {}", tray.battery_pct, if bat_charging { "Charging" } else { "On battery" })
+                } else {
+                    "AC power".to_string()
+                };
+                let blue = Color::hex(0x2563EB);
+                let conn_rows: [(FlyoutZone, Icon, &str, String, Option<Color>); 3] = [
                     (
                         FlyoutZone::TileWifi,
                         if wifi_on { Icon::Wifi } else { Icon::WifiOff },
                         "Wi-Fi",
-                        wifi_sub,
-                        if wifi_on { Some(Color::hex(0x2563EB)) } else { None },
+                        wifi_sub.to_string(),
+                        if wifi_on { Some(blue) } else { None },
                     ),
+                    (FlyoutZone::TileBluetooth, Icon::Bluetooth, "Bluetooth", bt_sub, if bt_on { Some(blue) } else { None }),
                     (
-                        FlyoutZone::TileBluetooth,
-                        Icon::Bluetooth,
-                        "Bluetooth",
-                        &bt_sub,
-                        if bt_on { Some(Color::hex(0x2563EB)) } else { None },
-                    ),
-                    (
-                        FlyoutZone::TileFocus,
-                        Icon::Moon,
-                        "Focus Mode",
-                        if tray.focus_active { "Active" } else { "Off" },
-                        if tray.focus_active { Some(Color::hex(0xF5A524)) } else { None },
-                    ),
-                    (
-                        FlyoutZone::TileSnip,
-                        Icon::Area,
-                        "Screen Snip",
-                        "Win + Shift + S",
-                        None,
+                        FlyoutZone::SubBattery,
+                        if bat_charging { Icon::Bolt } else { Icon::Battery },
+                        "Battery",
+                        bat_sub,
+                        if bat_charging { Some(Color::hex(0x22C55E)) } else { None },
                     ),
                 ];
+                let cc = flyout_conn_card_rect(card);
+                c.fill_rrect(cc, 16.0, card_bg);
+                c.stroke_rrect(cc, 16.0, card_rim, 1.0);
+                for (i, (zone, icon, lbl, sub_txt, active_col)) in conn_rows.into_iter().enumerate() {
+                    let rr = flyout_conn_row_rect(card, i);
+                    if i > 0 {
+                        c.fill_rrect(Rect::new(rr.x + 14.0, rr.y, rr.w - 28.0, 1.0), 0.5, card_rim);
+                    }
+                    if hovered == Some(zone) {
+                        c.fill_rrect(rr.inset(4.0, 3.0), 12.0, if light { Color::black(0.06) } else { Color::white(0.08) });
+                    }
+                    let cir = Point::new(rr.x + 28.0, rr.y + rr.h * 0.5);
+                    let (cir_bg, ic_col) = match active_col {
+                        Some(ac) => (ac, Color::white(1.0)),
+                        None => (if light { Color::black(0.08) } else { Color::white(0.14) }, ink),
+                    };
+                    c.fill_circle(cir, 17.0, cir_bg);
+                    c.icon(icon, Rect::new(cir.x - 8.0, cir.y - 8.0, 16.0, 16.0), ic_col);
+                    let lbl_st = TextStyle { size: 12.0, ..TextStyle::caption().weight(Weight::Semibold).color(ink) };
+                    let sub_st = TextStyle { size: 10.0, ..TextStyle::caption().color(sub) };
+                    let tx = rr.x + 52.0;
+                    let tw = (rr.right() - tx - 8.0).max(24.0);
+                    c.text(lbl, Rect::new(tx, rr.y + rr.h * 0.5 - 16.0, tw, 15.0), &lbl_st);
+                    c.text(&sub_txt, Rect::new(tx, rr.y + rr.h * 0.5 + 1.0, tw, 14.0), &sub_st);
+                }
 
-                for (i, (zone, icon, lbl, sub_txt, active_col)) in tiles.into_iter().enumerate() {
-                    let tr = flyout_tile_rect(card, i);
+                // Now Playing card (.cc-bento-media)
+                let mc = flyout_media_card_rect(card);
+                c.fill_rrect(mc, 16.0, card_bg);
+                c.stroke_rrect(mc, 16.0, card_rim, 1.0);
+                let media = live.media.as_ref();
+                let art_r = Rect::new(mc.x + 10.0, mc.y + 10.0, 42.0, 42.0);
+                match media.and_then(|m| m.art.as_ref()) {
+                    Some(img) => c.image(img, art_r, 9.0),
+                    None => {
+                        c.fill_rrect(art_r, 9.0, if light { Color::black(0.08) } else { Color::white(0.12) });
+                        c.icon(Icon::Music, art_r.inset(11.0, 11.0), sub);
+                    }
+                }
+                let m_title = media.map_or("Not playing", |m| if m.title.is_empty() { "Unknown" } else { m.title.as_str() });
+                let m_artist = media.map_or("Nothing in Windows media", |m| m.artist.as_str());
+                let tx = art_r.right() + 8.0;
+                let tw = (mc.right() - tx - 8.0).max(20.0);
+                c.text(m_title, Rect::new(tx, mc.y + 12.0, tw, 15.0), &TextStyle { size: 11.5, ..TextStyle::caption().weight(Weight::Semibold).color(ink) });
+                c.text(m_artist, Rect::new(tx, mc.y + 29.0, tw, 14.0), &TextStyle { size: 10.0, ..TextStyle::caption().color(sub) });
+                let playing = media.is_some_and(|m| m.playing);
+                for (i, (zone, icon, enabled)) in [
+                    (FlyoutZone::MediaPrev, Icon::Prev, media.is_some_and(|m| m.can_prev)),
+                    (FlyoutZone::MediaPlay, if playing { Icon::Pause } else { Icon::Play }, media.is_some_and(|m| m.can_play_pause)),
+                    (FlyoutZone::MediaNext, Icon::Next, media.is_some_and(|m| m.can_next)),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let br = flyout_media_btn_rect(card, i);
+                    let ctr = Point::new(br.x + br.w * 0.5, br.y + br.h * 0.5);
+                    let is_h = enabled && hovered == Some(zone);
+                    let main = i == 1;
+                    let a = if enabled { 1.0 } else { 0.35 };
+                    let (bg, fg) = if main {
+                        (ink.with_alpha(if is_h { 1.0 } else { 0.92 }), if light { Color::white(1.0) } else { Color::black(1.0) })
+                    } else {
+                        (if is_h { accent.with_alpha(0.25) } else { Color::black(0.0) }, ink)
+                    };
+                    let r = if main { 15.0 } else { 13.0 };
+                    c.fill_circle(ctr, r, bg.with_alpha(bg.a * a));
+                    c.icon(icon, Rect::new(ctr.x - 7.0, ctr.y - 7.0, 14.0, 14.0), fg.with_alpha(fg.a * a));
+                }
+
+                let minis: [(FlyoutZone, Icon, &str, Option<Color>); 2] = [
+                    (FlyoutZone::TileFocus, Icon::Moon, "Focus", if tray.focus_active { Some(Color::hex(0xF5A524)) } else { None }),
+                    (FlyoutZone::TileSnip, Icon::Area, "Snip", None),
+                ];
+                for (i, (zone, icon, lbl, active_col)) in minis.into_iter().enumerate() {
+                    let mr = flyout_mini_rect(card, i);
                     let is_h = hovered == Some(zone);
-                    let tile_r = 14.0;
+                    let mini_r = 16.0;
                     if let Some(ac) = active_col {
-                        c.fill_rrect(tr.offset(0.0, 2.0), tile_r, ac.with_alpha(0.32));
-                        c.fill_rrect(tr, tile_r, ac.with_alpha(if is_h { 0.96 } else { 0.90 }));
-                        let t_segs = crate::pill::shape::segments(tr, tile_r);
-                        c.fill_path_fade(&t_segs, Color::white(1.0), tr.y, tr.y + tr.h * 0.55, 0.24, 0.0);
-                        c.stroke_rrect(tr, tile_r, Color::white(0.28), 1.0);
+                        c.fill_rrect(mr, mini_r, ac.with_alpha(if is_h { 0.96 } else { 0.90 }));
+                        c.stroke_rrect(mr, mini_r, Color::white(0.28), 1.0);
                     } else {
                         let bg = if is_h {
                             if light { Color::black(0.10) } else { Color::white(0.13) }
-                        } else if light {
-                            Color::black(0.05)
                         } else {
-                            Color::white(0.07)
+                            card_bg
                         };
-                        let b_rim = if light { Color::black(0.08) } else { Color::white(0.09) };
-                        c.fill_rrect(tr, tile_r, bg);
-                        c.stroke_rrect(tr, tile_r, b_rim, 1.0);
+                        c.fill_rrect(mr, mini_r, bg);
+                        c.stroke_rrect(mr, mini_r, card_rim, 1.0);
                     }
-
-                    // Circle icon badge (.cc-cir)
-                    let cir_c = Point::new(tr.x + 24.0, tr.y + tr.h * 0.5);
-                    let cir_bg = if active_col.is_some() {
-                        Color::white(0.20)
-                    } else if light {
-                        Color::black(0.08)
-                    } else {
-                        Color::white(0.14)
-                    };
-                    c.fill_circle(cir_c, 15.0, cir_bg);
-                    let ic_col = if active_col.is_some() { Color::white(1.0) } else { ink };
-                    c.icon(icon, Rect::new(cir_c.x - 7.5, cir_c.y - 7.5, 15.0, 15.0), ic_col);
-
-                    let lbl_col = if active_col.is_some() { Color::white(1.0) } else { ink };
-                    let sub_col = if active_col.is_some() { Color::white(0.82) } else { sub };
-                    let lbl_st = TextStyle { size: 12.0, ..TextStyle::caption().weight(Weight::Semibold).color(lbl_col) };
-                    let sub_st = TextStyle { size: 10.5, ..TextStyle::caption().color(sub_col) };
-                    let tx = tr.x + 48.0;
-                    let tw = (tr.right() - tx - 8.0).max(24.0);
-                    c.text(lbl, Rect::new(tx, tr.y + 9.0, tw, 15.0), &lbl_st);
-                    c.text(sub_txt, Rect::new(tx, tr.y + 25.0, tw, 14.0), &sub_st);
+                    let fg = if active_col.is_some() { Color::white(1.0) } else { ink };
+                    let mid = mr.x + mr.w * 0.5;
+                    c.icon(icon, Rect::new(mid - 10.0, mr.y + mr.h * 0.5 - 20.0, 20.0, 20.0), fg);
+                    let m_st = TextStyle { size: 11.0, ..TextStyle::caption().weight(Weight::Semibold).center().color(fg) };
+                    c.text(lbl, Rect::new(mr.x, mr.y + mr.h * 0.5 + 8.0, mr.w, 15.0), &m_st);
                 }
-
-                // 2. Available Networks Box (.cc-net-box)
-                let nb = flyout_net_box_rect(card);
-                let nb_hov = hovered == Some(FlyoutZone::NetworkBox);
-                let nb_bg = if light {
-                    Color::black(if nb_hov { 0.08 } else { 0.05 })
-                } else {
-                    Color::rgba(0.0, 0.0, 0.0, if nb_hov { 0.34 } else { 0.26 })
-                };
-                c.fill_rrect(nb, 14.0, nb_bg);
-                c.stroke_rrect(nb, 14.0, if light { Color::black(0.08) } else { Color::white(0.09) }, 1.0);
-
-                let hdr_st = TextStyle { size: 9.5, ..TextStyle::caption().weight(Weight::Semibold).color(sub.with_alpha(0.54)) };
-                let hdr_r_st = TextStyle { size: 9.5, ..TextStyle::caption().weight(Weight::Semibold).right().color(sub.with_alpha(0.54)) };
-                c.text("AVAILABLE NETWORKS", Rect::new(nb.x + 11.0, nb.y + 7.0, 150.0, 13.0), &hdr_st);
-                c.text(
-                    if wifi_on { "Wi-Fi" } else { "Offline" },
-                    Rect::new(nb.right() - 135.0, nb.y + 7.0, 124.0, 13.0),
-                    &hdr_r_st,
-                );
-
-                // Row 1: Connected primary network + green pill badge
-                let row1_st = TextStyle { size: 11.5, ..TextStyle::caption().weight(Weight::Semibold).color(ink) };
-                let row1_txt = if !wifi_known {
-                    "Checking Wi-Fi…".to_string()
-                } else if !wifi_on {
-                    "No active Wi-Fi".to_string()
-                } else if live.ssid.is_empty() {
-                    "✓ Connected".to_string()
-                } else {
-                    format!("✓ {}", live.ssid)
-                };
-                c.text(&row1_txt, Rect::new(nb.x + 11.0, nb.y + 26.0, 170.0, 16.0), &row1_st);
-                let badge = Rect::new(nb.right() - 78.0, nb.y + 25.0, 67.0, 17.0);
-                let green = Color::hex(0x4ADE80);
-                c.fill_rrect(badge, 8.5, green.with_alpha(if wifi_on { 0.16 } else { 0.08 }));
-                let b_st = TextStyle {
-                    size: 9.5,
-                    ..TextStyle::caption().weight(Weight::Semibold).center().color(if wifi_on { green } else { sub })
-                };
-                c.text(if !wifi_known { "Live" } else if wifi_on { "Connected" } else { "Settings" }, badge, &b_st);
-
-                // Row 2: live internet reachability (Windows connection profile)
-                let row2_st = TextStyle { size: 11.0, ..TextStyle::caption().color(sub) };
-                c.text("Internet", Rect::new(nb.x + 11.0, nb.y + 46.0, 150.0, 15.0), &row2_st);
-                let sec_st = TextStyle { size: 10.0, ..TextStyle::caption().right().color(sub.with_alpha(0.58)) };
-                let net_txt = match (wifi_known, wifi_on, live.internet) {
-                    (false, _, _) => "Checking…",
-                    (true, false, _) => "Offline",
-                    (true, true, Some(true)) => "Online",
-                    (true, true, Some(false)) => "No internet",
-                    (true, true, None) => "Checking…",
-                };
-                c.text(net_txt, Rect::new(nb.right() - 98.0, nb.y + 46.0, 87.0, 15.0), &sec_st);
 
                 // 3. Interactive Display Brightness Slider Card (.cc-bright-card)
                 let bc = flyout_brightness_card_rect(card);
@@ -7275,7 +8075,24 @@ impl DockControlCenter {
                     if light { Color::white(0.92) } else { Color::hex(0x0F172A).with_alpha(0.28) },
                 );
 
-                // Select Sound Output button next to the sound slider.
+                // Per-App Volume Mixer & Select Sound Output buttons next to the sound slider.
+                let mix_r = flyout_volume_mixer_rect(card);
+                let mix_h = hovered == Some(FlyoutZone::VolumeMixer);
+                let mix_bg = if mix_h {
+                    accent.with_alpha(if light { 0.18 } else { 0.28 })
+                } else if light {
+                    Color::black(0.08)
+                } else {
+                    Color::white(0.10)
+                };
+                c.fill_rrect(mix_r, mix_r.h * 0.5, mix_bg);
+                c.stroke_rrect(mix_r, mix_r.h * 0.5, if mix_h { accent.with_alpha(0.55) } else { card_rim }, 1.0);
+                let mix_st = TextStyle {
+                    size: 9.5,
+                    ..TextStyle::caption().weight(Weight::Semibold).center().color(if mix_h { accent } else { ink })
+                };
+                c.text("Mixer", Rect::new(mix_r.x, mix_r.y + 3.0, mix_r.w, 14.0), &mix_st);
+
                 let out_r = flyout_volume_output_rect(card);
                 let out_h = hovered == Some(FlyoutZone::VolumeOutput);
                 let out_bg = if out_h {
@@ -7293,49 +8110,22 @@ impl DockControlCenter {
                 };
                 c.text("Output", Rect::new(out_r.x, out_r.y + 3.0, out_r.w, 14.0), &out_st);
 
-                // 5. Sub-flyout Quick Pills (Wi-Fi, Battery, Calendar, AI, Tray ^)
-                let sub_pills = [
-                    (FlyoutZone::SubWifi, "Wi-Fi"),
-                    (FlyoutZone::SubBattery, "Battery"),
-                    (FlyoutZone::SubCalendar, "Calendar"),
-                    (FlyoutZone::SubAi, "AI"),
-                    (FlyoutZone::SubTray, "Tray ^"),
-                ];
-                for (idx, (z, lbl)) in sub_pills.into_iter().enumerate() {
-                    let pr = flyout_sub_pill_rect(card, idx);
-                    let is_h = hovered == Some(z);
-                    let p_bg = if is_h {
-                        accent.with_alpha(if light { 0.18 } else { 0.26 })
-                    } else if light {
-                        Color::black(0.05)
-                    } else {
-                        Color::white(0.07)
-                    };
-                    c.fill_rrect(pr, 8.0, p_bg);
-                    c.stroke_rrect(pr, 8.0, if is_h { accent.with_alpha(0.50) } else { card_rim }, 1.0);
-                    let p_st = TextStyle {
-                        size: 10.5,
-                        ..TextStyle::caption().weight(Weight::Semibold).center().color(if is_h { accent } else { ink })
-                    };
-                    c.text(lbl, Rect::new(pr.x, pr.y + 5.0, pr.w, 15.0), &p_st);
-                }
-
-                // 6. Footer Status Bar (.cc-foot: battery charging status + System page link)
+                // 5. Footer: Calendar / AI / background apps links (left) + System page (right)
                 let ft = flyout_footer_rect(card);
-                let bat_txt = if tray.has_battery {
-                    let mode = if tray.charging || tray.on_ac { "AC Charging" } else { "Battery" };
-                    format!("⚡ {}% {mode}", tray.battery_pct)
-                } else {
-                    "⚡ AC Power Connected".to_string()
-                };
-                let bat_h = hovered == Some(FlyoutZone::FooterBattery);
-                let ft_l_st = TextStyle {
-                    size: 11.0,
-                    ..TextStyle::caption()
-                        .weight(Weight::Semibold)
-                        .color(if bat_h { ink } else { Color::hex(0x4ADE80) })
-                };
-                c.text(&bat_txt, Rect::new(ft.x, ft.y + 2.0, ft.w * 0.68, ft.h), &ft_l_st);
+                for (i, (zone, lbl)) in [(FlyoutZone::SubCalendar, "Calendar"), (FlyoutZone::SubAi, "AI"), (FlyoutZone::SubTray, "Background apps ›")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let fr = flyout_footer_link_rect(card, i);
+                    let h = hovered == Some(zone);
+                    let st = TextStyle {
+                        size: 11.0,
+                        ..TextStyle::caption()
+                            .weight(if h { Weight::Semibold } else { Weight::Medium })
+                            .color(if h { accent } else { sub })
+                    };
+                    c.text(lbl, Rect::new(fr.x, fr.y + 3.0, fr.w, fr.h), &st);
+                }
 
                 let sys_hov = hovered == Some(FlyoutZone::FooterSystem);
                 let ft_r_st = TextStyle {
@@ -7345,7 +8135,7 @@ impl DockControlCenter {
                         .right()
                         .color(if sys_hov { ink } else { sub })
                 };
-                c.text("System →", Rect::new(ft.right() - 96.0, ft.y + 2.0, 96.0, ft.h), &ft_r_st);
+                c.text("System →", Rect::new(ft.right() - 96.0, ft.y + 3.0, 96.0, ft.h), &ft_r_st);
             });
             let _ = gfx.end();
         }
@@ -7547,30 +8337,30 @@ mod tests {
         let gp_dark = dock_glass_params(shelf, SHELF_R, &look::GLASS_DARK, 1.25);
         assert!(gp_dark.shoulder < 0.0, "dock glass must use floating capsule SDF (shoulder < 0)");
         assert_eq!(gp_dark.light_mix, 0.0);
-        assert_eq!(gp_dark.ground_dark, look::GLASS_DARK.ground);
-        assert_eq!(gp_dark.rim, 0.80);
-        assert_eq!(gp_dark.glow, 0.09);
+        assert_eq!(gp_dark.ground_dark, Color::hex(0x16181E));
+        assert_eq!(gp_dark.rim, 0.88);
+        assert_eq!(gp_dark.glow, 0.10);
         assert_eq!(gp_dark.light_dir, (-0.6, -0.8));
 
         let gp_halo = dock_glass_params(shelf, SHELF_R, &look::HALO, 1.0);
         assert_eq!(gp_halo.light_mix, 1.0);
-        assert_eq!(gp_halo.ground_light, look::HALO.ground);
-        assert!((gp_halo.rim - 0.95).abs() < 1e-4);
+        assert_eq!(gp_halo.ground_light, Color::hex(0xF8FAFD));
+        assert!((gp_halo.rim - 0.98).abs() < 1e-4);
 
         // Phase E: Glass Material variations and badge modes
         let gp_smoked = dock_glass_params_with_material(shelf, SHELF_R, &look::GLASS_DARK, 1.0, DockGlassMaterial::SmokedDark);
-        assert_eq!(gp_smoked.tint_dark, 0.62);
-        assert_eq!(gp_smoked.ground_dark, Color::hex(0x05070A));
-        assert_eq!(gp_smoked.rim, 0.92);
+        assert_eq!(gp_smoked.tint_dark, 0.68);
+        assert_eq!(gp_smoked.ground_dark, Color::hex(0x0E1016));
+        assert_eq!(gp_smoked.rim, 0.94);
 
         let gp_crystal = dock_glass_params_with_material(shelf, SHELF_R, &look::GLASS_LIGHT, 1.0, DockGlassMaterial::CrystalLight);
-        assert_eq!(gp_crystal.tint_light, 0.24);
-        assert_eq!(gp_crystal.ground_light, Color::hex(0xF8FAFC));
-        assert_eq!(gp_crystal.dispersion, 0.055);
+        assert_eq!(gp_crystal.tint_light, 0.26);
+        assert_eq!(gp_crystal.ground_light, Color::hex(0xFCFDFF));
+        assert_eq!(gp_crystal.dispersion, 0.052);
 
         let gp_matte = dock_glass_params_with_material(shelf, SHELF_R, &look::GLASS_DARK, 1.0, DockGlassMaterial::FrostedMatte);
-        assert_eq!(gp_matte.glow, 0.06);
-        assert_eq!(gp_matte.saturation, 1.20);
+        assert_eq!(gp_matte.glow, 0.08);
+        assert_eq!(gp_matte.saturation, 1.22);
 
         // Phase 3: live screen-copy GlassParams from Glass::frame must be preserved across dock materials.
         let mut live_base = gp_dark;
@@ -7649,7 +8439,8 @@ mod tests {
     fn launchpad_slot_badges_and_progress_ring_geometry() {
         assert_eq!(ANCHOR_SLOTS[0].label, "Launchpad & Search");
         assert!(ANCHOR_SLOTS[0].action == SlotAction::Launchpad);
-        assert!(ANCHOR_SLOTS.len() == 1);
+        assert_eq!(ANCHOR_SLOTS[1].action, SlotAction::Spaces);
+        assert!(ANCHOR_SLOTS.len() == 2);
 
         assert!(is_browser_key("chrome"));
         assert!(is_browser_key("MSEdge"));
@@ -7711,27 +8502,27 @@ mod tests {
         assert!(fy + fh < anchor.y as i32);
 
         let card = Rect::new(0.0, 0.0, FLYOUT_W, FLYOUT_H);
-        let t0 = flyout_tile_rect(card, 0);
-        let t1 = flyout_tile_rect(card, 1);
-        let t2 = flyout_tile_rect(card, 2);
-        let t3 = flyout_tile_rect(card, 3);
-        assert!(t1.x > t0.right() && t2.y > t0.bottom() && t3.x == t1.x && t3.y == t2.y);
-
-        let nb = flyout_net_box_rect(card);
+        let _r0 = flyout_conn_row_rect(card, 0);
+        let _r2 = flyout_conn_row_rect(card, 2);
+        let cb = flyout_conn_card_rect(card);
+        let m0 = flyout_mini_rect(card, 0);
+        let m1 = flyout_mini_rect(card, 1);
+        let mc = flyout_media_card_rect(card);
+        let b0 = flyout_media_btn_rect(card, 0);
+        let b2 = flyout_media_btn_rect(card, 2);
+        assert!(mc.x >= cb.right() && mc.bottom() <= m0.y && b0.x >= mc.x && b2.right() <= mc.right() && b2.bottom() <= mc.bottom());
+        assert!(m0.x >= cb.right() && m1.x > m0.right() && m1.right() <= card.w - FLYOUT_PAD + 0.5);
+        assert!(m0.bottom() <= cb.bottom() + 0.5);
         let bc = flyout_brightness_card_rect(card);
         let bt = flyout_brightness_track_rect(card);
         let sc = flyout_slider_card_rect(card);
         let tr = flyout_slider_track_rect(card);
-        let p0 = flyout_sub_pill_rect(card, 0);
-        let p3 = flyout_sub_pill_rect(card, 3);
         let ft = flyout_footer_rect(card);
-        assert!(nb.y > t2.bottom());
-        assert!(bc.y > nb.bottom());
+        assert!(bc.y > cb.bottom());
         assert!(bt.x > bc.x && bt.right() < bc.right());
         assert!(sc.y > bc.bottom());
         assert!(tr.x > sc.x && tr.right() < sc.right());
-        assert!(p0.y > sc.bottom() && p3.right() <= card.w - FLYOUT_PAD + 0.5);
-        assert!(ft.y > p0.bottom() && ft.bottom() <= card.h);
+        assert!(ft.y > sc.bottom() && ft.bottom() <= card.h);
 
         // Calendar month stepping wraps December -> January and January -> December cleanly.
         assert_eq!(cc_days_in_month(2024, 2), 29);
@@ -7908,14 +8699,28 @@ mod tests {
         assert!(on_notify_slice(&mut icons, &buf, false));
         assert!(icons.is_empty());
 
-        // Verify 5x4 tray grid cells fit cleanly inside Control Center flyout card.
-        let card = Rect::new(0.0, 0.0, FLYOUT_W, FLYOUT_H);
+        // Verify compact Wizzly-style 4x5 tray grid cells fit cleanly inside tray popover card.
+        let card = Rect::new(0.0, 0.0, TRAY_POPUP_W, cc_tray_popup_height(CC_TRAY_MAX));
         let c0 = cc_tray_cell_rect(card, 0);
-        let c4 = cc_tray_cell_rect(card, 4);
+        let c3 = cc_tray_cell_rect(card, 3);
         let c19 = cc_tray_cell_rect(card, 19);
-        assert!(c4.right() <= card.w - FLYOUT_PAD + 0.5);
-        assert!(c19.bottom() <= cc_sub_action_rect(card, 0).y);
-        assert!(c0.w >= 48.0 && c0.h >= 40.0);
+        assert!(c3.right() <= card.w - TRAY_POPUP_PAD + 0.5);
+        assert!(c19.bottom() <= cc_tray_footer_rects(card).0.y - 6.0);
+        assert!(c0.w >= 30.0 && c0.h >= 30.0);
+
+        // Verify pagination slicing and pager bar fit cleanly when icon_count > CC_TRAY_MAX.
+        assert_eq!(cc_tray_page_count(0), 1);
+        assert_eq!(cc_tray_page_count(20), 1);
+        assert_eq!(cc_tray_page_count(21), 2);
+        assert_eq!(cc_tray_page_count(45), 3);
+        assert_eq!(cc_tray_page_range(45, 0), (0, 0, 20));
+        assert_eq!(cc_tray_page_range(45, 1), (1, 20, 40));
+        assert_eq!(cc_tray_page_range(45, 2), (2, 40, 45));
+        assert_eq!(cc_tray_page_range(45, 9), (2, 40, 45)); // clamped
+        let card2 = Rect::new(0.0, 0.0, TRAY_POPUP_W, cc_tray_popup_height(25));
+        let (prev_r, _, next_r) = cc_tray_pager_rects(card2);
+        assert!(prev_r.y >= cc_tray_cell_rect(card2, 19).bottom() + 2.0);
+        assert!(next_r.bottom() <= cc_tray_footer_rects(card2).0.y - 6.0);
     }
 
     #[test]
@@ -8014,7 +8819,8 @@ mod tests {
         assert!(!flyout_bounds.contains(pt_outside));
 
         // Phase 6: Verify authentic anchor slot mapping & trash slot styling.
-        assert_eq!(ANCHOR_SLOTS.len(), 1);
+        assert_eq!(ANCHOR_SLOTS.len(), 2);
         assert_eq!(ANCHOR_SLOTS[0].action, SlotAction::Launchpad);
+        assert_eq!(ANCHOR_SLOTS[1].action, SlotAction::Spaces);
     }
 }

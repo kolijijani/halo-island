@@ -9,9 +9,12 @@ pub mod audio;
 pub mod backdrop;
 pub mod bluetooth;
 pub mod clipboard;
+pub mod cleaner;
 pub mod dock_apps;
 #[cfg(windows)]
 pub mod tray_host;
+pub mod email;
+pub mod translate;
 pub mod frames;
 pub mod fullscreen;
 pub mod cities;

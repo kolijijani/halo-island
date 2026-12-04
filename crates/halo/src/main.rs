@@ -48,6 +48,8 @@ mod gfx;
 #[cfg(windows)]
 mod glass;
 #[cfg(any(windows, target_os = "macos"))]
+mod greeting;
+#[cfg(any(windows, target_os = "macos"))]
 mod icons;
 #[cfg(any(windows, target_os = "macos"))]
 mod island;

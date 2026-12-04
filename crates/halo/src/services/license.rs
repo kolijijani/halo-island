@@ -29,10 +29,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+#[allow(dead_code)]
 static CONFLICT_PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Show a non-blocking prompt when another PC is actively using this license.
 /// Replies via `AppEvent::LicenseConflictChoice`. Zero work once dismissed.
+#[allow(dead_code)]
 pub fn prompt_conflict(active_device: String, code: Option<String>, sink: EventSink) {
     if CONFLICT_PROMPT_OPEN.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;

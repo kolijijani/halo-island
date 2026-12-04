@@ -226,13 +226,16 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
     };
     ui.c.text(&label, Rect::new(rc.x - 48.0, rc.y + 6.0, 96.0, 16.0), &TextStyle::footnote().color(label_color).center());
 
-    // ---- Controls column, centred on the ring.
+    // ---- Controls column, centred on the ring, + right-hand TODAY bento card.
     let x0 = rc.x + RING_R + RING_W / 2.0 + COLUMN_GAP;
-    let col_w = (area.right() - x0).max(0.0);
-    let col_h = CHIP_H + ROW_GAP + BUTTON_H + ROW_GAP + STATS_H;
+    let card_w = 132.0;
+    let card_gap = 12.0;
+    let col_w = (area.right() - x0 - card_w - card_gap).max(160.0);
+    let nudge_h = 24.0;
+    let col_h = CHIP_H + ROW_GAP + BUTTON_H + 8.0 + nudge_h;
     let chips_y = (rc.y - col_h / 2.0).round();
     let buttons_y = chips_y + CHIP_H + ROW_GAP;
-    let stats_y = buttons_y + BUTTON_H + ROW_GAP;
+    let nudge_y = buttons_y + BUTTON_H + 8.0;
 
     if active {
         // Switching is only possible while idle, so a running session shows
@@ -281,7 +284,20 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
         let _ = st.pomodoro.skip(now);
     }
 
-    draw_stats(ui, st, Rect::new(x0, stats_y, col_w, STATS_H), e);
+    // Quick -5m / +5m nudge row.
+    let nudge_w = 54.0;
+    let minus_r = Rect::new(x0, nudge_y, nudge_w, nudge_h);
+    let plus_r = Rect::new(minus_r.right() + 6.0, nudge_y, nudge_w, nudge_h);
+    if ui.pill(wid("focus.nudge.minus"), minus_r, "-5m", None, PillStyle::Neutral).clicked {
+        st.pomodoro.nudge(-300.0, now);
+    }
+    if ui.pill(wid("focus.nudge.plus"), plus_r, "+5m", None, PillStyle::Neutral).clicked {
+        st.pomodoro.nudge(300.0, now);
+    }
+
+    // Right panel: TODAY bento stats card.
+    let card_r = Rect::new(area.right() - card_w, area.y + 8.0, card_w, HEIGHT - 16.0);
+    draw_stats_card(ui, st, card_r, e);
 }
 
 /// Wall-clock time when the running phase ends ("13:20" / "1:20 PM"). The
@@ -374,13 +390,39 @@ fn draw_segments(ui: &mut Ui, st: &mut AppState, x0: f32, y: f32, e: Entrance) {
     }
 }
 
-/// Cycle dots and "N focus sessions today".
-fn draw_stats(ui: &mut Ui, st: &AppState, r: Rect, e: Entrance) {
-    let cy = r.center().y;
-    let mut x = r.x + 1.0;
-    let every = st.pomodoro.cfg.long_every;
-    if (1..=12).contains(&every) {
+/// Right-hand TODAY bento card: total focus minutes, cycle count, and cycle bars.
+fn draw_stats_card(ui: &mut Ui, st: &AppState, r: Rect, e: Entrance) {
+    rise(ui, e.pop(0.16), |ui| {
+        ui.c.fill_rrect(r, 12.0, palette::SURFACE);
+        ui.c.stroke_rrect(r, 12.0, palette::BORDER, 1.0);
+
+        let pad = 12.0;
+        let inner_w = (r.w - 2.0 * pad).max(0.0);
+        ui.c.text(
+            "TODAY",
+            Rect::new(r.x + pad, r.y + 10.0, inner_w, 12.0),
+            &TextStyle::caption().weight(Weight::Semibold).color(palette::TEXT_FAINT),
+        );
+
+        let n = st.store.focus_sessions.get(&st.day_key()).copied().unwrap_or(0);
+        let total_min = n.saturating_mul(st.settings.pomodoro.focus_min);
+        ui.c.text(
+            &format!("{total_min}m"),
+            Rect::new(r.x + pad, r.y + 26.0, inner_w, 28.0),
+            &TextStyle::new(22.0).weight(Weight::Semibold).tabular().color(palette::TEXT),
+        );
+
+        let every = st.pomodoro.cfg.long_every.clamp(1, 12);
         let done = st.pomodoro.cycle_done.min(every);
+        ui.c.text(
+            &format!("{done} / {every} cycle"),
+            Rect::new(r.x + pad, r.y + 58.0, inner_w, 16.0),
+            &TextStyle::footnote().color(palette::TEXT_DIM),
+        );
+
+        let bar_y = r.bottom() - 16.0;
+        let gap = 4.0;
+        let bar_w = ((inner_w - gap * (every as f32 - 1.0)) / every as f32).max(4.0);
         let in_progress = st.pomodoro.phase == Phase::Focus && st.pomodoro.is_active();
         for i in 0..every {
             let c = if i < done {
@@ -390,21 +432,10 @@ fn draw_stats(ui: &mut Ui, st: &AppState, r: Rect, e: Entrance) {
             } else {
                 palette::TRACK
             };
-            let k = e.pop(0.25 + 0.05 * i as f32);
-            if k > 0.0 {
-                ui.c.fill_circle(Point::new(x + 3.5, cy), 3.5 * k, c);
-            }
-            x += 12.0;
+            let bx = r.x + pad + i as f32 * (bar_w + gap);
+            ui.c.fill_rrect(Rect::new(bx, bar_y, bar_w, 4.0), 2.0, c);
         }
-        x += 6.0;
-    }
-    let n = st.store.focus_sessions.get(&st.day_key()).copied().unwrap_or(0);
-    let text = match n {
-        0 => "No focus sessions yet today".to_string(),
-        1 => "1 focus session today".to_string(),
-        n => format!("{n} focus sessions today"),
-    };
-    ui.c.text(&text, Rect::new(x, r.y, (r.right() - x).max(0.0), r.h), &TextStyle::footnote().color(palette::TEXT_DIM));
+    });
 }
 
 /// A Regular capsule drawn inert (same layout as [`Ui::pill`], no hit registered).
