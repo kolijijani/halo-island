@@ -62,6 +62,7 @@ VIAddVersionKey "LegalCopyright" "Copyright (C) 2026"
     ${Loop}
   ${EndIf}
   nsExec::Exec '"$SYSDIR\taskkill.exe" /IM halo.exe /F'
+  Pop $0
   StrCpy $1 0
   ${DoWhile} ${FileExists} "$INSTDIR\halo.exe"
     ClearErrors
@@ -143,7 +144,8 @@ Function .onInstSuccess
     ClearErrors
     ${GetOptions} $R0 "/reopen" $R1
     ${IfNot} ${Errors}
-      Exec '"$INSTDIR\halo.exe"'
+      SetOutPath "$INSTDIR"
+      ExecShell "" "$INSTDIR\halo.exe"
     ${EndIf}
   ${EndIf}
 FunctionEnd
