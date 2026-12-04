@@ -281,6 +281,7 @@ fn run(selftest_dir: Option<String>) -> Result<i32> {
         }
     }
     let code = APP.with(|c| c.borrow_mut().take().map(|mut a| a.shutdown()).unwrap_or(0));
+    crate::gfx::release_thread_factory();
     Ok(code)
 }
 
@@ -4583,7 +4584,10 @@ impl App {
                 self.try_add_tray();
             }
             TIMER_WATER => self.water_due(),
-            TIMER_EYE_GAZE => self.sample_eye_gaze(),
+            TIMER_EYE_GAZE => {
+                self.sample_eye_gaze();
+                return;
+            }
             TIMER_WIDGET_NET => {
                 if !self.locked && !self.display_off && !self.st.power.saver {
                     if let Some(w) = self.dock_widgets.as_mut() {
@@ -4600,6 +4604,7 @@ impl App {
                 } else {
                     self.sync_widget_net_timer();
                 }
+                return;
             }
             TIMER_WIDGET_SEC => {
                 if !self.locked && !self.display_off && !self.st.power.saver {
@@ -4616,6 +4621,7 @@ impl App {
                 } else {
                     self.sync_widget_sec_timer();
                 }
+                return;
             }
             TIMER_DOCK_PREVIEW_OPEN => {
                 unsafe {

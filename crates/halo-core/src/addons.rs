@@ -21,7 +21,7 @@ pub const RELEASES: &str = "https://github.com/kolijijani/halo-island/releases/d
 /// comes from this commit instead, checked against the same size and SHA-256,
 /// so the source changes and the bytes can't.
 /// ponytail: the mirror goes once every add-on's pre-release is published.
-pub const MIRROR: &str = "https://raw.githubusercontent.com/kolijijani/halo-island/47aff8d62e5b52d396409b74d7df9b2195957ab3";
+pub const MIRROR: &str = "https://raw.githubusercontent.com/kolijijani/halo-island/51cd1363c5f764ce964422616089431aaba8f2c2";
 
 /// Each mirrored file: its release tag and name, and its path in the repository.
 const MIRRORED: [(&str, &str, &str); 6] = [

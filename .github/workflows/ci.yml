@@ -18,7 +18,7 @@ concurrency:
 
 env:
   # Keep in sync with Cargo.toml's workspace version, installer/halo.nsi and installer/halo.iss.
-  HALO_VERSION: "0.3.1"
+  HALO_VERSION: "0.3.2"
 
 jobs:
   core:
@@ -221,7 +221,7 @@ jobs:
         run: |
           $dir = New-Item -ItemType Directory -Force -Path addon-home
           $env:HALO_HOME = $dir.FullName
-          $files = Join-Path $dir.FullName "cache\addons\sholat\addon-sholat-3"
+          $files = Join-Path $dir.FullName "cache\addons\sholat\addon-sholat-4"
           $log = Join-Path $dir.FullName "cache\halo.log"
           function Run-Halo($on, $pattern) {
             "{`"addons`":{`"sholat`":$on}}" | Set-Content (Join-Path $env:HALO_HOME "settings.json")

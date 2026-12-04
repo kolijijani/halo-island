@@ -936,6 +936,14 @@ unsafe fn shared_thread_d2d_factory() -> Result<ID2D1Factory> {
     })
 }
 
+/// Drop the thread-local `ID2D1Factory` before `OleUninitialize` / `ExitProcess`
+/// so COM teardown never runs inside a Windows `LdrShutdownProcess` TLS callback.
+pub fn release_thread_factory() {
+    THREAD_D2D_FACTORY.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
 impl Drop for Gfx {
     fn drop(&mut self) {
         // Deterministically release all GPU-bound D2D effects, bitmaps, layers, shadows,

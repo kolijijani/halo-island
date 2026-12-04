@@ -12,7 +12,7 @@ Target amd64-unicode
 SetCompressor /SOLID lzma
 
 !define APPNAME "Halo Island"
-!define VERSION "0.3.1"
+!define VERSION "0.3.2"
 !define PUBLISHER "kolijijani"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Halo"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
@@ -31,7 +31,7 @@ InstallDir "$LOCALAPPDATA\Programs\Halo"
 InstallDirRegKey HKCU "Software\Halo" "InstallDir"
 BrandingText "${APPNAME} ${VERSION}"
 
-VIProductVersion "0.3.1.0"
+VIProductVersion "0.3.2.0"
 VIAddVersionKey "ProductName" "${APPNAME}"
 VIAddVersionKey "CompanyName" "${PUBLISHER}"
 VIAddVersionKey "FileDescription" "Halo Island installer"
@@ -62,7 +62,19 @@ VIAddVersionKey "LegalCopyright" "Copyright (C) 2026"
     ${Loop}
   ${EndIf}
   nsExec::Exec '"$SYSDIR\taskkill.exe" /IM halo.exe /F'
-  Sleep 200
+  StrCpy $1 0
+  ${DoWhile} ${FileExists} "$INSTDIR\halo.exe"
+    ClearErrors
+    Delete "$INSTDIR\halo.exe"
+    ${IfNot} ${Errors}
+      ${Break}
+    ${EndIf}
+    ${If} $1 >= 30
+      ${Break}
+    ${EndIf}
+    Sleep 100
+    IntOp $1 $1 + 1
+  ${Loop}
 !macroend
 !define MUI_ICON "../crates/halo/res/halo.ico"
 !define MUI_UNICON "../crates/halo/res/halo.ico"

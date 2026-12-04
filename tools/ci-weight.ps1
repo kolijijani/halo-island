@@ -166,10 +166,9 @@ $log = Join-Path $env:HALO_HOME "cache\halo.log"
 $p = Start-Process -FilePath $Exe -PassThru
 try {
     if (-not (WaitFor $log "renderer:" 30)) { Write-Host "::warning title=Weight check::Halo logged no renderer line within 30 s" }
-    # The default mascot dozes at 8 s and animates for 0.6 s (mascot.rs).
-    # Sample rest after that transition, not as it starts; the 20 s sleep
-    # wake remains inside the unchanged 15 s sample.
-    Start-Sleep -Seconds 10
+    # Startup greeting (3.3 s) + morph, then the default mascot dozes 8 s
+    # later for 0.6 s (mascot.rs). Sample rest after those transitions.
+    Start-Sleep -Seconds 14
     $result.rest = Read-Weight $p $Seconds
 
     $ready = Join-Path $Out "music-ready.txt"

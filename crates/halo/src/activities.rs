@@ -560,7 +560,7 @@ pub fn idle_eyes_shown(st: &AppState) -> bool {
         return false;
     }
     if mascot_shows(st) {
-        return true;
+        return matches!(st.mascot.pose(st.now), halo_core::mascot::Pose::Open { .. });
     }
     matches!(st.settings.idle_style, IdleStyle::Eyes)
         || (face::on(st.settings.notch_theme) && matches!(st.settings.idle_style, IdleStyle::Clock | IdleStyle::Status))
