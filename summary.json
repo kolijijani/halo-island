@@ -1,29 +1,41 @@
 {
   "repo": "kolijijani/halo-island",
-  "checked_at": "2026-12-04T11:19:13Z",
+  "checked_at": "2026-12-04T19:55:24Z",
   "since": "2026-11-14",
-  "downloads": 74,
-  "github_count": 74,
+  "downloads": 81,
+  "github_count": 81,
   "ci_count": 0,
-  "last_7_days": 28,
+  "last_7_days": 35,
   "latest": {
-    "release": "v0.3.1",
-    "downloads": 19
+    "release": "v0.3.2",
+    "downloads": 6
   },
   "stars": 0,
   "forks": 0,
   "watchers": 0,
   "releases": [
     {
+      "release": "v0.3.2",
+      "published": "2026-12-04T14:42:14Z",
+      "downloads": 6,
+      "github_count": 6,
+      "ci_count": 0,
+      "files": {
+        "Halo-Island-0.3.2-portable.zip": 1,
+        "Halo-Island-Setup-0.3.2.exe": 4,
+        "Halo-Island-Setup.exe": 1
+      }
+    },
+    {
       "release": "v0.3.1",
       "published": "2026-11-29T09:44:24Z",
-      "downloads": 19,
-      "github_count": 19,
+      "downloads": 20,
+      "github_count": 20,
       "ci_count": 0,
       "files": {
         "Halo-Island-0.3.1-portable.zip": 2,
         "Halo-Island-Setup-0.3.1.exe": 15,
-        "Halo-Island-Setup.exe": 2
+        "Halo-Island-Setup.exe": 3
       }
     },
     {
@@ -207,7 +219,7 @@
     },
     {
       "date": "2026-12-04",
-      "downloads": 0
+      "downloads": 7
     }
   ]
 }
