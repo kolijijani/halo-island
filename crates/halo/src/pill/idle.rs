@@ -200,8 +200,6 @@ mod tests {
         let mut st = AppState::new(Settings::default(), Store::default());
         st.settings.notch_type = NotchType::Pill;
         st.settings.use_24h = use_24h;
-        // The clock's own shapes: Halo Mascot (on by default) rests in its place.
-        st.settings.mascot = false;
         st.power = PowerState { has_battery: battery, percent: 99, charging: false, on_ac: !battery, saver: false };
         st
     }
@@ -213,9 +211,11 @@ mod tests {
         assert_eq!(size(true, false), Some(Geom::new(180.0, 32.0, 16.0)));
         assert_eq!(size(false, true), Some(Geom::new(84.0, 32.0, 16.0)));
         assert_eq!(size(false, false), Some(Geom::new(104.0, 32.0, 16.0)));
-        // Halo Mascot on: its eyes rest in a clock-sized capsule instead.
+        // Clock stays the clock even when legacy `mascot` is true; Eyes shows Halo's eyes.
         let mut st = state(true, true);
         st.settings.mascot = true;
+        assert_eq!(geom(&st), Some(Geom::new(152.0, 32.0, 16.0)));
+        st.settings.idle_style = IdleStyle::Eyes;
         assert_eq!(geom(&st), Some(Geom::new(84.0, 32.0, 16.0)));
     }
 
@@ -228,7 +228,8 @@ mod tests {
         assert_eq!(battery_state(&st), Some((99, true)));
         assert_eq!(battery_state(&state(false, true)), None);
         st.settings.idle_style = IdleStyle::Minimal;
-        assert_eq!(geom(&st), Some(Geom::new(96.0, 24.0, 12.0)));
+        let expected_minimal = if cfg!(windows) { Geom::new(84.0, 32.0, 16.0) } else { Geom::new(96.0, 24.0, 12.0) };
+        assert_eq!(geom(&st), Some(expected_minimal));
         st.settings.idle_style = IdleStyle::Eyes;
         assert_eq!(geom(&st), Some(Geom::new(84.0, 32.0, 16.0)));
         // Hidden stays Classic's invisible strip.

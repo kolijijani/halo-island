@@ -17,7 +17,7 @@ use halo_core::datetime::{fmt_clock, fmt_countdown};
 use halo_core::frames::fmt_fps;
 use halo_core::geom::{clamp01, palette, Color, Point, Rect};
 use halo_core::pomodoro::Phase;
-use halo_core::settings::IdleStyle;
+use halo_core::settings::{IdleStyle, NotchTheme};
 use halo_core::svgpath::Seg;
 use halo_core::sysmon::fmt_pct;
 
@@ -83,12 +83,9 @@ const BOLT_INSET: f32 = BOLT * 5.0 / 24.0;
 const BOLT_VISIBLE: f32 = BOLT * 14.0 / 24.0;
 /// Gap between the idle clock and its battery badge.
 const BADGE_GAP: f32 = 6.0;
-/// Halo theme: the head's width (DIPs) in the idle "Halo" look, beside the
-/// idle clock and in the media pill, and the clock pill's extra width for him.
+/// Halo theme: the head's width (DIPs) in the idle "Halo" look and in the media pill.
 const HALO_IDLE_W: f32 = 30.0;
-const HALO_CLOCK_W: f32 = 22.0;
 const HALO_MEDIA_W: f32 = 24.0;
-const HALO_CLOCK_LEAD: f32 = 12.0 + HALO_CLOCK_W;
 /// The countdown before a prayer: the moon, then "Maghrib 10 min" (152,
 /// its words' room), then its OK.
 const PRAYER_W: f32 = 152.0 + PRAYER_OK_ROOM;
@@ -266,7 +263,7 @@ pub fn geom(m: &Mode, st: &AppState) -> Geom {
         return g;
     }
     match m {
-        Mode::Idle if mascot_shows(st) => Geom::new(118.0, 30.0, 14.0),
+        Mode::Idle if mascot_shows(st) => Geom::new(124.0, 32.0, 15.0),
         Mode::Idle => match st.settings.idle_style {
             // The status bar is the Pill theme's; the other themes show the clock.
             IdleStyle::Clock | IdleStyle::Status => {
@@ -276,8 +273,7 @@ pub fn geom(m: &Mode, st: &AppState) -> Geom {
                     Some(ClockBadge::Low(_)) => 34.0,
                     None => 0.0,
                 };
-                let lead = if face::on(st.settings.notch_theme) { HALO_CLOCK_LEAD } else { 0.0 };
-                Geom::new(base + badge + lead, 30.0, 14.0)
+                Geom::new(base + badge, 30.0, 14.0)
             }
             IdleStyle::Minimal => Geom::new(150.0, 26.0, 12.0),
             // A little taller than the eyes, so his ears clear the top edge.
@@ -410,9 +406,9 @@ pub fn next_wake(m: &Mode, st: &AppState) -> Option<f64> {
 const BLINK_PERIOD: f64 = 5.5;
 const BLINK_LEN: f64 = 0.14;
 
-/// Halo shows in the idle pill (the clock and "Halo" looks of his theme).
+/// Halo shows in the idle pill (the "Halo" idle look in his theme).
 fn halo_idle(st: &AppState) -> bool {
-    face::on(st.settings.notch_theme) && matches!(st.settings.idle_style, IdleStyle::Clock | IdleStyle::Status | IdleStyle::Eyes)
+    face::on(st.settings.notch_theme) && st.settings.idle_style == IdleStyle::Eyes
 }
 
 /// Halo sleeps from midnight to five.
@@ -483,13 +479,6 @@ fn draw_idle(ui: &mut Ui, st: &mut AppState, body: Rect) {
     }
     match st.settings.idle_style {
         IdleStyle::Clock | IdleStyle::Status => {
-            // Halo theme: he peeks on the left and the clock centres in the rest.
-            let body = if face::on(st.settings.notch_theme) {
-                draw_halo_rest(ui, st, body, body.x + 11.0 + HALO_CLOCK_W / 2.0, HALO_CLOCK_W, body.bottom() - 5.0);
-                Rect::new(body.x + HALO_CLOCK_LEAD, body.y, body.w - HALO_CLOCK_LEAD, body.h)
-            } else {
-                body
-            };
             let time = fmt_clock(&st.local, st.settings.use_24h);
             let ts = TextStyle::body().weight(Weight::Semibold).tabular();
             let Some(badge) = clock_badge(st) else {
@@ -542,16 +531,14 @@ pub fn draw_eyes(ui: &mut Ui, st: &AppState, cx: f32, cy: f32, look: f32) {
     }
 }
 
-/// Halo Mascot (Settings): Halo's eyes rest where the clock would, in the
-/// themes that show a clock at rest (Halo keeps Halo, Diorama its picture).
-/// ponytail: Windows only; the Mac's notch would need the same input and
-/// reset hooks as `app.rs`.
+/// Idle animated mascots on Windows: Lumina (`IdleStyle::Eyes`) and Neko
+/// (`IdleStyle::Minimal`) on Classic/Glass (Halo theme draws Halo's face;
+/// Diorama Pill rests as its picture).
 pub fn mascot_shows(st: &AppState) -> bool {
     cfg!(windows)
-        && st.settings.mascot
         && !face::on(st.settings.notch_theme)
         && !crate::pill::diorama::shows(st)
-        && crate::pill::status::shown(st.settings.notch_type, st.settings.notch_theme, st.settings.idle_style) == IdleStyle::Clock
+        && matches!(st.settings.idle_style, IdleStyle::Eyes | IdleStyle::Minimal)
 }
 
 /// Whether the idle island currently renders eyes that can track the cursor.
@@ -563,59 +550,407 @@ pub fn idle_eyes_shown(st: &AppState) -> bool {
         return matches!(st.mascot.pose(st.now), halo_core::mascot::Pose::Open { .. });
     }
     matches!(st.settings.idle_style, IdleStyle::Eyes)
-        || (face::on(st.settings.notch_theme) && matches!(st.settings.idle_style, IdleStyle::Clock | IdleStyle::Status))
 }
 
-/// Halo's capsule eyes, 8 x 16 and 10 apart, in the pose `st.mascot` gives. They lean up to 2 DIPs
-/// towards the cursor anywhere on screen.
+/// Dispatches the Windows idle mascot renderer: Lumina (`IdleStyle::Eyes`) or
+/// Neko (`IdleStyle::Minimal`). Both share `st.mascot`'s zero-poll lifecycle
+/// (blink, 8 s doze, 20 s static sleep, 1.2 s wave on return).
 fn draw_mascot(ui: &mut Ui, st: &AppState, body: Rect) {
-    use halo_core::mascot::Pose;
-    const W: f32 = 8.0;
-    const H: f32 = 16.0;
-    const GAP: f32 = 10.0;
-    // Full ink: the look paints it Halo's #F2F5FA (dark) or #141821 (light).
-    let ink = Color::white(1.0);
-    let now = st.now;
-    if st.mascot.moving(now) {
+    if st.mascot.moving(st.now) {
         ui.request_anim();
     }
-    let c = body.center();
-    let (lx, ly) = match eye_target(ui) {
+    match st.settings.idle_style {
+        IdleStyle::Minimal => draw_neko_minimal(ui, st, body),
+        _ => draw_lumina(ui, st, body),
+    }
+}
+
+fn rrect_segs(r: Rect, rad: f32) -> [Seg; 10] {
+    let rad = rad.min(r.w / 2.0).min(r.h / 2.0);
+    let (x0, y0, x1, y1) = (r.x, r.y, r.right(), r.bottom());
+    [
+        Seg::MoveTo(x0 + rad, y0),
+        Seg::LineTo(x1 - rad, y0),
+        Seg::QuadTo(x1, y0, x1, y0 + rad),
+        Seg::LineTo(x1, y1 - rad),
+        Seg::QuadTo(x1, y1, x1 - rad, y1),
+        Seg::LineTo(x0 + rad, y1),
+        Seg::QuadTo(x0, y1, x0, y1 - rad),
+        Seg::LineTo(x0, y0 + rad),
+        Seg::QuadTo(x0, y0, x0 + rad, y0),
+        Seg::Close,
+    ]
+}
+
+fn rot_pt(pivot: Point, angle: f32, dx: f32, dy: f32) -> Point {
+    let (s, c) = angle.sin_cos();
+    Point::new(pivot.x + dx * c - dy * s, pivot.y + dx * s + dy * c)
+}
+
+fn rotated_rrect_segs(pivot: Point, angle: f32, local: Rect, rad: f32) -> [Seg; 10] {
+    let rad = rad.min(local.w / 2.0).min(local.h / 2.0);
+    let (x0, y0, x1, y1) = (local.x, local.y, local.right(), local.bottom());
+    let p = |x: f32, y: f32| rot_pt(pivot, angle, x, y);
+    let (a, b, c, d) = (p(x0 + rad, y0), p(x1 - rad, y0), p(x1, y0), p(x1, y0 + rad));
+    let (e, f, g, h) = (p(x1, y1 - rad), p(x1, y1), p(x1 - rad, y1), p(x0 + rad, y1));
+    let (i, j, k, l) = (p(x0, y1), p(x0, y1 - rad), p(x0, y0 + rad), p(x0, y0));
+    [
+        Seg::MoveTo(a.x, a.y),
+        Seg::LineTo(b.x, b.y),
+        Seg::QuadTo(c.x, c.y, d.x, d.y),
+        Seg::LineTo(e.x, e.y),
+        Seg::QuadTo(f.x, f.y, g.x, g.y),
+        Seg::LineTo(h.x, h.y),
+        Seg::QuadTo(i.x, i.y, j.x, j.y),
+        Seg::LineTo(k.x, k.y),
+        Seg::QuadTo(l.x, l.y, a.x, a.y),
+        Seg::Close,
+    ]
+}
+
+fn ellipse_segs(cx: f32, cy: f32, rx: f32, ry: f32) -> [Seg; 6] {
+    let kx = rx * 0.552_284_8;
+    let ky = ry * 0.552_284_8;
+    [
+        Seg::MoveTo(cx, cy - ry),
+        Seg::CubicTo(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy),
+        Seg::CubicTo(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry),
+        Seg::CubicTo(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy),
+        Seg::CubicTo(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry),
+        Seg::Close,
+    ]
+}
+
+fn mascot_look(ui: &Ui, c: Point, max_x: f32, max_y: f32) -> (f32, f32, f32) {
+    match eye_target(ui) {
         Some(p) => {
             let (dx, dy) = (p.x - c.x, p.y - c.y);
-            let len = dx.hypot(dy).max(1.0);
-            (dx / len * 2.0f32.min(len), dy / len * 2.0f32.min(len))
+            let dist = dx.hypot(dy).max(1.0);
+            let prox = clamp01(1.0 - dist / 240.0);
+            (dx / dist * max_x.min(dist / 24.0), dy / dist * max_y.min(dist / 28.0), prox)
         }
-        None => (0.0, 0.0),
-    };
-    let pose = st.mascot.pose(now);
-    for side in [-1.0f32, 1.0] {
-        let x = c.x + side * (GAP + W) / 2.0 + lx;
-        let y = c.y + ly;
-        match pose {
-            Pose::Open { blink } => {
-                let h = if blink { 2.0 } else { H };
-                ui.c.fill_rrect(Rect::from_center(Point::new(x, y), W, h), W.min(h) / 2.0, ink);
+        None => (0.0, 0.0, 0.0),
+    }
+}
+
+/// Concept A — Lumina: squircle visor eyes with soft cyan/ice gradient,
+/// specular catchlight, squash-stretch blink, sleepy lids + 'z', and a
+/// sculpted waving hand with motion arcs.
+fn draw_lumina(ui: &mut Ui, st: &AppState, body: Rect) {
+    use halo_core::mascot::Pose;
+    let glass = st.settings.notch_theme == NotchTheme::Glass;
+    let light = ui.c.look().light;
+    let c = body.center();
+    let (lx, ly, _) = mascot_look(ui, c, 3.2, 1.8);
+    let pose = st.mascot.pose(st.now);
+
+    ui.c.unthemed(|cv| {
+        // Subtle ambient aura behind the eyes
+        let aura = if light {
+            match pose {
+                Pose::Sleep => Color::rgba(0.28, 0.36, 0.78, 0.11),
+                Pose::Doze(_) => Color::rgba(0.82, 0.46, 0.12, 0.12),
+                Pose::Wave(_) => Color::rgba(0.06, 0.62, 0.56, 0.16),
+                Pose::Open { .. } => Color::rgba(0.16, 0.44, 0.88, 0.13),
             }
-            // Lids coming down: the capsule lies flat (12 x 4) and drops 2.
-            Pose::Doze(t) => {
-                let (w, h) = (W + (12.0 - W) * t, H + (4.0 - H) * t);
-                ui.c.fill_rrect(Rect::from_center(Point::new(x, y + 2.0 * t), w, h), w.min(h) / 2.0, ink);
+        } else {
+            match pose {
+                Pose::Sleep => Color::rgba(0.51, 0.61, 1.0, 0.12),
+                Pose::Doze(_) => Color::rgba(1.0, 0.75, 0.47, 0.14),
+                Pose::Wave(_) => Color::rgba(0.43, 0.92, 0.82, 0.20),
+                Pose::Open { .. } if glass => Color::rgba(0.86, 0.94, 1.0, 0.18),
+                Pose::Open { .. } => Color::rgba(0.41, 0.76, 1.0, 0.16),
             }
-            // Closed eyes: a thin curve each, smiling down.
-            Pose::Sleep => ui.c.path(&[Seg::MoveTo(x - 5.0, y), Seg::QuadTo(x, y + 6.0, x + 5.0, y)], None, Some((ink, 2.5))),
-            Pose::Wave(t) => {
-                ui.c.path(&[Seg::MoveTo(x - 5.0, y + 2.0), Seg::QuadTo(x, y - 5.0, x + 5.0, y + 2.0)], None, Some((ink, 2.5)));
-                if side > 0.0 {
-                    // A 4 x 9 capsule hand on the right, tipping ±20° twice.
-                    let a = (20.0f32).to_radians() * (t * std::f32::consts::TAU * 2.0).sin();
-                    let base = Point::new(x + 12.0, y + 6.0);
-                    let tip = Point::new(base.x + 5.0 * a.sin(), base.y - 5.0 * a.cos());
-                    ui.c.line(base, tip, ink, 4.0);
+        };
+        cv.fill_circle(Point::new(c.x + lx * 0.4, c.y + ly * 0.4), 14.0, aura);
+
+        let gap = 10.5f32;
+        let shift_x = if matches!(pose, Pose::Wave(_)) { -4.0 } else { 0.0 };
+        for side in [-1.0f32, 1.0] {
+            let ex = c.x + shift_x + side * gap + lx;
+            let ey = c.y + ly;
+            match pose {
+                Pose::Sleep => {
+                    let col = if light {
+                        Color::rgba(0.18, 0.25, 0.42, 0.82)
+                    } else if glass {
+                        Color::white(0.88)
+                    } else {
+                        Color::hex(0xA9C8FF)
+                    };
+                    cv.path(&[Seg::MoveTo(ex - 5.2, ey + 0.5), Seg::QuadTo(ex, ey + 5.0, ex + 5.2, ey + 0.5)], None, Some((col, 2.2)));
+                }
+                Pose::Wave(t) => {
+                    let bounce = (t * std::f32::consts::TAU * 1.5).sin() * 1.2;
+                    let segs = [
+                        Seg::MoveTo(ex - 5.2, ey + 2.0 - bounce * 0.4),
+                        Seg::QuadTo(ex, ey - 4.8 - bounce, ex + 5.2, ey + 2.0 - bounce * 0.4),
+                    ];
+                    let (glow, stroke) = if light {
+                        (Color::rgba(0.08, 0.72, 0.65, 0.28), Color::hex(0x0F766E))
+                    } else {
+                        (Color::rgba(0.49, 0.97, 0.89, 0.35), Color::white(1.0))
+                    };
+                    cv.path(&segs, None, Some((glow, 4.6)));
+                    cv.path(&segs, None, Some((stroke, 2.3)));
+                }
+                Pose::Open { blink } => {
+                    let (ew, eh) = if blink { (11.2, 2.4) } else { (9.0, 14.8) };
+                    let r = Rect::from_center(Point::new(ex, ey), ew, eh);
+                    let rad = (ew * 0.46).min(eh / 2.0);
+                    // Soft outer glow
+                    let glow = if light {
+                        Color::rgba(0.15, 0.42, 0.85, 0.16)
+                    } else if glass {
+                        Color::white(0.20)
+                    } else {
+                        Color::rgba(0.43, 0.76, 1.0, 0.22)
+                    };
+                    cv.fill_rrect(Rect::from_center(Point::new(ex, ey), ew + 2.6, eh + 2.6), rad + 1.2, glow);
+                    // Gradient squircle eye
+                    let stops = if light {
+                        [(0.0, Color::hex(0x1E293B)), (0.55, Color::hex(0x2563EB)), (1.0, Color::hex(0x38BDF8))]
+                    } else if glass {
+                        [(0.0, Color::white(1.0)), (0.65, Color::hex(0xDFF0FF)), (1.0, Color::hex(0xA9D3FF))]
+                    } else {
+                        [(0.0, Color::white(1.0)), (0.55, Color::hex(0xCCE8FF)), (1.0, Color::hex(0x79B8FF))]
+                    };
+                    let segs = rrect_segs(r, rad);
+                    cv.fill_path_stops(&segs, r.y, r.bottom(), &stops);
+                    if !blink {
+                        cv.fill_circle(Point::new(ex - ew * 0.18 + lx * 0.12, ey - eh * 0.24), 1.5, Color::white(0.95));
+                    }
+                }
+                Pose::Doze(t) => {
+                    let ew = 9.0 + 3.2 * t;
+                    let eh = 14.8 - 10.2 * t;
+                    let r = Rect::from_center(Point::new(ex, ey + 1.6 * t), ew, eh);
+                    let rad = (ew * 0.46).min(eh / 2.0);
+                    let stops = if light {
+                        [(0.0, Color::hex(0x3B2F2F)), (1.0, Color::hex(0xD97706))]
+                    } else {
+                        [(0.0, Color::white(0.95)), (1.0, Color::hex(0xFFD9A8))]
+                    };
+                    let segs = rrect_segs(r, rad);
+                    cv.fill_path_stops(&segs, r.y, r.bottom(), &stops);
                 }
             }
         }
-    }
+
+        match pose {
+            Pose::Sleep => {
+                let z_col = if light {
+                    Color::rgba(0.22, 0.30, 0.50, 0.78)
+                } else if glass {
+                    Color::white(0.72)
+                } else {
+                    Color::rgba(0.73, 0.83, 1.0, 0.78)
+                };
+                let ts = TextStyle::new(8.5).color(z_col).center();
+                cv.text("z", Rect::new(c.x + 18.0, c.y - 12.0, 10.0, 10.0), &ts);
+            }
+            Pose::Wave(t) => {
+                let swing = (26.0f32).to_radians() * (t * std::f32::consts::TAU * 2.0).sin();
+                let pivot = Point::new(c.x + 25.0, c.y + 6.0);
+                let palm = rotated_rrect_segs(pivot, swing, Rect::new(-3.2, -11.8, 6.4, 11.4), 3.2);
+                let thumb_pivot = rot_pt(pivot, swing, -2.8, -5.2);
+                let thumb = rotated_rrect_segs(thumb_pivot, swing - 0.55, Rect::new(-1.4, -3.8, 2.8, 4.8), 1.4);
+                let stops = if light {
+                    [(0.0, Color::hex(0x1E293B)), (1.0, Color::hex(0x0D9488))]
+                } else {
+                    [(0.0, Color::white(1.0)), (1.0, Color::hex(0x7CF7E4))]
+                };
+                cv.fill_path_stops(&palm, pivot.y - 12.0, pivot.y + 1.0, &stops);
+                cv.fill_path_stops(&thumb, pivot.y - 10.0, pivot.y, &stops);
+
+                let arc_a = 0.42 + 0.45 * (t * std::f32::consts::TAU * 2.0).sin().abs();
+                let arc_col = if light { Color::rgba(0.06, 0.58, 0.54, arc_a) } else { Color::rgba(0.55, 1.0, 0.91, arc_a) };
+                let (ax, ay) = (pivot.x + 6.5, pivot.y - 8.5);
+                cv.path(&[Seg::MoveTo(ax, ay - 3.0), Seg::QuadTo(ax + 3.2, ay, ax, ay + 3.0)], None, Some((arc_col, 1.35)));
+                cv.path(&[Seg::MoveTo(ax + 3.2, ay - 4.0), Seg::QuadTo(ax + 6.8, ay, ax + 3.2, ay + 4.0)], None, Some((arc_col, 1.2)));
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Concept C — Neko Minimal: sculpted cat-ear contours, layered amber/pearl
+/// eyes whose pupils widen as the cursor approaches, and a waving cat paw with
+/// toe beans on return.
+fn draw_neko_minimal(ui: &mut Ui, st: &AppState, body: Rect) {
+    use halo_core::mascot::Pose;
+    let glass = st.settings.notch_theme == NotchTheme::Glass;
+    let light = ui.c.look().light;
+    let c = body.center();
+    let (lx, ly, prox) = mascot_look(ui, c, 2.8, 1.6);
+    let pose = st.mascot.pose(st.now);
+    let shift_x = if matches!(pose, Pose::Wave(_)) { -4.5 } else { 0.0 };
+    let cx = c.x + shift_x;
+    let cy = c.y + 1.0;
+
+    ui.c.unthemed(|cv| {
+        // Sculpted minimal cat-ear contours
+        let ear_col = if light {
+            Color::rgba(0.12, 0.16, 0.24, 0.52)
+        } else if glass {
+            Color::white(0.55)
+        } else {
+            Color::rgba(0.80, 0.86, 0.96, 0.38)
+        };
+        let ear_drop = match pose {
+            Pose::Doze(t) => 2.0 * t,
+            Pose::Sleep => 2.4,
+            _ => 0.0,
+        };
+        for side in [-1.0f32, 1.0] {
+            let ex = cx + side * 14.5 + lx * 0.25;
+            let segs = [
+                Seg::MoveTo(ex - side * 4.2, cy - 6.6),
+                Seg::LineTo(ex + side * 3.0, cy - 11.8 + ear_drop),
+                Seg::LineTo(ex + side * 4.0, cy - 5.0),
+            ];
+            cv.path(&segs, None, Some((ear_col, 1.5)));
+        }
+
+        // Layered feline eyes
+        let gap = 10.2f32;
+        for side in [-1.0f32, 1.0] {
+            let ex = cx + side * gap + lx * 0.85;
+            let ey = cy + 0.6 + ly * 0.7;
+            match pose {
+                Pose::Sleep => {
+                    let col = if light {
+                        Color::rgba(0.14, 0.19, 0.29, 0.85)
+                    } else if glass {
+                        Color::white(0.90)
+                    } else {
+                        Color::hex(0xF2D9A8)
+                    };
+                    cv.path(&[Seg::MoveTo(ex - 4.6, ey), Seg::QuadTo(ex, ey + 3.8, ex + 4.6, ey)], None, Some((col, 2.0)));
+                }
+                Pose::Wave(t) => {
+                    let bounce = (t * std::f32::consts::TAU * 1.5).sin() * 1.0;
+                    let segs = [
+                        Seg::MoveTo(ex - 4.6, ey + 1.6 - bounce * 0.3),
+                        Seg::QuadTo(ex, ey - 4.0 - bounce, ex + 4.6, ey + 1.6 - bounce * 0.3),
+                    ];
+                    let (glow, stroke) = if light {
+                        let g = if glass { Color::rgba(0.16, 0.45, 0.90, 0.26) } else { Color::rgba(0.85, 0.50, 0.10, 0.28) };
+                        (g, Color::hex(0x1E293B))
+                    } else {
+                        let g = if glass { Color::white(0.32) } else { Color::rgba(1.0, 0.80, 0.47, 0.35) };
+                        (g, Color::hex(0xFFF5DC))
+                    };
+                    cv.path(&segs, None, Some((glow, 4.2)));
+                    cv.path(&segs, None, Some((stroke, 2.1)));
+                }
+                Pose::Open { blink } => {
+                    let rx = 5.6f32;
+                    let ry = if blink { 1.0 } else { 5.4 };
+                    if blink {
+                        let col = if light {
+                            if glass { Color::hex(0x2563EB) } else { Color::hex(0xB45309) }
+                        } else if glass {
+                            Color::hex(0xD6EBFF)
+                        } else {
+                            Color::hex(0xF5C26B)
+                        };
+                        cv.fill_rrect(Rect::from_center(Point::new(ex, ey), rx * 2.0, 2.0), 1.0, col);
+                    } else {
+                        let eye = ellipse_segs(ex, ey, rx, ry);
+                        let stops = if light {
+                            if glass {
+                                [(0.0, Color::hex(0xBAE6FD)), (0.55, Color::hex(0x2563EB)), (1.0, Color::hex(0x1E3A8A))]
+                            } else {
+                                [(0.0, Color::hex(0xFDE68A)), (0.58, Color::hex(0xD97706)), (1.0, Color::hex(0x92400E))]
+                            }
+                        } else if glass {
+                            [(0.0, Color::white(1.0)), (0.65, Color::hex(0xD6EBFF)), (1.0, Color::hex(0x84B7F5))]
+                        } else {
+                            [(0.0, Color::hex(0xFFF2C7)), (0.62, Color::hex(0xF5C26B)), (1.0, Color::hex(0xC97E2A))]
+                        };
+                        cv.fill_path_stops(&eye, ey - ry, ey + ry, &stops);
+                        if light {
+                            // Subtle dark rim so the iris sits cleanly on bright white glass
+                            cv.path(&eye, None, Some((Color::rgba(0.10, 0.14, 0.22, 0.34), 0.9)));
+                        }
+                        cv.push_outline_mask(&eye);
+                        let pw = 1.9 + prox * 1.6;
+                        let ph = 3.7;
+                        let pupil = ellipse_segs(ex + lx * 0.32, ey + ly * 0.32, pw, ph);
+                        cv.path(&pupil, Some(Color::hex(0x0D1017)), None);
+                        cv.fill_circle(Point::new(ex - 1.8 + lx * 0.14, ey - 1.9), 1.35, Color::white(0.95));
+                        cv.pop_shape_mask();
+                    }
+                }
+                Pose::Doze(t) => {
+                    let rx = 5.6f32;
+                    let ry = (5.4 * (1.0 - t * 0.72)).max(1.4);
+                    let eye = ellipse_segs(ex, ey + 0.8 * t, rx, ry);
+                    let stops = if light {
+                        if glass {
+                            [(0.0, Color::hex(0x60A5FA)), (1.0, Color::hex(0x1E3A8A))]
+                        } else {
+                            [(0.0, Color::hex(0xF59E0B)), (1.0, Color::hex(0x92400E))]
+                        }
+                    } else if glass {
+                        [(0.0, Color::white(0.95)), (1.0, Color::hex(0x9BC5F5))]
+                    } else {
+                        [(0.0, Color::hex(0xFFE7AD)), (1.0, Color::hex(0xC97E2A))]
+                    };
+                    cv.fill_path_stops(&eye, ey - ry, ey + ry, &stops);
+                }
+            }
+        }
+
+        // Minimal nose dot
+        let nose_col = if light {
+            Color::rgba(0.76, 0.30, 0.36, 0.72)
+        } else if glass {
+            Color::white(0.65)
+        } else {
+            Color::rgba(1.0, 0.76, 0.71, 0.58)
+        };
+        cv.fill_circle(Point::new(cx + lx * 0.35, cy + 5.0 + ly * 0.25), 1.1, nose_col);
+
+        // Waving cat paw + toe beans on return
+        if let Pose::Wave(t) = pose {
+            let swing = (24.0f32).to_radians() * (t * std::f32::consts::TAU * 2.0).sin();
+            let pivot = Point::new(c.x + 25.0, c.y + 6.0);
+            let paw_col = if light {
+                if glass { Color::hex(0x334155) } else { Color::hex(0x44403C) }
+            } else if glass {
+                Color::hex(0xEEF6FF)
+            } else {
+                Color::hex(0xFFE9BE)
+            };
+            let paw = rotated_rrect_segs(pivot, swing, Rect::new(-3.8, -10.2, 7.6, 9.8), 3.8);
+            cv.path(&paw, Some(paw_col), None);
+
+            let bean_col = if light {
+                if glass { Color::rgba(0.58, 0.77, 0.99, 0.90) } else { Color::rgba(0.99, 0.64, 0.69, 0.90) }
+            } else if glass {
+                Color::rgba(0.51, 0.69, 0.92, 0.78)
+            } else {
+                Color::rgba(0.88, 0.51, 0.45, 0.85)
+            };
+            let pad = rot_pt(pivot, swing, 0.0, -4.3);
+            cv.fill_circle(pad, 1.6, bean_col);
+            for (bx, by) in [(-1.9f32, -7.0f32), (0.0, -7.9), (1.9, -7.0)] {
+                cv.fill_circle(rot_pt(pivot, swing, bx, by), 0.8, bean_col);
+            }
+
+            let arc_col = if light {
+                Color::rgba(0.14, 0.22, 0.36, 0.62)
+            } else if glass {
+                Color::white(0.62)
+            } else {
+                Color::rgba(1.0, 0.84, 0.57, 0.72)
+            };
+            let (ax, ay) = (pivot.x + 6.2, pivot.y - 7.5);
+            cv.path(&[Seg::MoveTo(ax, ay - 2.8), Seg::QuadTo(ax + 3.0, ay, ax, ay + 2.8)], None, Some((arc_col, 1.3)));
+        }
+    });
 }
 
 /// Little equalizer (4 bars): animated while playing, low and static when paused.
@@ -1521,7 +1856,7 @@ mod tests {
             assert!(!is_live(&Mode::Idle, &diorama), "{look:?}: nothing moves at rest");
         }
         pill.settings.idle_style = IdleStyle::Minimal;
-        assert_eq!(geom(&Mode::Idle, &pill).h, 24.0);
+        assert_eq!(geom(&Mode::Idle, &pill).h, if cfg!(windows) { 32.0 } else { 24.0 });
         // No blink to wake for where the eyes are the picture.
         assert_eq!(next_wake(&Mode::Idle, &diorama), None);
         // Hidden stays Pill's, and so does everything live or open.

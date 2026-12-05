@@ -315,7 +315,6 @@ pub enum Key {
     Clock24,
     SystemHistory,
     IdleLook,
-    Mascot,
     HoverDelay,
     CloseDelay,
     Width,
@@ -565,12 +564,13 @@ fn nearest(list: &[(u32, &str)], ms: u32) -> Option<usize> {
     list.iter().enumerate().min_by_key(|(_, (v, _))| v.abs_diff(ms)).map(|(i, _)| i)
 }
 
-fn idle_name(s: IdleStyle, theme: NotchTheme) -> &'static str {
+fn idle_name(ty: NotchType, theme: NotchTheme, s: IdleStyle) -> &'static str {
     match s {
         IdleStyle::Clock => "Clock",
-        IdleStyle::Eyes if theme == NotchTheme::Halo => "Halo",
-        IdleStyle::Eyes => "Eyes",
-        IdleStyle::Minimal => "Minimal",
+        IdleStyle::Eyes if crate::face::on(theme) => "Halo",
+        IdleStyle::Eyes => "Lumina",
+        IdleStyle::Minimal if ty == NotchType::Pill && theme == NotchTheme::Diorama => "Minimal",
+        IdleStyle::Minimal => "Neko",
         IdleStyle::Hidden => "Hidden",
         IdleStyle::Status => "Status",
     }
@@ -759,13 +759,9 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
         }
         Section::Appearance => {
             let looks = status::looks(s.notch_type, s.notch_theme);
-            let look_names = looks.iter().map(|l| idle_name(*l, s.notch_theme)).collect();
+            let look_names = looks.iter().map(|l| idle_name(s.notch_type, s.notch_theme, *l)).collect();
             let shown = status::shown(s.notch_type, s.notch_theme, s.idle_style);
-            let mut rest = vec![item(Key::IdleLook, "Idle look", Some("What the closed island shows"), Ctl::Choice(look_names, looks.iter().position(|l| *l == shown)))];
-            // Halo's eyes are Windows' so far (`activities::mascot_shows`).
-            if cfg!(windows) {
-                rest.push(switch(Key::Mascot, "Halo Mascot", Some("Halo's eyes rest in place of the clock"), s.mascot));
-            }
+            let rest = vec![item(Key::IdleLook, "Idle look", Some("What the closed island shows"), Ctl::Choice(look_names, looks.iter().position(|l| *l == shown)))];
             let mut blocks = vec![Block::NotchTypes, Block::Themes, Block::Group(None, rest)];
             if s.pro {
                 let c = s.custom_look.unwrap_or_default();
@@ -1123,7 +1119,6 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::General, "Add a widget", Key::AddWidget),
     (Section::General, "Cloud sync", Key::CloudSync),
     (Section::Appearance, "Idle look", Key::IdleLook),
-    (Section::Appearance, "Halo Mascot", Key::Mascot),
     (Section::Appearance, "Theme builder", Key::CustomLook),
     (Section::Appearance, "Colours", Key::LookColours),
     (Section::Appearance, "Corners", Key::LookRadius),
@@ -1424,11 +1419,15 @@ pub fn apply(st: &mut AppState, key: Key, act: Act) {
         Key::Sounds => s.sounds = !s.sounds,
         Key::Clock24 => s.use_24h = !s.use_24h,
         Key::SystemHistory => s.system_history = !s.system_history,
-        Key::Mascot => s.mascot = !s.mascot,
         Key::IdleLook => {
             let looks = status::looks(notch_type, notch_theme);
             match act {
-                Act::Pick(i) if i < looks.len() => s.idle_style = looks[i],
+                Act::Pick(i) if i < looks.len() => {
+                    s.idle_style = looks[i];
+                    if matches!(looks[i], IdleStyle::Eyes | IdleStyle::Minimal) {
+                        st.mascot.greet(st.now);
+                    }
+                }
                 _ => return,
             }
         }
@@ -3532,7 +3531,7 @@ mod tests {
             assert!(listed.contains(d), "{d:?} is drawn but not in the inventory");
         }
         for (s, label, k) in INVENTORY {
-            let here = cfg!(windows) || !matches!(k, Key::Display | Key::Mascot | Key::GameStats | Key::GamePeek | Key::DockEnabled | Key::Tab(PageKind::Games));
+            let here = cfg!(windows) || !matches!(k, Key::Display | Key::GameStats | Key::GamePeek | Key::DockEnabled | Key::Tab(PageKind::Games));
             assert!(!here || drawn.contains(&(*s, *k)), "{label} is in the inventory but never drawn");
             // Its words are the row's own label (the slots are one item).
             match states.iter().find_map(|st| rows(*s, st).into_iter().find(|i| i.key == *k)) {
@@ -3856,16 +3855,6 @@ mod tests {
     }
 
     #[test]
-    fn halo_mascot_switch_flips_and_saves() {
-        let mut st = state();
-        let on = |st: &AppState| row(Section::Appearance, st, Key::Mascot).map(|i| i.ctl);
-        assert_eq!(on(&st), Some(Ctl::Switch(Some(true))));
-        apply(&mut st, Key::Mascot, Act::Toggle);
-        assert!(!st.settings.mascot && st.cmds.iter().any(|c| matches!(c, Command::SaveSettings)));
-        assert_eq!(on(&st), Some(Ctl::Switch(Some(false))));
-    }
-
-    #[test]
     fn idle_looks_follow_the_theme() {
         let mut st = state();
         let looks = |st: &AppState| match row(Section::Appearance, st, Key::IdleLook).map(|i| i.ctl) {
@@ -3875,6 +3864,8 @@ mod tests {
         assert!(!looks(&st).contains(&"Status"));
         st.settings.notch_type = NotchType::Pill;
         assert!(looks(&st).contains(&"Status"));
+        assert!(looks(&st).contains(&"Lumina"));
+        assert!(looks(&st).contains(&"Neko"));
         st.settings.notch_type = NotchType::Notch;
         st.settings.notch_theme = NotchTheme::Halo;
         assert!(looks(&st).contains(&"Halo"));

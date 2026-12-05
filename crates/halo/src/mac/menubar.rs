@@ -69,10 +69,8 @@ pub fn menu_items(s: &Settings, pinned: bool, login: Login, recorder: bool, upda
     let style = |st: IdleStyle| {
         let label = match st {
             IdleStyle::Clock => "Clock",
-            // In the Halo theme the eyes are Halo's own.
-            IdleStyle::Eyes if s.notch_theme == halo_core::settings::NotchTheme::Halo => "Halo",
-            IdleStyle::Eyes => "Eyes",
-            IdleStyle::Minimal => "Minimal",
+            IdleStyle::Eyes => "Lumina",
+            IdleStyle::Minimal => "Neko",
             IdleStyle::Hidden => "Hidden until hover",
             IdleStyle::Status => "Status bar",
         };

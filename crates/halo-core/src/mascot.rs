@@ -49,6 +49,14 @@ impl Mascot {
         self.wave_at = None;
     }
 
+    /// Short greeting wave when the user picks Lumina or Neko in Settings.
+    /// Respects `still` and stops automatically after `WAVE_LEN`.
+    pub fn greet(&mut self, now: f64) {
+        self.last_input = now;
+        self.wave_at = (!self.still).then_some(now);
+        self.awake_at = if self.still { now } else { now + WAVE_LEN };
+    }
+
     pub fn last_input(&self) -> f64 {
         self.last_input
     }

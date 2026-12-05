@@ -85,12 +85,14 @@ const CHIP_GAP: f32 = 6.0;
 const NOTCH_TYPES: [(NotchType, &str); 2] = [(NotchType::Notch, "Notch"), (NotchType::Pill, "Pill")];
 const THEMES: [(NotchTheme, &str); 4] = [(NotchTheme::Classic, "Classic"), (NotchTheme::Halo, "Halo"), (NotchTheme::Glass, "Glass"), (NotchTheme::Diorama, "Diorama")];
 
-/// An idle look's name in the picker (`eyes` is Halo in his theme).
-fn idle_name(s: IdleStyle, eyes: &'static str) -> &'static str {
+/// An idle look's name in the picker, matching what the chosen theme actually draws.
+fn idle_name(ty: NotchType, theme: NotchTheme, s: IdleStyle) -> &'static str {
     match s {
         IdleStyle::Clock => "Clock",
-        IdleStyle::Eyes => eyes,
-        IdleStyle::Minimal => "Minimal",
+        IdleStyle::Eyes if crate::face::on(theme) => "Halo",
+        IdleStyle::Eyes => "Lumina",
+        IdleStyle::Minimal if ty == NotchType::Pill && theme == NotchTheme::Diorama => "Minimal",
+        IdleStyle::Minimal => "Neko",
         IdleStyle::Hidden => "Hidden",
         IdleStyle::Status => "Status",
     }
@@ -98,8 +100,7 @@ fn idle_name(s: IdleStyle, eyes: &'static str) -> &'static str {
 
 /// The idle looks `(ty, theme)` offers, as the picker names them.
 fn idle_names(ty: NotchType, theme: NotchTheme) -> Vec<&'static str> {
-    let eyes = if theme == NotchTheme::Halo { "Halo" } else { "Eyes" };
-    status::looks(ty, theme).iter().map(|s| idle_name(*s, eyes)).collect()
+    status::looks(ty, theme).iter().map(|s| idle_name(ty, theme, *s)).collect()
 }
 
 /// The switches, as the tray menu names them.
@@ -255,6 +256,9 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
     }
     if let Some(i) = look_pick {
         st.settings.idle_style = looks[i];
+        if matches!(looks[i], IdleStyle::Eyes | IdleStyle::Minimal) {
+            st.mascot.greet(st.now);
+        }
         st.cmd(Command::SaveSettings);
     }
 
@@ -930,11 +934,11 @@ mod tests {
     #[test]
     fn the_idle_look_picker_names_each_themes_own_looks() {
         for theme in [NotchTheme::Classic, NotchTheme::Glass, NotchTheme::Diorama] {
-            assert_eq!(idle_names(NotchType::Notch, theme), ["Clock", "Eyes", "Minimal", "Hidden"], "{theme:?}");
+            assert_eq!(idle_names(NotchType::Notch, theme), ["Clock", "Lumina", "Neko", "Hidden"], "{theme:?}");
         }
         assert_eq!(idle_names(NotchType::Pill, NotchTheme::Diorama), ["Clock", "Minimal", "Hidden"]);
-        assert_eq!(idle_names(NotchType::Notch, NotchTheme::Halo), ["Clock", "Halo", "Minimal", "Hidden"]);
-        assert_eq!(idle_names(NotchType::Pill, NotchTheme::Classic), ["Clock", "Eyes", "Minimal", "Hidden", "Status"]);
+        assert_eq!(idle_names(NotchType::Notch, NotchTheme::Halo), ["Clock", "Halo", "Neko", "Hidden"]);
+        assert_eq!(idle_names(NotchType::Pill, NotchTheme::Classic), ["Clock", "Lumina", "Neko", "Hidden", "Status"]);
         for (ty, _) in NOTCH_TYPES {
             for (theme, _) in THEMES {
                 assert_eq!(idle_names(ty, theme).len(), status::looks(ty, theme).len(), "{ty:?} x {theme:?}");
