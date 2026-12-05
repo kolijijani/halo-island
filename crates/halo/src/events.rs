@@ -133,8 +133,6 @@ pub enum AppEvent {
     BluetoothBatteries(Vec<(String, u8, u8)>),
     /// Wi-Fi joined, left or another network (`services::network`).
     Wifi(halo_core::popups::Wifi),
-    /// Camera or microphone active state changed (`services::privacy`).
-    Privacy { cam: bool, mic: bool },
     /// Background USB safe-eject finished (`services::usb`).
     UsbEjected { letter: char, ok: bool, err: Option<String> },
     /// A full-screen app took over (or left) the island's monitor. `true` is

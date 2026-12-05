@@ -37,7 +37,6 @@ pub mod phonedrop;
 pub mod lan_beam;
 pub mod power;
 #[cfg(windows)]
-pub mod privacy;
 pub mod psu;
 #[cfg(windows)]
 pub mod usb;
@@ -69,7 +68,6 @@ pub struct Services {
     _bluetooth: Option<bluetooth::BluetoothService>,
     _network: Option<network::NetworkWatcher>,
     #[cfg(windows)]
-    _privacy: Option<privacy::PrivacyWatcher>,
     fullscreen: Option<fullscreen::FullscreenWatcher>,
     halo_account: Option<halo_account::HaloAccountService>,
     pairdrop: Option<pairdrop::PairDropService>,
@@ -105,13 +103,11 @@ impl Services {
         let bluetooth = started("bluetooth", bluetooth::BluetoothService::start(sink.clone()));
         // Wi-Fi's pop-up: Windows' own network event wakes it, nothing polls.
         let network = started("network", network::NetworkWatcher::start(sink.clone()));
-        #[cfg(windows)]
-        let privacy = started("privacy", privacy::PrivacyWatcher::start(sink.clone()));
         let fullscreen = started("fullscreen", fullscreen::FullscreenWatcher::start(helper, sink.clone()));
         // Idle (no calls) until the person signs in to Halo from the tray.
         let halo = started("halo", halo_account::HaloAccountService::start(sink.clone(), activity));
-        // Phone pairing removed from Island UI; do not start PairDropService.
-        let pairdrop = None;
+        // Asks nothing until a phone is paired.
+        let pairdrop = started("pair drop", pairdrop::PairDropService::start(sink.clone()));
         // Asleep unless an add-on is on; then it only checks the files it has.
         // The Microsoft Store build has no Downloader, whatever settings.json says.
         // A Studio Pro add-on's files wait for Pro (`set_pro`): a filter here
@@ -124,7 +120,7 @@ impl Services {
             .map(|a| a.id)
             .collect();
         let addons = started("add-ons", addons::AddonService::start(sink.clone(), on));
-        Self { media, lyrics, audio, _bluetooth: bluetooth, _network: network, #[cfg(windows)] _privacy: privacy, fullscreen, halo_account: halo, pairdrop, addons, stocks: std::cell::OnceCell::new(), usage: std::cell::OnceCell::new(), downloader: std::cell::OnceCell::new(), sink: sink.clone() }
+        Self { media, lyrics, audio, _bluetooth: bluetooth, _network: network, fullscreen, halo_account: halo, pairdrop, addons, stocks: std::cell::OnceCell::new(), usage: std::cell::OnceCell::new(), downloader: std::cell::OnceCell::new(), sink: sink.clone() }
     }
 
     pub fn adjust_volume(&self, delta: f32) {

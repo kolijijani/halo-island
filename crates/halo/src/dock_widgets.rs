@@ -52,7 +52,12 @@ pub const fn widget_grid_span(size: DesktopWidgetSize) -> i32 {
     }
 }
 
+/// Sentinel coordinate meaning "place on the monitor's right-aligned desktop grid".
+pub const WIDGET_AUTO_POS: i32 = i32::MIN;
+
 /// Desktop grid layout metrics in physical pixels for `mon`.
+/// Right-anchored so the rightmost column always sits flush at `work.right - margin`
+/// on every resolution and DPI scale (zero wasted gap on 125%/150% laptops).
 /// Returns `(origin_x, origin_y, step_px, cols, rows)`.
 fn desktop_grid_metrics(mon: &MonitorInfo) -> (i32, i32, i32, i32, i32) {
     let scale = mon.scale().max(1.0);
@@ -60,13 +65,15 @@ fn desktop_grid_metrics(mon: &MonitorInfo) -> (i32, i32, i32, i32, i32) {
     let margin = (20.0 * scale).round() as i32;
     let top = (16.0 * scale).round() as i32;
     let gap = (WIDGET_GAP * scale).round() as i32;
-    let step = ((WIDGET_TILE + WIDGET_GAP) * scale).round() as i32;
+    let tile_px = (WIDGET_TILE * scale).round() as i32;
+    let step = tile_px + gap;
     let pad = (WIDGET_PAD * scale).round() as i32;
     let usable_w = (wa.right - wa.left - 2 * margin + gap).max(step);
     let usable_h = (wa.bottom - wa.top - top - margin + gap).max(step);
     let cols = (usable_w / step).max(2);
     let rows = (usable_h / step).max(1);
-    let origin_x = wa.left + margin - pad;
+    let right_col_x = wa.right - margin - tile_px - pad;
+    let origin_x = right_col_x - (cols - 1) * step;
     let origin_y = wa.top + top - pad;
     (origin_x, origin_y, step, cols, rows)
 }
@@ -175,31 +182,40 @@ pub fn widgets_for_size(size: DesktopWidgetSize) -> Vec<&'static WidgetCatalogEn
     WIDGET_GALLERY.iter().filter(|e| e.size == size).collect()
 }
 
-/// Pick a clean non-overlapping grid-aligned spawn coordinate for a newly added desktop widget.
-pub fn next_widget_spawn_pos(existing: &[DesktopWidgetItem], size: DesktopWidgetSize) -> (i32, i32) {
-    let step = (WIDGET_TILE + WIDGET_GAP).round() as i32;
-    let ox = (20.0 - WIDGET_PAD).round() as i32;
-    let oy = (16.0 - WIDGET_PAD).round() as i32;
+/// Pick a clean non-overlapping, DPI-scaled, right-edge-first grid coordinate on `mon`.
+pub fn next_widget_spawn_pos_for_monitor(
+    mon: &MonitorInfo,
+    existing: &[DesktopWidgetItem],
+    size: DesktopWidgetSize,
+) -> (i32, i32) {
+    let (ox, oy, step, cols, rows) = desktop_grid_metrics(mon);
     let span = widget_grid_span(size);
-    let cols = 6;
-    let rows = 5;
+    let max_col = (cols - span).max(0);
+    let max_row = (rows - 1).max(0);
     let occupied: Vec<(i32, i32, i32)> = existing
         .iter()
+        .filter(|w| w.x != WIDGET_AUTO_POS && w.y != WIDGET_AUTO_POS)
         .map(|w| {
-            let c = ((w.x - ox) as f32 / step as f32).round() as i32;
-            let r = ((w.y - oy) as f32 / step as f32).round() as i32;
-            (c, r, widget_grid_span(w.size))
+            let sp = widget_grid_span(w.size);
+            let c = (((w.x - ox) as f32 / step as f32).round() as i32).clamp(0, (cols - sp).max(0));
+            let r = (((w.y - oy) as f32 / step as f32).round() as i32).clamp(0, max_row);
+            (c, r, sp)
         })
         .collect();
-    for r in 0..rows {
-        for c in 0..=(cols - span) {
+    let scale = mon.scale().max(1.0);
+    let (tw, th) = widget_tile_dip(size);
+    let w_px = ((tw + 2.0 * WIDGET_PAD) * scale).ceil() as i32;
+    let h_px = ((th + 2.0 * WIDGET_PAD) * scale).ceil() as i32;
+    // Fill right-edge columns first (top-to-bottom, right-to-left) so newly added widgets sit flush on the right edge.
+    for r in 0..=max_row {
+        for c in (0..=max_col).rev() {
             let hit = occupied.iter().any(|&(oc, or, osp)| r == or && c < oc + osp && oc < c + span);
             if !hit {
-                return (ox + c * step, oy + r * step);
+                return WidgetWindow::clamp_pos(mon, (ox + c * step, oy + r * step), w_px, h_px);
             }
         }
     }
-    (ox, oy)
+    WidgetWindow::clamp_pos(mon, (ox + max_col * step, oy), w_px, h_px)
 }
 
 /// Visual weather condition category mapped from Open-Meteo WMO codes.
@@ -463,161 +479,105 @@ fn draw_weather_icon(c: &mut Canvas<'_>, cx: f32, cy: f32, size: f32, kind: Weat
     }
 }
 
-/// Render a crisp visual mini-preview of a desktop widget inside the Settings Widget Menu.
-pub fn draw_widget_preview(c: &mut Canvas, r: Rect, kind: &str, size: DesktopWidgetSize, accent: Color) {
-    // Fit a proportional mini-tile inside `r`.
+fn preview_live_data() -> WidgetLiveData {
+    WidgetLiveData {
+        fps: Some(144),
+        game_name: "Valorant".into(),
+        media_title: "Midnight City".into(),
+        media_artist: "M83".into(),
+        media_playing: true,
+        media_art: None,
+        media_art_color: Some(Color::hex(0x0A84FF)),
+        media_lyric_prev: "Waiting in a car".into(),
+        media_lyric: "Waiting for a ride in the dark".into(),
+        media_lyric_next: "The night city grows".into(),
+        media_lyric_frac: 0.55,
+        media_progress: 0.42,
+        media_elapsed_secs: 102,
+        media_duration_secs: 243,
+        weather_temp_c: Some(31),
+        weather_code: Some(1),
+        weather_desc: "Partly Cloudy".into(),
+        weather_city: "Kuala Lumpur".into(),
+        focus_active: true,
+        focus_phase: "Focus".into(),
+        focus_secs: 24 * 60 + 30,
+        focus_frac: 0.65,
+        tasks_open: 3,
+        tasks_preview: vec![
+            "Review design spec".into(),
+            "Ship desktop widgets".into(),
+            "Send weekly update".into(),
+        ],
+        prayer_name: "Asar".into(),
+        prayer_time: "4:32 PM".into(),
+        prayer_in: "in 48m".into(),
+        prayer_place: "Kuala Lumpur".into(),
+        prayer_times: vec![
+            ("Subuh".into(), "5:58".into()),
+            ("Zohor".into(), "13:12".into()),
+            ("Asar".into(), "16:32".into()),
+            ("Maghrib".into(), "19:14".into()),
+            ("Isyak".into(), "20:26".into()),
+        ],
+        prayer_active_idx: 2,
+        net_down_kbps: 48_200.0,
+        net_up_kbps: 12_400.0,
+        bt_batteries: vec![
+            BatteryDevice { name: "AirPods Pro".into(), percent: 78, charging: false, plugged: false, kind: BatteryDeviceKind::Audio },
+            BatteryDevice { name: "MX Master".into(), percent: 42, charging: false, plugged: false, kind: BatteryDeviceKind::Mouse },
+        ],
+    }
+}
+
+/// Render an exact WYSIWYG scaled-down preview of a desktop widget inside the Settings Widget Menu
+/// using the same surface + content renderer as `DockWidgets::paint()`.
+pub fn draw_widget_preview(c: &mut Canvas, r: Rect, kind: &str, size: DesktopWidgetSize, look: &'static Look) {
     let (tw, th) = widget_tile_dip(size);
-    let aspect = tw / th.max(1.0);
-    let pad = 6.0;
+    let pad = 4.0;
     let max_w = (r.w - pad * 2.0).max(20.0);
     let max_h = (r.h - pad * 2.0).max(16.0);
-    let (pw, ph) = if max_w / max_h > aspect {
-        (max_h * aspect, max_h)
-    } else {
-        (max_w, max_w / aspect)
+    let scale = (max_w / tw).min(max_h / th);
+    let pw = tw * scale;
+    let ph = th * scale;
+    let ox = r.x + (r.w - pw) * 0.5;
+    let oy = r.y + (r.h - ph) * 0.5;
+
+    let tr = Rect::new(0.0, 0.0, tw, th);
+    let t = clock::local_now();
+    let live = preview_live_data();
+    let net = NetTelemetry {
+        online: true,
+        kind: "Wi-Fi".into(),
+        detail: "Office 5G".into(),
+        down_kbps: live.net_down_kbps,
+        up_kbps: live.net_up_kbps,
     };
-    let tile = Rect::new(r.x + (r.w - pw) * 0.5, r.y + (r.h - ph) * 0.5, pw, ph);
-    let rad = (ph * 0.22).clamp(6.0, 14.0);
 
-    // Liquid glass mini-tile surface
-    c.fill_rrect(tile, rad, Color::rgba(0.09, 0.09, 0.12, 0.93));
-    c.stroke_rrect(tile, rad, Color::rgba(1.0, 1.0, 1.0, 0.14), 1.0);
-
-    let dim = Color::rgba(1.0, 1.0, 1.0, 0.52);
-    let bright = Color::rgba(1.0, 1.0, 1.0, 0.92);
-    let soft = Color::rgba(1.0, 1.0, 1.0, 0.16);
-    let cx = tile.x + tile.w * 0.5;
-    let cy = tile.y + tile.h * 0.5;
-
-    match kind {
-        "clock" => {
-            let rad_c = (tile.w.min(tile.h) * 0.34).max(10.0);
-            c.stroke_circle(Point::new(cx, cy), rad_c, Color::rgba(1.0, 1.0, 1.0, 0.28), 1.2);
-            c.line(Point::new(cx, cy), Point::new(cx, cy - rad_c * 0.62), bright, 1.8);
-            c.line(Point::new(cx, cy), Point::new(cx + rad_c * 0.48, cy + rad_c * 0.22), accent, 1.4);
-            c.fill_circle(Point::new(cx, cy), 2.0, accent);
-        }
-        "digital_clock" => {
-            c.text("09", Rect::new(tile.x, tile.y + tile.h * 0.14, tile.w, tile.h * 0.36), &TextStyle::new(15.0).weight(Weight::Bold).color(bright).align(Align::Center));
-            c.text("41", Rect::new(tile.x, tile.y + tile.h * 0.48, tile.w, tile.h * 0.36), &TextStyle::new(15.0).weight(Weight::Bold).color(accent).align(Align::Center));
-        }
-        "date" => {
-            c.text("DEC", Rect::new(tile.x + 6.0, tile.y + 5.0, tile.w - 12.0, 12.0), &TextStyle::new(8.0).weight(Weight::Bold).color(accent));
-            for row in 0..3 {
-                for col in 0..5 {
-                    let dx = tile.x + 8.0 + col as f32 * ((tile.w - 16.0) / 5.0);
-                    let dy = tile.y + 20.0 + row as f32 * ((tile.h - 26.0) / 3.0);
-                    let colr = if row == 1 && col == 2 { accent } else { soft };
-                    c.fill_circle(Point::new(dx + 3.0, dy + 3.0), 2.2, colr);
-                }
-            }
-        }
-        "battery" => {
-            let rad_c = (tile.w.min(tile.h) * 0.28).max(9.0);
-            c.stroke_circle(Point::new(cx, cy - 3.0), rad_c, soft, 2.8);
-            c.stroke_circle(Point::new(cx, cy - 3.0), rad_c, Color::hex(0x30D158).with_alpha(0.86), 2.8);
-            c.text("86%", Rect::new(tile.x, cy - 9.0, tile.w, 13.0), &TextStyle::new(9.5).weight(Weight::Bold).color(bright).align(Align::Center));
-            c.text("PC · BT", Rect::new(tile.x, tile.bottom() - 14.0, tile.w, 11.0), &TextStyle::new(7.5).color(dim).align(Align::Center));
-        }
-        "battery_wide" => {
-            let r = (tile.h * 0.24).clamp(8.0, 12.0);
-            let cols = [Color::hex(0x30D158), Color::hex(0x30D158), Color::hex(0xFF9F0A)];
-            let pcts = ["92%", "74%", "28%"];
-            let step = tile.w / 3.0;
-            for i in 0..3 {
-                let x = tile.x + step * (i as f32 + 0.5);
-                let y = cy - 4.0;
-                c.stroke_circle(Point::new(x, y), r, soft, 2.5);
-                c.stroke_circle(Point::new(x, y), r, cols[i].with_alpha(0.88), 2.5);
-                c.text(pcts[i], Rect::new(x - 16.0, y + r + 2.0, 32.0, 11.0), &TextStyle::new(8.0).weight(Weight::Semibold).color(bright).align(Align::Center));
-            }
-        }
-        "daylight" => {
-            let y0 = tile.y + tile.h * 0.66;
-            c.line(Point::new(tile.x + 8.0, y0), Point::new(tile.right() - 8.0, y0), soft, 1.0);
-            c.fill_circle(Point::new(cx, tile.y + tile.h * 0.42), 6.0, Color::hex(0xFFD60A));
-            c.text("12h 14m", Rect::new(tile.x, tile.bottom() - 16.0, tile.w, 12.0), &TextStyle::new(8.5).color(dim).align(Align::Center));
-        }
-        "network" => {
-            c.text("↓ 48.2", Rect::new(tile.x + 8.0, tile.y + tile.h * 0.22, tile.w - 16.0, 13.0), &TextStyle::new(9.5).weight(Weight::Semibold).color(Color::hex(0x30D158)));
-            c.text("↑ 12.4", Rect::new(tile.x + 8.0, tile.y + tile.h * 0.54, tile.w - 16.0, 13.0), &TextStyle::new(9.5).weight(Weight::Semibold).color(Color::hex(0x64D2FF)));
-        }
-        "focus" => {
-            let rad_c = (tile.w.min(tile.h) * 0.32).max(10.0);
-            c.stroke_circle(Point::new(cx, cy), rad_c, accent, 2.6);
-            c.text("25:00", Rect::new(tile.x, cy - 7.0, tile.w, 14.0), &TextStyle::new(9.5).weight(Weight::Bold).color(bright).align(Align::Center));
-        }
-        "optimize" | "optimize_compact" => {
-            c.text("BOOST", Rect::new(tile.x, tile.y + tile.h * 0.22, tile.w, 13.0), &TextStyle::new(9.0).weight(Weight::Bold).color(Color::hex(0x30D158)).align(Align::Center));
-            let pill = Rect::new(cx - 22.0, tile.y + tile.h * 0.54, 44.0, 14.0);
-            c.fill_rrect(pill, 7.0, accent);
-            c.text("Clean", pill, &TextStyle::new(8.5).weight(Weight::Semibold).color(bright).align(Align::Center));
-        }
-        "media" | "lyric_editorial" | "lyric_sleeve" | "lyric_compact" => {
-            if tile.w > tile.h * 1.3 {
-                let art = Rect::new(tile.x + 8.0, tile.y + 8.0, (tile.h - 16.0).max(14.0), (tile.h - 16.0).max(14.0));
-                c.fill_rrect(art, 5.0, accent.with_alpha(0.72));
-                let tx = art.right() + 7.0;
-                c.text("♪ Now Playing", Rect::new(tx, tile.y + 9.0, tile.right() - tx - 6.0, 12.0), &TextStyle::new(8.5).weight(Weight::Semibold).color(bright));
-                c.fill_rrect(Rect::new(tx, tile.y + 24.0, (tile.right() - tx - 14.0).max(12.0), 4.0), 2.0, dim);
-                c.fill_rrect(Rect::new(tx, tile.y + 32.0, (tile.right() - tx - 26.0).max(10.0), 4.0), 2.0, soft);
-            } else {
-                c.text("♪", Rect::new(tile.x, tile.y + 6.0, tile.w, 14.0), &TextStyle::new(11.0).color(accent).align(Align::Center));
-                c.fill_rrect(Rect::new(tile.x + 10.0, cy + 2.0, tile.w - 20.0, 4.0), 2.0, bright);
-                c.fill_rrect(Rect::new(tile.x + 14.0, cy + 10.0, tile.w - 28.0, 4.0), 2.0, soft);
-            }
-        }
-        "clock_weather" => {
-            c.text("09:41", Rect::new(tile.x + 10.0, cy - 9.0, tile.w * 0.50, 18.0), &TextStyle::new(13.0).weight(Weight::Bold).color(bright));
-            draw_weather_icon(c, tile.right() - 38.0, cy, 16.0, WeatherKind::ClearSun, 0.4, false);
-            c.text("31°", Rect::new(tile.right() - 28.0, cy - 7.0, 22.0, 15.0), &TextStyle::new(10.5).weight(Weight::Semibold).color(bright).align(Align::Right));
-        }
-        "weather" => {
-            c.text("31° Kuala Lumpur", Rect::new(tile.x + 10.0, tile.y + 7.0, tile.w - 36.0, 13.0), &TextStyle::new(9.5).weight(Weight::Semibold).color(bright));
-            draw_weather_icon(c, tile.right() - 18.0, tile.y + 16.0, 18.0, WeatherKind::PartlyCloudy, 0.3, false);
-            for i in 0..4 {
-                let bx = tile.x + 10.0 + i as f32 * ((tile.w - 20.0) / 4.0);
-                c.fill_rrect(Rect::new(bx, tile.bottom() - 20.0, 16.0, 12.0), 4.0, soft);
-            }
-        }
-        "world_clock" => {
-            c.text("KUL  09:41", Rect::new(tile.x + 10.0, tile.y + 8.0, tile.w - 20.0, 12.0), &TextStyle::new(8.5).weight(Weight::Semibold).color(bright));
-            c.text("TYO  10:41", Rect::new(tile.x + 10.0, tile.y + 22.0, tile.w - 20.0, 12.0), &TextStyle::new(8.5).color(dim));
-            c.text("LON  02:41", Rect::new(tile.x + 10.0, tile.y + 36.0, tile.w - 20.0, 12.0), &TextStyle::new(8.5).color(dim));
-        }
-        "prayer" => {
-            c.text("Asar · 4:32 PM", Rect::new(tile.x + 10.0, tile.y + tile.h * 0.22, tile.w - 20.0, 13.0), &TextStyle::new(9.5).weight(Weight::Semibold).color(Color::hex(0x30D158)));
-            c.fill_rrect(Rect::new(tile.x + 10.0, tile.bottom() - 14.0, tile.w - 20.0, 4.0), 2.0, soft);
-            c.fill_rrect(Rect::new(tile.x + 10.0, tile.bottom() - 14.0, (tile.w - 20.0) * 0.62, 4.0), 2.0, Color::hex(0x30D158));
-        }
-        "system" => {
-            let bars = [("CPU", 0.42f32, Color::hex(0x64D2FF)), ("RAM", 0.68, accent), ("DSK", 0.54, Color::hex(0x30D158))];
-            for (i, (lbl, pct, col)) in bars.iter().enumerate() {
-                let y = tile.y + 8.0 + i as f32 * 13.0;
-                c.text(lbl, Rect::new(tile.x + 8.0, y, 24.0, 10.0), &TextStyle::new(8.0).color(dim));
-                let bw = (tile.w - 42.0).max(16.0);
-                c.fill_rrect(Rect::new(tile.x + 34.0, y + 3.0, bw, 4.0), 2.0, soft);
-                c.fill_rrect(Rect::new(tile.x + 34.0, y + 3.0, bw * *pct, 4.0), 2.0, *col);
-            }
-        }
-        "tasks" => {
-            for i in 0..3 {
-                let y = tile.y + 9.0 + i as f32 * 13.0;
-                c.stroke_circle(Point::new(tile.x + 13.0, y + 4.0), 3.5, if i == 0 { accent } else { dim }, 1.2);
-                c.fill_rrect(Rect::new(tile.x + 22.0, y + 2.0, (tile.w - 36.0 - i as f32 * 10.0).max(16.0), 4.0), 2.0, if i == 0 { bright } else { soft });
-            }
-        }
-        "hw_strip" => {
-            c.text("144 FPS  ·  CPU 28%  ·  RAM 62%", tile.inset(6.0, 0.0), &TextStyle::new(8.5).weight(Weight::Semibold).color(bright).align(Align::Center));
-        }
-        "fps" => {
-            c.text("144", Rect::new(tile.x, tile.y + tile.h * 0.18, tile.w, 18.0), &TextStyle::new(15.0).weight(Weight::Bold).color(Color::hex(0x30D158)).align(Align::Center));
-            c.text("FPS", Rect::new(tile.x, tile.y + tile.h * 0.58, tile.w, 12.0), &TextStyle::new(8.5).color(dim).align(Align::Center));
-        }
-        _ => {
-            c.text(kind, tile, &TextStyle::new(9.0).color(dim).align(Align::Center));
-        }
-    }
+    let prev = c.save_transform();
+    c.translate(ox, oy);
+    c.scale_about(Point::new(0.0, 0.0), scale);
+    c.clip(tr);
+    DockWidgets::draw_tile_surface_and_content(
+        c,
+        tr,
+        kind,
+        look,
+        &t,
+        &live,
+        &net,
+        0.34,
+        0.62,
+        0.54,
+        9.8,
+        184,
+        OptimizeState::Idle,
+        "",
+        1.0,
+        0.35,
+    );
+    c.unclip();
+    c.restore_transform(prev);
 }
 
 /// All selectable Desktop Widget types (id, display label).
@@ -1509,40 +1469,24 @@ impl DockWidgets {
             let dirty_rect = RECT { left: 0, top: 0, right: w_px, bottom: h_px };
             let Ok(mut c) = gfx.begin(dirty_rect) else { continue };
 
-            // True Halo Island Liquid Glass / Theme card
-            if look.material == halo_core::look::Material::Glass {
-                Self::draw_glass_tile(&mut c, tr, look);
-            } else {
-                crate::pill::shape::draw_body(&mut c, tr, WIDGET_RADIUS, look.ground, Some(look.border));
-            }
-
-            match kind {
-                "clock" => Self::draw_analog_clock(&mut c, tr, &t, look),
-                "digital_clock" => Self::draw_digital_clock(&mut c, tr, &t, look, &live),
-                "clock_weather" => Self::draw_clock_weather_tile(&mut c, tr, &t, look, &live, weather_phase),
-                "date" | "calendar" => Self::draw_date_tile(&mut c, tr, &t, look),
-                "battery" => Self::draw_battery_tile(&mut c, tr, look, &live),
-                "battery_wide" => Self::draw_battery_wide_tile(&mut c, tr, look, &live),
-                "system" => Self::draw_system_tile_stats(&mut c, tr, look, &live, cpu, mem, disk, mem_used_gb, disk_free_gb),
-                "hw_strip" => Self::draw_hw_strip_tile(&mut c, tr, &live, cpu, mem, disk),
-                "fps" => Self::draw_fps_tile(&mut c, tr, look, &live, cpu, mem),
-                "media" => Self::draw_media_tile(&mut c, tr, look, &live, &lyric_prev_anim, lyric_fade),
-                "lyric_editorial" => Self::draw_lyric_editorial(&mut c, tr, look, &live, &lyric_prev_anim, lyric_fade),
-                "lyric_sleeve" => Self::draw_lyric_sleeve(&mut c, tr, look, &live, &lyric_prev_anim, lyric_fade),
-                "lyric_compact" => Self::draw_lyric_compact(&mut c, tr, look, &live, &lyric_prev_anim, lyric_fade),
-                "weather" => Self::draw_weather_tile(&mut c, tr, look, &live, &t, weather_phase),
-                "daylight" => Self::draw_daylight_tile(&mut c, tr, look, &t),
-                "world_clock" => Self::draw_world_clock_tile(&mut c, tr, look, &t),
-                "optimize" => Self::draw_optimize_tile(&mut c, tr, look, mem, opt_state, false),
-                "optimize_compact" => Self::draw_optimize_tile(&mut c, tr, look, mem, opt_state, true),
-                "network" => Self::draw_network_tile(&mut c, tr, look, &net),
-                "focus" => Self::draw_focus_tile(&mut c, tr, look, &live),
-                "tasks" => Self::draw_tasks_tile(&mut c, tr, &t, look, &live),
-                "prayer" => Self::draw_prayer_tile(&mut c, tr, look, &live),
-                _ => {
-                    let _ = (mem_used_gb, disk_free_gb);
-                }
-            }
+            Self::draw_tile_surface_and_content(
+                &mut c,
+                tr,
+                kind,
+                look,
+                &t,
+                &live,
+                &net,
+                cpu,
+                mem,
+                disk,
+                mem_used_gb,
+                disk_free_gb,
+                opt_state,
+                &lyric_prev_anim,
+                lyric_fade,
+                weather_phase,
+            );
 
             drop(c);
             let _ = gfx.end();
@@ -1554,6 +1498,60 @@ impl DockWidgets {
             }
         }
         self.dirty = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tile_surface_and_content(
+        c: &mut Canvas<'_>,
+        tr: Rect,
+        kind: &str,
+        look: &'static Look,
+        t: &LocalDateTime,
+        live: &WidgetLiveData,
+        net: &NetTelemetry,
+        cpu: f32,
+        mem: f32,
+        disk: f32,
+        mem_used_gb: f32,
+        disk_free_gb: u64,
+        opt_state: OptimizeState,
+        lyric_prev_anim: &str,
+        lyric_fade: f32,
+        weather_phase: f32,
+    ) {
+        if look.material == halo_core::look::Material::Glass {
+            Self::draw_glass_tile(c, tr, look);
+        } else {
+            crate::pill::shape::draw_body(c, tr, WIDGET_RADIUS, look.ground, Some(look.border));
+        }
+
+        match kind {
+            "clock" => Self::draw_analog_clock(c, tr, t, look),
+            "digital_clock" => Self::draw_digital_clock(c, tr, t, look, live),
+            "clock_weather" => Self::draw_clock_weather_tile(c, tr, t, look, live, weather_phase),
+            "date" | "calendar" => Self::draw_date_tile(c, tr, t, look),
+            "battery" => Self::draw_battery_tile(c, tr, look, live),
+            "battery_wide" => Self::draw_battery_wide_tile(c, tr, look, live),
+            "system" => Self::draw_system_tile_stats(c, tr, look, live, cpu, mem, disk, mem_used_gb, disk_free_gb),
+            "hw_strip" => Self::draw_hw_strip_tile(c, tr, live, cpu, mem, disk),
+            "fps" => Self::draw_fps_tile(c, tr, look, live, cpu, mem),
+            "media" => Self::draw_media_tile(c, tr, look, live, lyric_prev_anim, lyric_fade),
+            "lyric_editorial" => Self::draw_lyric_editorial(c, tr, look, live, lyric_prev_anim, lyric_fade),
+            "lyric_sleeve" => Self::draw_lyric_sleeve(c, tr, look, live, lyric_prev_anim, lyric_fade),
+            "lyric_compact" => Self::draw_lyric_compact(c, tr, look, live, lyric_prev_anim, lyric_fade),
+            "weather" => Self::draw_weather_tile(c, tr, look, live, t, weather_phase),
+            "daylight" => Self::draw_daylight_tile(c, tr, look, t),
+            "world_clock" => Self::draw_world_clock_tile(c, tr, look, t),
+            "optimize" => Self::draw_optimize_tile(c, tr, look, mem, opt_state, false),
+            "optimize_compact" => Self::draw_optimize_tile(c, tr, look, mem, opt_state, true),
+            "network" => Self::draw_network_tile(c, tr, look, net),
+            "focus" => Self::draw_focus_tile(c, tr, look, live),
+            "tasks" => Self::draw_tasks_tile(c, tr, t, look, live),
+            "prayer" => Self::draw_prayer_tile(c, tr, look, live),
+            _ => {
+                let _ = (mem_used_gb, disk_free_gb);
+            }
+        }
     }
 
     fn draw_glass_tile(c: &mut Canvas<'_>, tr: Rect, look: &Look) {
@@ -3189,5 +3187,22 @@ mod tests {
         let snapped1 = snap_pos_to_grid(&mon, (30, 20), DesktopWidgetSize::Small2x2, &[]);
         let snapped2 = snap_pos_to_grid(&mon, (35, 25), DesktopWidgetSize::Small2x2, &[(snapped1, DesktopWidgetSize::Small2x2)]);
         assert_ne!(snapped1, snapped2, "grid snap must avoid overlapping an occupied cell");
+
+        // Verify right-edge flush alignment on a 125% DPI office laptop (1920x1080 @ 120 DPI).
+        let laptop = MonitorInfo {
+            handle: 2,
+            rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work: RECT { left: 0, top: 0, right: 1920, bottom: 1032 },
+            dpi: 120,
+        };
+        let scale = laptop.scale();
+        let margin = (20.0 * scale).round() as i32;
+        let pad = (WIDGET_PAD * scale).round() as i32;
+        let tile_px = (WIDGET_TILE * scale).round() as i32;
+        let (sx, _sy) = next_widget_spawn_pos_for_monitor(&laptop, &[], DesktopWidgetSize::Small2x2);
+        assert_eq!(sx + pad + tile_px, laptop.work.right - margin, "2x2 widget must sit flush at right margin on 125% DPI");
+        let (wx, _wy) = next_widget_spawn_pos_for_monitor(&laptop, &[], DesktopWidgetSize::Wide4x2);
+        let wide_px = tile_px * 2 + (WIDGET_GAP * scale).round() as i32;
+        assert_eq!(wx + pad + wide_px, laptop.work.right - margin, "4x2 widget must sit flush at right margin on 125% DPI");
     }
 }

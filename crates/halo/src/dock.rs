@@ -1086,6 +1086,9 @@ pub struct Dock {
     cfg: DockConfig,
     dirty: bool,
     mask: Option<(HitMask, f64)>,
+    snow: DockSnow,
+    snow_paused: bool,
+    snow_bounce_idx: Option<usize>,
 }
 
 impl Drop for Dock {
@@ -1196,6 +1199,9 @@ impl Dock {
             cfg: DockConfig::default(),
             dirty: true,
             mask: None,
+            snow: DockSnow::new(),
+            snow_paused: false,
+            snow_bounce_idx: None,
         })
     }
 
@@ -1399,8 +1405,12 @@ impl Dock {
         self.at.2 as f32 / self.scale().max(1.0)
     }
 
+    pub fn set_snow_paused(&mut self, paused: bool) {
+        self.snow_paused = paused;
+    }
+
     /// True only while a visual change, tuck, magnification spring, reorder shift, launch bounce,
-    /// or poof cloud needs vblank frames; false at rest so `FrameClock` parks at 0% CPU.
+    /// poof cloud, or seasonal Christmas snow needs vblank frames; false at rest so `FrameClock` parks at 0% CPU.
     pub fn needs_frame(&self) -> bool {
         !self.fs_hidden
             && (self.dirty
@@ -1410,7 +1420,8 @@ impl Dock {
                 || self.slot_x_offsets.iter().any(|s| !s.is_settled_eps(SLOT_SHIFT_EPS))
                 || self.bounces.iter().any(|&b| b > 0.0)
                 || !self.launching.is_empty()
-                || !self.poofs.is_empty())
+                || !self.poofs.is_empty()
+                || (!self.snow_paused && !self.tucked && christmas_snow_active()))
     }
 
     pub fn trigger_bounce(&mut self, index: usize, instant: bool) {
@@ -1420,6 +1431,9 @@ impl Dock {
             if let Some(b) = self.bounces.get_mut(index) {
                 *b = 0.001;
                 self.dirty = true;
+            }
+            if christmas_snow_active() {
+                self.snow_bounce_idx = Some(index);
             }
         }
     }
@@ -2512,6 +2526,17 @@ impl Dock {
         let drag_pos = if self.dragging_app { self.mouse } else { None };
         let drag_out = self.drag_out;
 
+        let snow_on = !self.snow_paused && christmas_snow_active() && tuck_t < 0.995;
+        if snow_on {
+            if let Some(bi) = self.snow_bounce_idx.take() {
+                if let Some(sr) = slot_rects.get(bi) {
+                    self.snow.disturb(shelf, sr.x + sr.w * 0.5, 46.0, 0.95);
+                }
+            }
+            let r = SHELF_R.min(shelf.h * 0.5);
+            self.snow.step(dt, now, shelf, r, self.mouse, instant);
+        }
+
         let Some(gfx) = self.gfx.as_mut() else { return };
         if !gfx.has_gpu() && shared.is_some() {
             gfx.set_shared_d3d(shared);
@@ -2570,6 +2595,7 @@ impl Dock {
                     drag_pos,
                     drag_out,
                     &self.poofs,
+                    if snow_on { Some(&self.snow) } else { None },
                     tray_rect,
                     &tray,
                     hovered_tray,
@@ -2685,23 +2711,25 @@ fn draw_liquid_glass_shelf(c: &mut Canvas<'_>, surf_w: f32, shelf: Rect, r: f32,
         c.stroke_rrect(shelf, r, border, 1.0);
         c.fill_rect(Rect::new(shelf.x + r, shelf.y + 0.5, (shelf.w - 2.0 * r).max(0.0), 1.0), Color::white(if light { 0.85 } else { 0.18 }));
     } else {
-        // Wizzly `.dock-glass.glass-frosted`: dual drop shadow + vertical slate gradient + top 38% frosted sheen + 1px specular border
-        c.rrect_shadow(shelf.offset(0.0, 3.0), r, Color::black(if light { 0.28 } else { 0.78 }), SHELF_SHADOW);
+        // Non-Glass themes (Classic, Halo, Diorama): match the Island's exact `look.ground` & `look.border`.
+        c.rrect_shadow(shelf.offset(0.0, 3.0), r, Color::black(if light { 0.24 } else { 0.78 }), SHELF_SHADOW);
         let segs = crate::pill::shape::segments(shelf, r);
-        let base = if light {
-            Color::rgba(0.95, 0.96, 0.99, 0.91)
-        } else if look.frame.is_some() {
-            look.ground.with_alpha(0.92)
-        } else {
-            Color::rgba(0.086, 0.094, 0.118, 0.88)
-        };
+        let base = look.ground.with_alpha(0.96);
         c.fill_rrect(shelf, r, base);
-        // Top-to-bottom Wizzly frosted sheen (`linear-gradient(#ffffff16 0%, #ffffff04 38%, #fff0 68%)`)
-        c.fill_path_fade(&segs, Color::white(1.0), shelf.y, shelf.y + shelf.h * 0.68, if light { 0.45 } else { 0.10 }, 0.0);
-        c.fill_path_fade(&segs, Color::black(1.0), shelf.y + shelf.h * 0.55, shelf.bottom(), 0.0, if light { 0.05 } else { 0.26 });
-        let border = if light { Color::white(0.78) } else { Color::white(0.16) };
+        // Subtle depth sheen that preserves the exact theme ground color (e.g. pure black in Classic).
+        c.fill_path_fade(&segs, Color::white(1.0), shelf.y, shelf.y + shelf.h * 0.45, if light { 0.18 } else { 0.04 }, 0.0);
+        let border = if let Some(frame) = look.frame {
+            frame.unlit.with_alpha(0.85)
+        } else {
+            look.border
+        };
         c.stroke_rrect(shelf, r, border, 1.0);
-        c.fill_rect(Rect::new(shelf.x + r, shelf.y + 0.5, (shelf.w - 2.0 * r).max(0.0), 1.0), Color::white(if light { 0.92 } else { 0.22 }));
+        let top_hi = if let Some(frame) = look.frame {
+            frame.lit.with_alpha(0.55)
+        } else {
+            Color::white(if light { 0.55 } else { 0.10 })
+        };
+        c.fill_rect(Rect::new(shelf.x + r, shelf.y + 0.5, (shelf.w - 2.0 * r).max(0.0), 1.0), top_hi);
     }
 
     // Subtle pointer-reactive #dockSpecular highlight along the top edge while hovering.
@@ -3187,6 +3215,417 @@ fn draw_trash_slot_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, _light: bool, i
     c.stroke_rrect(tile, tr, rim, 1.0);
 }
 
+// --------------------------------------------------------------- seasonal snow
+
+const SNOW_BINS: usize = 96;
+const SNOW_MAX_FLAKES: usize = 34;
+const SNOW_SPAWN_RATE: f32 = 14.0;
+const SNOW_MAX_PILE: f32 = 3.2;
+
+/// Seasonal Christmas snow on the dock: active through 26 Dec 2026 and
+/// automatically disappears starting 27/12/2026 (0% CPU & no drawing after).
+fn christmas_snow_active() -> bool {
+    let d = crate::clock::local_shown();
+    d.year == 2026 && d.month == 12 && d.day <= 26
+}
+
+#[derive(Clone, Copy)]
+struct SnowFlake {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    term_vy: f32,
+    r: f32,
+    mass: f32,
+    phase: f32,
+    flutter_freq: f32,
+    flutter_amp: f32,
+    alpha: f32,
+    age: f32,
+    fade_in: f32,
+}
+
+#[derive(Clone, Copy)]
+struct SnowPuff {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    r: f32,
+    life: f32,
+    max_life: f32,
+}
+
+struct DockSnow {
+    rng: u64,
+    pile: [f32; SNOW_BINS],
+    flakes: Vec<SnowFlake>,
+    puffs: Vec<SnowPuff>,
+    wind: f32,
+    spawn_accum: f32,
+    prev_mouse: Option<Point>,
+    mouse_vel: Point,
+    seeded: bool,
+}
+
+impl DockSnow {
+    fn new() -> Self {
+        Self {
+            rng: 0x9E37_79B9_7F4A_7C15,
+            pile: [0.0; SNOW_BINS],
+            flakes: Vec::new(),
+            puffs: Vec::new(),
+            wind: 6.0,
+            spawn_accum: 0.0,
+            prev_mouse: None,
+            mouse_vel: Point::new(0.0, 0.0),
+            seeded: false,
+        }
+    }
+
+    fn rand01(&mut self) -> f32 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        ((x >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    fn seed_initial(&mut self, shelf: Rect) {
+        self.seeded = true;
+        for i in 0..SNOW_BINS {
+            let u = i as f32 / (SNOW_BINS - 1) as f32;
+            let edge_fade = (u * std::f32::consts::PI).sin().max(0.0).powf(0.75);
+            let drift = 0.55 + 0.28 * (u * 9.5 + 0.6).sin() + 0.17 * (u * 21.0 - 1.1).cos();
+            self.pile[i] = (edge_fade * drift * 2.5).max(0.0);
+        }
+        self.flakes.clear();
+        for _ in 0..22 {
+            self.spawn_flake(shelf, true);
+        }
+    }
+
+    fn spawn_flake(&mut self, shelf: Rect, initial_spread: bool) {
+        let u = (self.rand01() - 0.5) * 2.0;
+        let spread = shelf.w * 0.54;
+        let x = shelf.x + shelf.w * 0.5 + u * spread;
+        let arch_h = 18.0 + (1.0 - u * u) * 44.0 + (self.rand01() - 0.5) * 18.0;
+        let y = if initial_spread {
+            shelf.y - self.rand01() * arch_h
+        } else {
+            shelf.y - arch_h
+        };
+        let r_raw = self.rand01();
+        let radius = 0.55 + (r_raw * r_raw) * 0.95;
+        let mass = 0.45 + (radius / 1.5);
+        let term_vy = 12.0 + mass * 16.0 + self.rand01() * 5.0;
+        let f = SnowFlake {
+            x,
+            y,
+            vx: self.wind * 0.35 + (self.rand01() - 0.5) * 8.0,
+            vy: term_vy * (0.7 + self.rand01() * 0.3),
+            term_vy,
+            r: radius,
+            mass,
+            phase: self.rand01() * std::f32::consts::TAU,
+            flutter_freq: 1.5 + self.rand01() * 2.2,
+            flutter_amp: 8.0 + (1.3 / mass) * 11.0,
+            alpha: 0.48 + (radius / 1.5) * 0.48,
+            age: if initial_spread { 1.0 } else { 0.0 },
+            fade_in: 0.55 + self.rand01() * 0.45,
+        };
+        self.flakes.push(f);
+    }
+
+    fn spawn_puff(&mut self, x: f32, y: f32, vx: f32, vy: f32, count: usize) {
+        for _ in 0..count {
+            if self.puffs.len() >= 48 {
+                break;
+            }
+            let ang = -std::f32::consts::PI * (0.15 + self.rand01() * 0.7);
+            let spd = 24.0 + self.rand01() * 58.0;
+            let max_life = 0.55 + self.rand01() * 0.45;
+            let puff = SnowPuff {
+                x: x + (self.rand01() - 0.5) * 14.0,
+                y: y + (self.rand01() - 0.5) * 3.0,
+                vx: vx * 0.35 + ang.cos() * spd + (self.rand01() - 0.5) * 18.0,
+                vy: vy * 0.25 + ang.sin() * spd - 8.0,
+                r: 0.55 + self.rand01() * 0.75,
+                life: max_life,
+                max_life,
+            };
+            self.puffs.push(puff);
+        }
+    }
+
+    fn disturb(&mut self, shelf: Rect, world_x: f32, radius_px: f32, strength: f32) {
+        let inset = 5.0;
+        let left_edge = shelf.x + inset;
+        let usable_w = (shelf.w - inset * 2.0).max(1.0);
+        for i in 0..SNOW_BINS {
+            let bx = left_edge + (i as f32 / (SNOW_BINS - 1) as f32) * usable_w;
+            let dist = (bx - world_x).abs();
+            if dist < radius_px && self.pile[i] > 0.25 {
+                let falloff = 1.0 - dist / radius_px;
+                let removed = (self.pile[i] * 0.55 * falloff * strength).min(self.pile[i]);
+                self.pile[i] -= removed;
+                if removed > 0.25 && self.rand01() < 0.65 {
+                    self.spawn_puff(bx, shelf.y - self.pile[i], (bx - world_x) * 1.3, -32.0 * strength, 2);
+                }
+            }
+        }
+    }
+
+    fn step(&mut self, dt: f32, now: f64, shelf: Rect, shelf_r: f32, mouse: Option<Point>, instant: bool) {
+        if !self.seeded && shelf.w > 20.0 {
+            self.seed_initial(shelf);
+        }
+        if instant || shelf.w <= 20.0 {
+            return;
+        }
+        let dt = dt.clamp(0.001, 0.05);
+        let t = now as f32;
+
+        // Cursor velocity & fast-swipe brushing along dock top edge
+        if let Some(m) = mouse {
+            if let Some(pm) = self.prev_mouse {
+                let ivx = ((m.x - pm.x) / dt).clamp(-900.0, 900.0);
+                let ivy = ((m.y - pm.y) / dt).clamp(-900.0, 900.0);
+                self.mouse_vel.x = self.mouse_vel.x * 0.6 + ivx * 0.4;
+                self.mouse_vel.y = self.mouse_vel.y * 0.6 + ivy * 0.4;
+                let spd = self.mouse_vel.x.hypot(self.mouse_vel.y);
+                if spd > 260.0 && (m.y - shelf.y).abs() < 26.0 && m.x > shelf.x && m.x < shelf.right() {
+                    self.disturb(shelf, m.x, 30.0, (spd / 900.0).min(1.0) * dt * 10.0);
+                }
+            }
+            self.prev_mouse = Some(m);
+        } else {
+            self.mouse_vel.x *= 0.85;
+            self.mouse_vel.y *= 0.85;
+            self.prev_mouse = None;
+        }
+
+        // Gentle ambient wind
+        let wind_target = (t * 0.22).sin() * 12.0 + (t * 0.57).cos() * 5.0;
+        self.wind += (wind_target - self.wind) * (dt * 1.8).min(1.0);
+
+        // Spawn flakes up to light cap
+        if self.flakes.len() < SNOW_MAX_FLAKES {
+            self.spawn_accum += SNOW_SPAWN_RATE * dt;
+            while self.spawn_accum >= 1.0 && self.flakes.len() < SNOW_MAX_FLAKES {
+                self.spawn_accum -= 1.0;
+                self.spawn_flake(shelf, false);
+            }
+        }
+
+        let inset = 5.0;
+        let left_edge = shelf.x + inset;
+        let usable_w = (shelf.w - inset * 2.0).max(1.0);
+        let bin_w = usable_w / (SNOW_BINS - 1) as f32;
+
+        // Update falling snowflakes
+        let mut i = self.flakes.len();
+        while i > 0 {
+            i -= 1;
+            let f = &mut self.flakes[i];
+            let flutter = (t * f.flutter_freq + f.phase).sin() * f.flutter_amp;
+            let target_vx = self.wind * (1.15 / f.mass) + flutter;
+            f.vx += (target_vx - f.vx) * (dt * 2.6).min(1.0);
+            f.vy += (f.term_vy - f.vy) * (dt * 3.0).min(1.0);
+
+            if let Some(m) = mouse {
+                let dx = f.x - m.x;
+                let dy = f.y - m.y;
+                let dsq = dx * dx + dy * dy;
+                let wake_r = 78.0f32;
+                if dsq < wake_r * wake_r && dsq > 1.0 {
+                    let dist = dsq.sqrt();
+                    let inf = 1.0 - dist / wake_r;
+                    let push = inf * inf * 230.0 / f.mass;
+                    f.vx += (dx / dist) * push * dt + self.mouse_vel.x * inf * 0.12 * dt * 10.0;
+                    f.vy += (dy / dist) * push * dt + self.mouse_vel.y * inf * 0.10 * dt * 10.0;
+                }
+            }
+
+            f.x += f.vx * dt;
+            f.y += f.vy * dt;
+            f.age += dt;
+
+            // Landing collision with dock rounded top rim heightmap
+            if f.x >= left_edge && f.x <= left_edge + usable_w && f.vy > 0.0 {
+                let bin = (((f.x - left_edge) / bin_w).round() as isize).clamp(0, (SNOW_BINS - 1) as isize) as usize;
+                let rim_y = dock_top_y(shelf, shelf_r, f.x);
+                let surface_y = rim_y - self.pile[bin] + 1.0;
+                if f.y + f.r >= surface_y && f.y <= rim_y + 10.0 {
+                    let deposit = f.r * 0.22;
+                    let max_h = SNOW_MAX_PILE * (((bin as f32 + 0.5) / SNOW_BINS as f32) * std::f32::consts::PI).sin().max(0.0);
+                    self.pile[bin] = (self.pile[bin] + deposit).min(max_h);
+                    if bin > 0 {
+                        self.pile[bin - 1] = (self.pile[bin - 1] + deposit * 0.5).min(max_h);
+                    }
+                    if bin + 1 < SNOW_BINS {
+                        self.pile[bin + 1] = (self.pile[bin + 1] + deposit * 0.5).min(max_h);
+                    }
+                    self.flakes.swap_remove(i);
+                    continue;
+                }
+            }
+
+            if f.y > shelf.bottom() + 14.0 || f.x < shelf.x - 95.0 || f.x > shelf.right() + 95.0 {
+                self.flakes.swap_remove(i);
+            }
+        }
+
+        // Update ballistic snow puffs
+        let mut j = self.puffs.len();
+        while j > 0 {
+            j -= 1;
+            let p = &mut self.puffs[j];
+            p.vy += 170.0 * dt;
+            p.vx += (self.wind * 0.4 - p.vx) * (dt * 2.5).min(1.0);
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.life -= dt;
+            if p.life <= 0.0 || p.y > shelf.bottom() + 10.0 {
+                self.puffs.swap_remove(j);
+            }
+        }
+
+        // Angle-of-repose relaxation so drifts slump smoothly into soft pillows
+        let max_slope = 0.45;
+        for _ in 0..2 {
+            for k in 1..(SNOW_BINS - 1) {
+                let dl = self.pile[k] - self.pile[k - 1];
+                let dr = self.pile[k] - self.pile[k + 1];
+                if dl > max_slope {
+                    let s = (dl - max_slope) * 0.28;
+                    self.pile[k] -= s;
+                    self.pile[k - 1] += s;
+                }
+                if dr > max_slope {
+                    let s = (dr - max_slope) * 0.28;
+                    self.pile[k] -= s;
+                    self.pile[k + 1] += s;
+                }
+            }
+        }
+        // Gentle melt & smooth corner taper
+        for k in 0..SNOW_BINS {
+            let u = k as f32 / (SNOW_BINS - 1) as f32;
+            let cap = (u * std::f32::consts::PI).sin().max(0.0) * SNOW_MAX_PILE;
+            if self.pile[k] > cap {
+                self.pile[k] += (cap - self.pile[k]) * (dt * 4.0).min(1.0);
+            }
+            self.pile[k] = (self.pile[k] - 0.06 * dt).max(0.0);
+        }
+    }
+
+    fn draw_cap(&self, c: &mut Canvas<'_>, shelf: Rect, r: f32, light: bool) {
+        let mut max_h = 0.0f32;
+        for &h in &self.pile {
+            if h > max_h {
+                max_h = h;
+            }
+        }
+        if max_h < 0.18 || shelf.w <= 20.0 {
+            return;
+        }
+
+        // 1) Soft frost mist inside the dock's rounded glass rim
+        let shelf_segs = crate::pill::shape::segments(shelf, r);
+        let mist_h = (5.0 + max_h * 2.2).min(16.0);
+        let mist_a = (max_h * 0.055).min(0.24);
+        c.fill_path_fade(
+            &shelf_segs,
+            Color::rgba(0.92, 0.96, 1.0, 1.0),
+            shelf.y,
+            shelf.y + mist_h,
+            mist_a,
+            0.0,
+        );
+
+        // 2) Organic snowdrift hugging the dock's exact rounded top contour
+        let inset = 5.0;
+        let left_edge = shelf.x + inset;
+        let usable_w = (shelf.w - inset * 2.0).max(1.0);
+        let bin_w = usable_w / (SNOW_BINS - 1) as f32;
+
+        let mut segs = Vec::with_capacity(SNOW_BINS * 2 + 4);
+        segs.push(Seg::MoveTo(left_edge, dock_top_y(shelf, r, left_edge) + 1.2));
+        for i in 0..SNOW_BINS {
+            let x = left_edge + i as f32 * bin_w;
+            let y = dock_top_y(shelf, r, x) - self.pile[i];
+            segs.push(Seg::LineTo(x, y));
+        }
+        let last_x = left_edge + usable_w;
+        segs.push(Seg::LineTo(last_x, dock_top_y(shelf, r, last_x) + 1.2));
+        for i in (0..SNOW_BINS).rev().step_by(2) {
+            let x = left_edge + i as f32 * bin_w;
+            let u = i as f32 / (SNOW_BINS - 1) as f32;
+            let edge_fade = (u * std::f32::consts::PI).sin().max(0.0);
+            let drape = edge_fade * (self.pile[i] * 0.65).min(4.5) * (0.72 + 0.28 * (i as f32 * 0.45).sin());
+            segs.push(Seg::LineTo(x, dock_top_y(shelf, r, x) + drape));
+        }
+        segs.push(Seg::Close);
+
+        let snow_col = if light {
+            Color::rgba(0.97, 0.99, 1.0, 1.0)
+        } else {
+            Color::rgba(0.94, 0.98, 1.0, 1.0)
+        };
+        c.fill_path_fade(&segs, snow_col, shelf.y - max_h - 1.0, shelf.y + 4.8, 0.92, 0.0);
+    }
+
+    fn draw_flakes(&self, c: &mut Canvas<'_>, shelf: Rect) {
+        let cx = shelf.x + shelf.w * 0.5;
+        let rx = (shelf.w * 0.58).max(1.0);
+        let ry = 76.0f32;
+        for f in &self.flakes {
+            let birth_fade = (f.age / f.fade_in).min(1.0);
+            let nx = (f.x - cx) / rx;
+            let ny = (f.y - (shelf.y + 10.0)).min(0.0) / ry;
+            let ellip = nx * nx + ny * ny;
+            let edge_fade = ((1.15 - ellip) / 0.45).clamp(0.0, 1.0);
+            let bottom_fade = if f.y > shelf.y + 16.0 {
+                (1.0 - (f.y - (shelf.y + 16.0)) / 32.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let a = f.alpha * birth_fade * edge_fade * bottom_fade;
+            if a <= 0.01 {
+                continue;
+            }
+            let pt = Point::new(f.x, f.y);
+            c.fill_circle(pt, f.r * 1.45, Color::rgba(0.88, 0.95, 1.0, a * 0.34));
+            c.fill_circle(pt, f.r, Color::rgba(1.0, 1.0, 1.0, a));
+        }
+        for p in &self.puffs {
+            let a = (p.life / p.max_life).clamp(0.0, 1.0) * 0.88;
+            if a <= 0.01 {
+                continue;
+            }
+            c.fill_circle(Point::new(p.x, p.y), p.r, Color::rgba(0.96, 0.99, 1.0, a));
+        }
+    }
+}
+
+/// Exact top-edge Y of the rounded dock shelf at world X (follows corner arcs).
+fn dock_top_y(shelf: Rect, r: f32, x: f32) -> f32 {
+    let left_arc = shelf.x + r;
+    let right_arc = shelf.right() - r;
+    if x < left_arc {
+        let dx = left_arc - x.max(shelf.x);
+        shelf.y + r - (r * r - dx * dx).max(0.0).sqrt()
+    } else if x > right_arc {
+        let dx = x.min(shelf.right()) - right_arc;
+        shelf.y + r - (r * r - dx * dx).max(0.0).sqrt()
+    } else {
+        shelf.y
+    }
+}
+
 fn draw_poof_effects(c: &mut Canvas<'_>, poofs: &[PoofEffect], light: bool) {
     for poof in poofs {
         for puff in &poof.puffs {
@@ -3259,6 +3698,7 @@ fn draw_dock(
     drag_pos: Option<Point>,
     drag_out: bool,
     poofs: &[PoofEffect],
+    snow: Option<&DockSnow>,
     tray_rect: Option<Rect>,
     tray: &DockTrayState,
     hovered_tray: Option<DockTrayZone>,
@@ -3275,6 +3715,9 @@ fn draw_dock(
             c.with_alpha(alpha, |c| {
                 let r = SHELF_R.min(shelf.h * 0.5);
                 draw_liquid_glass_shelf(c, surf_w, shelf, r, look, glass, spec_x);
+                if let Some(sn) = snow {
+                    sn.draw_cap(c, shelf, r, light);
+                }
 
                 let dot_y = shelf.bottom() - 4.5;
                 let dot_ink = theme_ink;
@@ -3759,6 +4202,9 @@ fn draw_dock(
                 }
                 if !poofs.is_empty() {
                     draw_poof_effects(c, poofs, light);
+                }
+                if let Some(sn) = snow {
+                    sn.draw_flakes(c, shelf);
                 }
             });
         }
@@ -8822,5 +9268,25 @@ mod tests {
         assert_eq!(ANCHOR_SLOTS.len(), 2);
         assert_eq!(ANCHOR_SLOTS[0].action, SlotAction::Launchpad);
         assert_eq!(ANCHOR_SLOTS[1].action, SlotAction::Spaces);
+    }
+
+    #[test]
+    fn christmas_dock_snow_date_gate_and_physics() {
+        use halo_core::datetime::LocalDateTime;
+        crate::clock::hold_local(Some(LocalDateTime { year: 2026, month: 12, day: 6, hour: 12, minute: 0, second: 0 }));
+        assert!(christmas_snow_active());
+        crate::clock::hold_local(Some(LocalDateTime { year: 2026, month: 12, day: 26, hour: 23, minute: 59, second: 0 }));
+        assert!(christmas_snow_active());
+        crate::clock::hold_local(Some(LocalDateTime { year: 2026, month: 12, day: 27, hour: 0, minute: 0, second: 0 }));
+        assert!(!christmas_snow_active());
+        crate::clock::hold_local(None);
+
+        let shelf = Rect::new(100.0, 80.0, 520.0, 62.0);
+        let mut snow = DockSnow::new();
+        snow.step(0.016, 1.0, shelf, 20.0, Some(Point::new(360.0, 72.0)), false);
+        assert!(snow.seeded);
+        assert!(!snow.flakes.is_empty());
+        snow.disturb(shelf, 360.0, 46.0, 1.0);
+        assert!(!snow.puffs.is_empty());
     }
 }

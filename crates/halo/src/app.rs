@@ -3190,7 +3190,13 @@ impl App {
             && !self.display_off
             && !self.fullscreen_on
             && !self.fullscreen_hidden;
+        let snow_paused = self.locked
+            || self.display_off
+            || self.st.power.saver
+            || self.reduce_motion
+            || self.selftest.is_some();
         if let Some(d) = self.dock.as_mut() {
+            d.set_snow_paused(snow_paused);
             d.sync_glass(copy_on, &self.sink, self.monitor.handle, shared.clone());
         }
         if let Some(s) = self.dock_stack.as_mut() {
@@ -4223,6 +4229,25 @@ impl App {
             // Seed starter independent widgets if none exist yet.
             if self.st.settings.desktop_widgets.is_empty() {
                 self.st.settings.desktop_widgets = crate::dock_widgets::default_desktop_widgets(&self.monitor);
+                self.save_settings();
+            }
+            // Resolve any newly added widgets (`WIDGET_AUTO_POS`) onto the monitor's right-aligned DPI grid.
+            let mut placed_new = false;
+            for idx in 0..self.st.settings.desktop_widgets.len() {
+                let w = &self.st.settings.desktop_widgets[idx];
+                if w.x == crate::dock_widgets::WIDGET_AUTO_POS || w.y == crate::dock_widgets::WIDGET_AUTO_POS {
+                    let size = w.size;
+                    let (nx, ny) = crate::dock_widgets::next_widget_spawn_pos_for_monitor(
+                        &self.monitor,
+                        &self.st.settings.desktop_widgets,
+                        size,
+                    );
+                    self.st.settings.desktop_widgets[idx].x = nx;
+                    self.st.settings.desktop_widgets[idx].y = ny;
+                    placed_new = true;
+                }
+            }
+            if placed_new {
                 self.save_settings();
             }
             let look = self.dock_look();
@@ -5569,13 +5594,6 @@ impl App {
                 // Nobody can see it: old news by the time they're back; initial seed stays silent.
                 if !first && self.st.settings.hud_wifi && !self.locked && !self.display_off {
                     self.st.offer_popup(HudKind::Wifi { connected: w.connected, ssid, internet: w.internet });
-                }
-            }
-            AppEvent::Privacy { cam, mic } => {
-                if self.st.privacy_cam != cam || self.st.privacy_mic != mic {
-                    self.st.privacy_cam = cam;
-                    self.st.privacy_mic = mic;
-                    self.request_frame();
                 }
             }
             AppEvent::UsbEjected { letter, ok, err } => {
@@ -8365,7 +8383,7 @@ impl App {
                 }
                 let mut bs = BeamState::default();
                 if self.selftest.is_some() {
-                    bs.error = Some("LAN Beam is off in the self-test.".into());
+                    bs.error = Some("Nearby is off in the self-test.".into());
                 } else {
                     let inbox = paths::shelf_folder_dir(&self.st.settings.shelf_folder);
                     match services::lan_beam::LanBeam::start(self.sink.clone(), inbox) {
@@ -8405,7 +8423,7 @@ impl App {
                 let paths: Vec<PathBuf> = self.st.store.shelf.paths().into_iter().map(PathBuf::from).collect();
                 if paths.is_empty() {
                     if let Some(bs) = self.st.beam.as_mut() {
-                        bs.outcome = Some(("Shelf has no files to beam.".into(), false, self.st.now + 5.0));
+                        bs.outcome = Some(("Shelf has no files to send.".into(), false, self.st.now + 5.0));
                     }
                     return;
                 }

@@ -929,9 +929,6 @@ pub struct AppState {
     /// (`halo_core::popups::Queue`).
     pub popups: halo_core::popups::Queue<HudKind>,
     pub notice: Option<Notice>,
-    /// Live privacy indicator dot state: camera (green) and microphone (orange).
-    pub privacy_cam: bool,
-    pub privacy_mic: bool,
     /// Transient startup greeting ("hello" / "Welcome"); `None` at rest.
     pub greeting: Option<Greeting>,
     /// The System page's readings and their last minute (empty while it's closed).
@@ -1069,8 +1066,6 @@ impl AppState {
             hud: None,
             popups: Default::default(),
             notice: None,
-            privacy_cam: false,
-            privacy_mic: false,
             greeting: None,
             system: halo_core::sysmon::Monitor::default(),
             game: GameState::default(),

@@ -12,7 +12,7 @@ Target amd64-unicode
 SetCompressor /SOLID lzma
 
 !define APPNAME "Halo Island"
-!define VERSION "0.3.3"
+!define VERSION "0.3.4"
 !define PUBLISHER "kolijijani"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Halo"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"

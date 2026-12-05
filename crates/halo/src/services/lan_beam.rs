@@ -514,7 +514,7 @@ fn send_files_sync(
         files.push((p.clone(), sanitize_filename(&name), len));
     }
     if files.is_empty() {
-        return Err("No files on Shelf to send (folders aren't beamed).".into());
+        return Err("No files on Shelf to send (folders aren't supported).".into());
     }
 
     let addr: SocketAddr = format!("{ip}:{port}")

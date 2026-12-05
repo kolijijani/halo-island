@@ -3234,6 +3234,17 @@ fn draw_widget_gallery(ui: &mut Ui, st: &mut AppState, size: halo_core::settings
         let entries = crate::dock_widgets::widgets_for_size(size);
         let at_limit = st.settings.desktop_widgets.len() >= MAX_DESKTOP_WIDGETS;
         let accent = st.accent;
+        let widget_look = match st.settings.dock_theme {
+            halo_core::settings::DockThemeMode::LiquidGlass => halo_core::look::glass(st.app_light),
+            halo_core::settings::DockThemeMode::Classic => &halo_core::look::CLASSIC,
+            halo_core::settings::DockThemeMode::FollowIsland => {
+                if st.settings.notch_theme == halo_core::settings::NotchTheme::Glass {
+                    halo_core::look::glass(st.app_light)
+                } else {
+                    crate::pill::look(st, false)
+                }
+            }
+        };
         let col_w = (r.w - WIDGET_CARD_GAP) * 0.5;
         let top_y = r.y + GROUP_TITLE_H;
         let mut add_kind: Option<&'static str> = None;
@@ -3252,10 +3263,10 @@ fn draw_widget_gallery(ui: &mut Ui, st: &mut AppState, size: halo_core::settings
             }
             fill_group(ui, card, sf.group);
 
-            // Visual preview area
+            // Visual preview area (exact WYSIWYG scaled desktop widget renderer)
             let preview_r = Rect::new(card.x + 10.0, card.y + 8.0, card.w - 20.0, 74.0);
             ui.c.fill_rrect(preview_r, 10.0, Color::rgba(0.0, 0.0, 0.0, 0.22));
-            crate::dock_widgets::draw_widget_preview(ui.c, preview_r, entry.id, entry.size, accent);
+            crate::dock_widgets::draw_widget_preview(ui.c, preview_r, entry.id, entry.size, widget_look);
 
             // Footer: name + subtitle + Add pill
             let btn_lbl = if at_limit { "Max 10" } else { "+ Add" };
@@ -3276,13 +3287,12 @@ fn draw_widget_gallery(ui: &mut Ui, st: &mut AppState, size: halo_core::settings
         if let Some(kind) = add_kind {
             if st.settings.desktop_widgets.len() < MAX_DESKTOP_WIDGETS {
                 let next_id = st.settings.desktop_widgets.iter().map(|w| w.id).max().unwrap_or(0).saturating_add(1);
-                let (x, y) = crate::dock_widgets::next_widget_spawn_pos(&st.settings.desktop_widgets, size);
                 st.settings.desktop_widgets.push(DesktopWidgetItem {
                     id: next_id,
                     kind: kind.into(),
                     size,
-                    x,
-                    y,
+                    x: crate::dock_widgets::WIDGET_AUTO_POS,
+                    y: crate::dock_widgets::WIDGET_AUTO_POS,
                 });
                 st.settings.dock_widgets = true;
                 st.cmd(Command::SaveSettings);

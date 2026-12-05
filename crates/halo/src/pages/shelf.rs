@@ -68,7 +68,7 @@ const QR_BOX: f32 = 128.0;
 const QR_MARGIN: f32 = 6.0;
 /// The Phone tile beside the drop zone on an empty shelf.
 const PHONE_TILE_W: f32 = 196.0;
-/// Phone pairing (`services::pairdrop`) is disabled (removed from Island UI).
+/// Pairing (`services::pairdrop`) is hidden until a hosted meeting server is configured.
 const PAIRING: bool = false;
 /// What the phone panel calls this computer.
 const THIS_COMPUTER: &str = if cfg!(windows) { "this PC" } else { "this Mac" };
@@ -285,10 +285,20 @@ fn apply(st: &mut AppState, l: &mut Local, items: &[ShelfItem], actions: Vec<Act
     let now = st.now;
     for a in actions {
         match a {
-            Action::PhoneOpen => st.cmd(Command::Phone(PhoneCmd::Open)),
+            Action::PhoneOpen => {
+                if st.beam.is_some() {
+                    st.cmd(Command::Beam(BeamCmd::Close));
+                }
+                st.cmd(Command::Phone(PhoneCmd::Open));
+            }
             Action::PhoneClose => st.cmd(Command::Phone(PhoneCmd::Close)),
             Action::PhoneAnswer(id, accept) => st.cmd(Command::Phone(PhoneCmd::Answer { id, accept })),
-            Action::BeamOpen => st.cmd(Command::Beam(BeamCmd::Open)),
+            Action::BeamOpen => {
+                if st.phone.is_some() {
+                    st.cmd(Command::Phone(PhoneCmd::Close));
+                }
+                st.cmd(Command::Beam(BeamCmd::Open));
+            }
             Action::BeamClose => st.cmd(Command::Beam(BeamCmd::Close)),
             Action::BeamSendClipboard(ip, port, peer_name) => st.cmd(Command::Beam(BeamCmd::SendClipboard { ip, port, peer_name })),
             Action::BeamSendShelf(ip, port, peer_name) => st.cmd(Command::Beam(BeamCmd::SendShelf { ip, port, peer_name })),
@@ -582,11 +592,31 @@ fn draw_header(ui: &mut Ui, st: &AppState, l: &Local, head: Rect, items: &[Shelf
         }
         right = undo_r.x;
     }
+    // Phone drop: send from or save to a phone (the panel opens below).
+    if st.phone.is_none() {
+        let phone_w = ui.pill_width("Phone", true, true);
+        let gap = if right < head.right() { PILL_GAP } else { 0.0 };
+        let phone_r = Rect::new(right - gap - phone_w, head.y, phone_w, PILL_SMALL);
+        if scaled(ui, phone_r.center(), e.pop(0.14), |ui| ui.pill(wid("shelf.phone"), phone_r, "Phone", Some(Icon::Phone), PillStyle::Utility)).clicked {
+            actions.push(Action::PhoneOpen);
+        }
+        right = phone_r.x;
+    }
+    // PC-to-PC Nearby toggle pill right beside Phone (0% idle until opened).
+    let beam_on = st.beam.is_some();
+    let beam_w = ui.pill_width("Nearby", true, true);
+    let gap = if right < head.right() { PILL_GAP } else { 0.0 };
+    let beam_r = Rect::new(right - gap - beam_w, head.y, beam_w, PILL_SMALL);
+    let beam_style = if beam_on { PillStyle::UtilityAccent(st.accent) } else { PillStyle::Utility };
+    if scaled(ui, beam_r.center(), e.pop(0.16), |ui| ui.pill(wid("shelf.beam"), beam_r, "Nearby", Some(Icon::Wifi), beam_style)).clicked {
+        actions.push(if beam_on { Action::BeamClose } else { Action::BeamOpen });
+    }
+    right = beam_r.x;
+
     // Shelf folder: click to change watched folder, right-click to open it.
     let folder_w = ui.pill_width("Folder", true, true);
-    let gap = if right < head.right() { PILL_GAP } else { 0.0 };
-    let folder_r = Rect::new(right - gap - folder_w, head.y, folder_w, PILL_SMALL);
-    let folder_resp = scaled(ui, folder_r.center(), e.pop(0.16), |ui| {
+    let folder_r = Rect::new(right - PILL_GAP - folder_w, head.y, folder_w, PILL_SMALL);
+    let folder_resp = scaled(ui, folder_r.center(), e.pop(0.20), |ui| {
         ui.pill(wid("shelf.folder"), folder_r, "Folder", Some(Icon::Folder), PillStyle::Utility)
     });
     if folder_resp.clicked {
@@ -595,16 +625,6 @@ fn draw_header(ui: &mut Ui, st: &AppState, l: &Local, head: Rect, items: &[Shelf
         actions.push(Action::OpenFolder);
     }
     right = folder_r.x;
-
-    // PC-to-PC LAN Beam toggle pill (0% idle until opened).
-    let beam_on = st.beam.is_some();
-    let beam_w = ui.pill_width("Beam", true, true);
-    let beam_r = Rect::new(right - PILL_GAP - beam_w, head.y, beam_w, PILL_SMALL);
-    let beam_style = if beam_on { PillStyle::UtilityAccent(st.accent) } else { PillStyle::Utility };
-    if scaled(ui, beam_r.center(), e.pop(0.20), |ui| ui.pill(wid("shelf.beam"), beam_r, "Beam", Some(Icon::Wifi), beam_style)).clicked {
-        actions.push(if beam_on { Action::BeamClose } else { Action::BeamOpen });
-    }
-    right = beam_r.x;
 
     // No instructions by default: the row only describes the hovered tile
     // (where it lives) or a full shelf.
@@ -679,8 +699,16 @@ fn draw_empty(ui: &mut Ui, st: &AppState, l: &Local, area: Rect, card: Option<(R
     let accent = st.accent;
     // Same bottom edge as the drop overlay over a filled shelf.
     let full = Rect::new(area.x, area.y + TOP, area.w, (area.h - TOP - 4.0).max(0.0));
-    // Full-width drop zone (Phone drop / scan-to-pair removed).
-    let zone = full;
+    // The Phone tile shares the row until Phone drop is open.
+    let zone = if st.phone.is_none() {
+        let tile = Rect::new(full.right() - PHONE_TILE_W, full.y, PHONE_TILE_W, full.h);
+        if rise(ui, e.pop(0.08), |ui| draw_phone_tile(ui, tile, 1.0 - g, card)) {
+            actions.push(Action::PhoneOpen);
+        }
+        Rect::new(full.x, full.y, (full.w - PHONE_TILE_W - PILL_GAP).max(0.0), full.h)
+    } else {
+        full
+    };
     let fill = Color::lerp(Color::white(0.03), accent.with_alpha(0.10), g);
     let stroke = Color::lerp(Color::white(0.12), accent.with_alpha(0.9), g);
     rise(ui, e.pop(0.0), |ui| drop_zone(ui, card, zone, 18.0, fill, stroke));
@@ -709,7 +737,7 @@ fn draw_empty(ui: &mut Ui, st: &AppState, l: &Local, area: Rect, card: Option<(R
         ui.c.text(hint, Rect::new(zone.x + 16.0, c.y + 16.0, zone.w - 32.0, 18.0), &TextStyle::footnote().color(palette::TEXT_DIM).center());
         if g < 0.5 {
             let fw = ui.pill_width("Folder", true, true);
-            let bw = ui.pill_width("Beam", true, true);
+            let bw = ui.pill_width("Nearby", true, true);
             let total_w = fw + PILL_GAP + bw;
             let py = zone.bottom() - PILL_SMALL - 8.0;
             let fr = Rect::new(c.x - total_w / 2.0, py, fw, PILL_SMALL);
@@ -722,7 +750,7 @@ fn draw_empty(ui: &mut Ui, st: &AppState, l: &Local, area: Rect, card: Option<(R
             let beam_on = st.beam.is_some();
             let br = Rect::new(fr.right() + PILL_GAP, py, bw, PILL_SMALL);
             let bstyle = if beam_on { PillStyle::UtilityAccent(accent) } else { PillStyle::Utility };
-            if ui.pill(wid("shelf.empty.beam"), br, "Beam", Some(Icon::Wifi), bstyle).clicked {
+            if ui.pill(wid("shelf.empty.beam"), br, "Nearby", Some(Icon::Wifi), bstyle).clicked {
                 actions.push(if beam_on { Action::BeamClose } else { Action::BeamOpen });
             }
         }
@@ -814,8 +842,8 @@ fn draw_beam(
     let dot_c = Point::new(inner.x + 5.0, inner.y + PILL_SMALL / 2.0);
     ui.c.fill_circle(dot_c, 4.0, dot_col);
     let title = match &bm.ip {
-        Some(ip) if !bm.pc_name.is_empty() => format!("LAN Beam · {} ({ip})", bm.pc_name),
-        _ => "LAN Beam".to_string(),
+        Some(ip) if !bm.pc_name.is_empty() => format!("Nearby · {} ({ip})", bm.pc_name),
+        _ => "Nearby".to_string(),
     };
     ui.c.text(
         &title,
@@ -849,7 +877,7 @@ fn draw_beam(
             &TextStyle::body().color(palette::TEXT_DIM).center(),
         );
         ui.c.text(
-            "Open Beam on another PC to send clipboard or Shelf files",
+            "Open Nearby on another PC to send clipboard or Shelf files",
             Rect::new(body.x, cy + 4.0, body.w, 16.0),
             &TextStyle::caption().color(palette::TEXT_FAINT).center(),
         );
