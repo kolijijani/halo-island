@@ -3,7 +3,7 @@
 
 use crate::activities::{self, Mode};
 use crate::clock;
-use crate::commands::{Command, MediaCmd, NotifyCmd, HaloCmd, PairCmd, PhoneCmd, UsageCmd};
+use crate::commands::{BeamCmd, Command, MediaCmd, NotifyCmd, HaloCmd, PairCmd, PhoneCmd, UsageCmd};
 use crate::events::{AppEvent, AppleMusicStatus, EventSink, HaloEvent, SendHwnd, WM_APP_APPBAR, WM_APP_DOCK_CLICK, WM_APP_DOCK_WIN_KEY, WM_APP_EVENT, WM_APP_FRAME, WM_APP_TRAY};
 use crate::gfx::{px_rect, px_union, scale_about, union_rect, Canvas, Gfx, HitMask};
 use crate::icons::Icon;
@@ -17,7 +17,7 @@ use crate::services::{self, Services};
 use crate::settings_host::{self, SettingsWindow};
 use crate::settings_window::Section;
 use crate::state::{
-    AppState, FpsAccess, HudKind, InlineAction, Locate, LyricsState, LyricsStatus, Notice, NoticeAction, NotifyAccess, HaloLink, PairedPhone, PhoneAsk,
+    AppState, BeamState, FpsAccess, HudKind, InlineAction, Locate, LyricsState, LyricsStatus, Notice, NoticeAction, NotifyAccess, HaloLink, PairedPhone, PhoneAsk,
     PhoneDrop, PhoneTransfer, PhoneView, PrayerState,
 };
 use crate::tray::{self, Tray};
@@ -836,6 +836,11 @@ pub struct App {
     caps: halo_core::popups::CapsLock,
     /// First microphone mute report seeds state silently (no pop-up at start).
     mic_known: bool,
+    /// Tracks whether the previous foreground app was a meeting/presentation session
+    /// so we auto-pause music only on entry (not repeatedly).
+    was_quiet_session: bool,
+    /// Last removable USB drive letter plugged in (for 1-click safe eject).
+    last_usb_drive: Option<char>,
     /// Last display brightness reported by `WM_POWERBROADCAST` (None until seeded).
     last_brightness: Option<f32>,
     /// Windows' Animation effects are off (Settings › Accessibility ›
@@ -865,6 +870,8 @@ pub struct App {
     menu_open: bool,
     /// Phone drop's web server while the Shelf's phone panel is open.
     phone: Option<services::phonedrop::PhoneDrop>,
+    /// PC-to-PC LAN Beam service while the Shelf's Beam panel is open (0% idle when None).
+    beam: Option<services::lan_beam::LanBeam>,
     /// The Shelf paths last handed to it (to notice changes).
     phone_offer: Vec<String>,
     /// The Shelf paths last handed to the paired-phones service.
@@ -1110,6 +1117,8 @@ impl App {
             caps_listens: false,
             caps: Default::default(),
             mic_known: false,
+            was_quiet_session: false,
+            last_usb_drive: None,
             last_brightness: None,
             reduce_motion: crate::settings_host::animations_off(),
             locked: false,
@@ -1123,6 +1132,7 @@ impl App {
             left_at: f64::NEG_INFINITY,
             menu_open: false,
             phone: None,
+            beam: None,
             phone_offer: Vec::new(),
             pair_offer: None,
             laid_floating: false,
@@ -1515,6 +1525,10 @@ impl App {
                 }
                 Some(NoticeAction::OpenApp(id)) => {
                     shell::open_app(&id);
+                    opened = true;
+                }
+                Some(NoticeAction::OpenDrive(letter)) => {
+                    shell::open(&format!("{letter}:\\"));
                     opened = true;
                 }
                 None => {}
@@ -2052,6 +2066,49 @@ impl App {
                     self.toggle_dock_launchpad();
                 }
                 Some(LRESULT(0))
+            }
+            services::usb::WM_DEVICECHANGE => {
+                if let Some(ev) = services::usb::handle_device_change(wp, lp) {
+                    match ev {
+                        services::usb::UsbEvent::Arrived { letter, label } => {
+                            self.last_usb_drive = Some(letter);
+                            if !self.locked && !self.display_off {
+                                self.st.notify(
+                                    Icon::Disk,
+                                    palette::GREEN,
+                                    format!("{label} ({letter}:)"),
+                                    "USB drive connected",
+                                    10.0,
+                                    Some(NoticeAction::OpenDrive(letter)),
+                                );
+                                self.st.set_notice_inline(InlineAction::EjectUsb);
+                                self.update_due();
+                                self.request_frame();
+                            }
+                        }
+                        services::usb::UsbEvent::Removed { letter } => {
+                            if self.last_usb_drive == Some(letter) {
+                                self.last_usb_drive = None;
+                                if !self.locked
+                                    && !self.display_off
+                                    && self.st.notice.as_ref().is_none_or(|n| n.title != "Safely ejected")
+                                {
+                                    self.st.notify(
+                                        Icon::Disk,
+                                        palette::TEXT_DIM,
+                                        format!("USB Drive ({letter}:)"),
+                                        "Disconnected",
+                                        3.0,
+                                        None,
+                                    );
+                                    self.update_due();
+                                    self.request_frame();
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(LRESULT(1))
             }
             WM_POWERBROADCAST => {
                 if let Some(on) = services::power::display_state_change(wp, lp) {
@@ -5427,8 +5484,22 @@ impl App {
                             self.st.mascot.greet(self.st.now);
                         }
                         self.st.show_hud(HudKind::Charging { percent: p.percent, plugged: p.on_ac }, 2.2);
-                    } else if !p.on_ac && ((old.percent > 20 && p.percent <= 20) || (old.percent > 10 && p.percent <= 10)) {
+                    } else if !p.on_ac
+                        && ((old.percent > 20 && p.percent <= 20)
+                            || (old.percent > 15 && p.percent <= 15)
+                            || (old.percent > 10 && p.percent <= 10))
+                    {
+                        if !self.locked && !self.display_off {
+                            self.st.mascot.greet(self.st.now);
+                        }
                         self.st.show_hud(HudKind::LowBattery { percent: p.percent }, 4.0);
+                    } else if p.on_ac
+                        && ((old.percent < 80 && p.percent >= 80) || (old.percent < 100 && p.percent >= 100))
+                    {
+                        if !self.locked && !self.display_off {
+                            self.st.mascot.greet(self.st.now);
+                        }
+                        self.st.show_hud(HudKind::Charging { percent: p.percent, plugged: true }, 3.0);
                     }
                 }
                 if self.st.settings.hud_power_mode && p.saver != old.saver && !self.locked && !self.display_off {
@@ -5461,6 +5532,20 @@ impl App {
             AppEvent::BluetoothBatteries(list) => {
                 if self.bt_batteries != list {
                     self.bt_batteries = list;
+                    // Backfill battery % on an active Bluetooth connect HUD if it arrived without one.
+                    if let Some(ref mut hud) = self.st.hud {
+                        if let HudKind::Bluetooth { name, connected: true, battery, .. } = &mut hud.kind {
+                            if battery.is_none() {
+                                if let Some((_, pct, _)) = self.bt_batteries.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
+                                    *battery = Some(*pct);
+                                    if self.bt_name.eq_ignore_ascii_case(name) {
+                                        self.bt_battery = Some(*pct);
+                                    }
+                                    self.request_frame();
+                                }
+                            }
+                        }
+                    }
                     if self.dock_widgets.is_some() {
                         let live = self.dock_widget_live_data();
                         if let Some(w) = self.dock_widgets.as_mut() {
@@ -5475,15 +5560,49 @@ impl App {
                 let first = self.wifi_connected.is_none();
                 self.wifi_connected = Some(w.connected);
                 let d = services::network::query_details();
-                self.wifi_ssid = d.ssid.or_else(|| w.ssid.clone()).unwrap_or_default();
+                let ssid = d.ssid.or_else(|| w.ssid.clone());
+                self.wifi_ssid = ssid.clone().unwrap_or_default();
                 self.wifi_internet = Some(w.internet);
                 self.wifi_signal = d.signal_pct;
                 self.wifi_security = d.security;
                 self.sync_dock_tray();
                 // Nobody can see it: old news by the time they're back; initial seed stays silent.
                 if !first && self.st.settings.hud_wifi && !self.locked && !self.display_off {
-                    self.st.offer_popup(HudKind::Wifi { connected: w.connected, ssid: w.ssid, internet: w.internet });
+                    self.st.offer_popup(HudKind::Wifi { connected: w.connected, ssid, internet: w.internet });
                 }
+            }
+            AppEvent::Privacy { cam, mic } => {
+                if self.st.privacy_cam != cam || self.st.privacy_mic != mic {
+                    self.st.privacy_cam = cam;
+                    self.st.privacy_mic = mic;
+                    self.request_frame();
+                }
+            }
+            AppEvent::UsbEjected { letter, ok, err } => {
+                if ok {
+                    if self.last_usb_drive == Some(letter) {
+                        self.last_usb_drive = None;
+                    }
+                    self.st.notify(
+                        Icon::Check,
+                        palette::GREEN,
+                        "Safely ejected",
+                        format!("You can remove {letter}: now"),
+                        3.5,
+                        None,
+                    );
+                } else {
+                    self.st.notify(
+                        Icon::Disk,
+                        palette::RED,
+                        format!("Couldn't eject {letter}:"),
+                        err.unwrap_or_else(|| "Drive is in use".to_string()),
+                        4.5,
+                        None,
+                    );
+                }
+                self.update_due();
+                self.request_frame();
             }
             AppEvent::Fullscreen(on) => {
                 self.fullscreen_on = on;
@@ -5504,6 +5623,22 @@ impl App {
                 }
                 self.sync_dock_autohide(false);
                 self.start_raises();
+                let quiet_now = services::fullscreen::in_quiet_session();
+                if quiet_now && !self.was_quiet_session {
+                    if self.st.media.as_ref().is_some_and(|m| m.timeline.playing) {
+                        if let Some(s) = self.services.as_ref() {
+                            s.media_cmd(MediaCmd::PlayPause);
+                        }
+                        if let Some(ms) = self.st.media.as_mut() {
+                            let now = self.st.now;
+                            ms.timeline.position_s = ms.timeline.position_at(now);
+                            ms.timeline.sampled_at = now;
+                            ms.timeline.playing = false;
+                            self.st.media_paused_at = Some(now);
+                        }
+                    }
+                }
+                self.was_quiet_session = quiet_now;
             }
             AppEvent::DockAppsChanged => {
                 if self.dock_genie.is_some() {
@@ -5698,6 +5833,7 @@ impl App {
             }
             AppEvent::AppleMusic(status) => self.on_apple_music(status),
             AppEvent::Phone(e) => self.on_phone(e),
+            AppEvent::Beam(e) => self.on_beam(e),
             AppEvent::Paired(e) => self.on_paired(e),
             AppEvent::Halo(ev) => self.on_halo(ev),
             AppEvent::Autostart(on) => self.st.ui.autostart = Some(on),
@@ -7631,6 +7767,23 @@ impl App {
             self.expand();
             return;
         }
+        if a == InlineAction::EjectUsb {
+            if let Some(letter) = self.last_usb_drive {
+                if let Some(n) = self.st.notice.as_mut() {
+                    n.subtitle = format!("Ejecting {letter}:...");
+                    n.inline = None;
+                    n.until = self.st.now + 8.0;
+                }
+                let sink = self.sink.clone();
+                let _ = std::thread::Builder::new().name("halo-usb-eject".into()).spawn(move || {
+                    match services::usb::eject_drive(letter) {
+                        Ok(()) => sink.send(AppEvent::UsbEjected { letter, ok: true, err: None }),
+                        Err(e) => sink.send(AppEvent::UsbEjected { letter, ok: false, err: Some(e) }),
+                    }
+                });
+            }
+            return;
+        }
         if a == InlineAction::StopAdzan {
             self.adzan.stop();
             self.st.prayer.adzan = false;
@@ -7668,7 +7821,7 @@ impl App {
         }
         match a {
             InlineAction::StartFocus => st.pomodoro.start(st.now),
-            InlineAction::ShowAmount | InlineAction::StopAdzan | InlineAction::Hide | InlineAction::WhatsNew | InlineAction::Open | InlineAction::DownloadClip | InlineAction::TranslateClip => {}
+            InlineAction::ShowAmount | InlineAction::StopAdzan | InlineAction::Hide | InlineAction::WhatsNew | InlineAction::Open | InlineAction::DownloadClip | InlineAction::TranslateClip | InlineAction::EjectUsb => {}
         }
         let until = st.now + INLINE_DONE_S;
         if let Some(n) = st.notice.as_mut() {
@@ -8075,6 +8228,14 @@ impl App {
                 Command::Power(action) => {
                     services::power::execute(action);
                 }
+                Command::SetPowerPlan(plan) => {
+                    if services::power::set_power_plan(plan) {
+                        self.st.ui.power_plan = Some(plan);
+                        if self.st.settings.hud_power_mode && !self.locked && !self.display_off {
+                            self.st.offer_popup(HudKind::PowerMode { label: plan.label().into() });
+                        }
+                    }
+                }
                 Command::Play(s) => services::sound::play(s),
                 Command::OpenUrl(u) => shell::open(&u),
                 Command::RedeemLicense(code) => {
@@ -8101,6 +8262,7 @@ impl App {
                     crate::autostart::report(self.sink.clone(), Some(on));
                 }
                 Command::Phone(c) => self.phone_cmd(c),
+                Command::Beam(c) => self.beam_cmd(c),
                 Command::Pair(c) => self.pair_cmd(c),
                 Command::Usage(c) => self.usage_cmd(c),
                 // The self-test's pictures use the files it seeds (none from the website).
@@ -8195,6 +8357,142 @@ impl App {
 
     /// The QR code waits for a phone, or a phone waits for an answer (Shelf
     /// page only), or a reading is under way (Script page only).
+    fn beam_cmd(&mut self, c: BeamCmd) {
+        match c {
+            BeamCmd::Open => {
+                if let Some(old) = self.beam.take() {
+                    old.stop();
+                }
+                let mut bs = BeamState::default();
+                if self.selftest.is_some() {
+                    bs.error = Some("LAN Beam is off in the self-test.".into());
+                } else {
+                    let inbox = paths::shelf_folder_dir(&self.st.settings.shelf_folder);
+                    match services::lan_beam::LanBeam::start(self.sink.clone(), inbox) {
+                        Ok(svc) => {
+                            bs.pc_name = svc.pc_name().to_string();
+                            bs.ip = Some(svc.ip_string());
+                            self.beam = Some(svc);
+                        }
+                        Err(e) => {
+                            bs.pc_name = services::phonedrop::pc_name();
+                            bs.error = Some(e);
+                        }
+                    }
+                }
+                self.st.beam = Some(bs);
+            }
+            BeamCmd::Close => {
+                if let Some(old) = self.beam.take() {
+                    old.stop();
+                }
+                self.st.beam = None;
+                self.maybe_schedule_collapse();
+            }
+            BeamCmd::SendClipboard { ip, port, peer_name } => {
+                let text = services::clipboard::read_text(self.hwnd).unwrap_or_default();
+                if text.trim().is_empty() {
+                    if let Some(bs) = self.st.beam.as_mut() {
+                        bs.outcome = Some(("Clipboard is empty.".into(), false, self.st.now + 5.0));
+                    }
+                    return;
+                }
+                if let Some(svc) = &self.beam {
+                    svc.send_text(ip, port, peer_name, text);
+                }
+            }
+            BeamCmd::SendShelf { ip, port, peer_name } => {
+                let paths: Vec<PathBuf> = self.st.store.shelf.paths().into_iter().map(PathBuf::from).collect();
+                if paths.is_empty() {
+                    if let Some(bs) = self.st.beam.as_mut() {
+                        bs.outcome = Some(("Shelf has no files to beam.".into(), false, self.st.now + 5.0));
+                    }
+                    return;
+                }
+                if let Some(svc) = &self.beam {
+                    svc.send_files(ip, port, peer_name, paths);
+                }
+            }
+            BeamCmd::Answer { id, accept } => {
+                if let Some(svc) = &self.beam {
+                    svc.answer(id, accept);
+                }
+                if let Some(bs) = self.st.beam.as_mut() {
+                    if let Some(offer) = bs.pending.take_if(|o| o.id == id) {
+                        if !accept {
+                            bs.outcome = Some((format!("Declined {} from {}", offer.label, offer.from), false, self.st.now + 5.0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_beam(&mut self, ev: services::lan_beam::BeamEvent) {
+        use services::lan_beam::BeamEvent;
+        let now = self.st.now;
+        let until = now + 6.0;
+        match ev {
+            BeamEvent::Peers(peers) => {
+                if let Some(bs) = self.st.beam.as_mut() {
+                    bs.peers = peers;
+                }
+            }
+            BeamEvent::Offer(offer) => {
+                if let Some(bs) = self.st.beam.as_mut() {
+                    bs.pending = Some(offer);
+                }
+            }
+            BeamEvent::OfferCancelled(id) => {
+                if let Some(bs) = self.st.beam.as_mut() {
+                    let _ = bs.pending.take_if(|o| o.id == id);
+                }
+            }
+            BeamEvent::Progress(msg) => {
+                if let Some(bs) = self.st.beam.as_mut() {
+                    bs.busy = Some(msg);
+                }
+            }
+            BeamEvent::ReceivedText { from, text } => {
+                services::clipboard::set_text(self.hwnd, &text);
+                if let Some(bs) = self.st.beam.as_mut() {
+                    bs.busy = None;
+                    bs.outcome = Some((format!("Copied clipboard text from {from}"), true, until));
+                }
+                self.st.toast(format!("Copied text from {from}"));
+            }
+            BeamEvent::ReceivedFiles { from, paths } => {
+                let n = paths.len();
+                if n > 0 {
+                    self.st.store.shelf.add_paths(&paths, self.st.unix);
+                    self.st.save();
+                }
+                let msg = if n == 1 {
+                    format!("Received 1 file from {from}")
+                } else {
+                    format!("Received {n} files from {from}")
+                };
+                if let Some(bs) = self.st.beam.as_mut() {
+                    bs.busy = None;
+                    bs.outcome = Some((msg.clone(), true, until));
+                }
+                self.st.toast(msg);
+            }
+            BeamEvent::Sent { to, summary } => {
+                if let Some(bs) = self.st.beam.as_mut() {
+                    bs.busy = None;
+                    bs.outcome = Some((format!("Sent {summary} to {to}"), true, until));
+                }
+            }
+            BeamEvent::Error(err) => {
+                if let Some(bs) = self.st.beam.as_mut() {
+                    bs.busy = None;
+                    bs.outcome = Some((err, false, until));
+                }
+            }
+        }
+    }
+
     fn phone_holds(&self) -> bool {
         self.st.page_holds_island()
     }

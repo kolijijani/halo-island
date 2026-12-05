@@ -139,13 +139,35 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, m: &Mode, body: Rect) -> bool {
     if !on(st.settings.notch_type) {
         return false;
     }
-    match m {
+    let drawn = match m {
         Mode::Idle => idle::draw(ui, st, body),
         Mode::Activity(Activity::Media) => media::draw(ui, st, body),
         Mode::Activity(a) => live::draw(ui, st, *a, body),
         Mode::Hud(t) => hud::draw(ui, st, *t, body),
         Mode::Notice => notice::draw(ui, st, body),
-        Mode::Greeting | Mode::Expanded(_) | Mode::Aside => false,
+        Mode::Greeting | Mode::Expanded(_) | Mode::Aside => return false,
+    };
+    if drawn && (st.privacy_cam || st.privacy_mic) {
+        draw_privacy_dots(ui, st, body);
+    }
+    drawn
+}
+
+/// Draw macOS-style green (camera) / orange (microphone) privacy indicator dots
+/// on the top-right edge of the collapsed pill.
+fn draw_privacy_dots(ui: &mut Ui, st: &AppState, body: Rect) {
+    use halo_core::geom::{palette, Point};
+    let r = 2.75;
+    let y = body.y + 7.5;
+    let mut x = body.right() - 10.0;
+    if st.privacy_mic {
+        ui.c.fill_circle(Point::new(x, y), r + 1.5, palette::ORANGE.with_alpha(0.28));
+        ui.c.fill_circle(Point::new(x, y), r, palette::ORANGE);
+        x -= 8.0;
+    }
+    if st.privacy_cam {
+        ui.c.fill_circle(Point::new(x, y), r + 1.5, palette::GREEN.with_alpha(0.28));
+        ui.c.fill_circle(Point::new(x, y), r, palette::GREEN);
     }
 }
 

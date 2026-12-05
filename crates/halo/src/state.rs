@@ -176,6 +176,8 @@ pub enum NoticeAction {
     /// Open the app another app's notification came from (its
     /// AppUserModelID; Notifications). The island stays closed.
     OpenApp(String),
+    /// Open a removable USB drive letter in Explorer (`E:\`).
+    OpenDrive(char),
 }
 
 /// A one-click action shown as a small pill inside a notice (doesn't expand).
@@ -199,6 +201,8 @@ pub enum InlineAction {
     DownloadClip,
     /// Open Translate for the foreign text currently in the clipboard.
     TranslateClip,
+    /// Safely eject the last plugged-in removable USB drive.
+    EjectUsb,
 }
 
 /// Whether this copy may read other apps' notifications (the Notifications
@@ -328,6 +332,41 @@ pub struct PairedPhone {
 
 /// Phone drop while the Shelf's phone panel is open: the link, its QR code
 /// and what the phone is doing (`services::phonedrop` runs the server).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeamKind {
+    Text,
+    Files,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeamPeer {
+    pub name: String,
+    pub ip: String,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeamOffer {
+    pub id: u64,
+    pub from: String,
+    pub kind: BeamKind,
+    pub label: String,
+    pub bytes: u64,
+    pub count: usize,
+}
+
+/// PC-to-PC LAN Beam state while its Shelf panel is open.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BeamState {
+    pub pc_name: String,
+    pub ip: Option<String>,
+    pub error: Option<String>,
+    pub peers: Vec<BeamPeer>,
+    pub pending: Option<BeamOffer>,
+    pub busy: Option<String>,
+    pub outcome: Option<(String, bool, f64)>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PhoneDrop {
     pub view: PhoneView,
@@ -500,6 +539,7 @@ pub struct PageUiState {
     pub power_menu_open: bool,
     pub power_menu_since: f64,
     pub power_confirm: Option<crate::commands::PowerAction>,
+    pub power_plan: Option<crate::commands::PowerPlan>,
     pub power_busy_until: f64,
     /// Header tab being dragged to reorder: `(tab, moved_past_threshold)`.
     pub tab_drag: Option<(PageKind, bool)>,
@@ -889,6 +929,9 @@ pub struct AppState {
     /// (`halo_core::popups::Queue`).
     pub popups: halo_core::popups::Queue<HudKind>,
     pub notice: Option<Notice>,
+    /// Live privacy indicator dot state: camera (green) and microphone (orange).
+    pub privacy_cam: bool,
+    pub privacy_mic: bool,
     /// Transient startup greeting ("hello" / "Welcome"); `None` at rest.
     pub greeting: Option<Greeting>,
     /// The System page's readings and their last minute (empty while it's closed).
@@ -932,6 +975,8 @@ pub struct AppState {
     pub drag_hover: bool,
     /// Phone drop, while it's open.
     pub phone: Option<PhoneDrop>,
+    /// PC-to-PC LAN Beam, while its panel is open in Shelf.
+    pub beam: Option<BeamState>,
     /// Paired phones, newest first (`services::pairdrop`).
     pub paired: Vec<PairedPhone>,
     /// Whether the meeting server answers (None = not asked yet: no pairs).
@@ -993,9 +1038,14 @@ impl AppState {
         self.page == PageKind::Script && self.script.active
     }
 
+    /// PC-to-PC LAN Beam keeps the open island from closing while its panel is open on Shelf.
+    pub fn beam_holds_island(&self) -> bool {
+        self.page == PageKind::Shelf && self.beam.is_some()
+    }
+
     /// Something on the page on screen keeps the open island from closing.
     pub fn page_holds_island(&self) -> bool {
-        self.phone_holds_island() || self.script_holds_island()
+        self.phone_holds_island() || self.beam_holds_island() || self.script_holds_island()
     }
 
     pub fn new(settings: Settings, store: Store) -> Self {
@@ -1019,6 +1069,8 @@ impl AppState {
             hud: None,
             popups: Default::default(),
             notice: None,
+            privacy_cam: false,
+            privacy_mic: false,
             greeting: None,
             system: halo_core::sysmon::Monitor::default(),
             game: GameState::default(),
@@ -1040,6 +1092,7 @@ impl AppState {
             aside: false,
             drag_hover: false,
             phone: None,
+            beam: None,
             paired: Vec::new(),
             pair_server: None,
             halo_account: HaloState::default(),

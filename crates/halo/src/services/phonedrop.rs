@@ -116,7 +116,7 @@ pub(crate) fn pc_name() -> String {
 /// adapter that is up and has a gateway, Wi-Fi first, then Ethernet,
 /// private ranges before anything else (VPN and Tailscale addresses sort
 /// last). Falls back to the address Windows would use for the internet.
-fn lan_ipv4() -> Option<Ipv4Addr> {
+pub(crate) fn lan_ipv4() -> Option<Ipv4Addr> {
     let mut best: Option<(i32, Ipv4Addr)> = None;
     for (if_type, gateway, ip) in adapter_ipv4s() {
         let score = rank(if_type, gateway, ip);

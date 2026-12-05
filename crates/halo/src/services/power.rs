@@ -1,7 +1,7 @@
 //! Battery / charging state (`GetSystemPowerStatus`), change notifications,
 //! and native Win32 system power actions (Shutdown, Restart, Sleep, Lock).
 
-use crate::commands::PowerAction;
+use crate::commands::{PowerAction, PowerPlan};
 use crate::state::PowerState;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
@@ -26,6 +26,52 @@ use windows::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_WINDOW_HANDLE, PBT_P
 extern "system" {
     fn LockWorkStation() -> i32;
     fn ExitWindowsEx(flags: u32, reason: u32) -> i32;
+}
+
+#[link(name = "powrprof")]
+extern "system" {
+    fn PowerSetActiveScheme(user_root_power_key: isize, scheme_guid: *const GUID) -> u32;
+    fn PowerGetActiveScheme(user_root_power_key: isize, active_policy_guid: *mut *mut GUID) -> u32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+}
+
+const GUID_POWER_SAVER: GUID = GUID::from_u128(0xa1841308_3541_4fab_bc81_f71556f20b4a);
+const GUID_POWER_BALANCED: GUID = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
+const GUID_POWER_HIGH: GUID = GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
+
+/// Read the active Windows power plan (on-demand when opening the power popover).
+pub fn active_power_plan() -> Option<PowerPlan> {
+    unsafe {
+        let mut ptr: *mut GUID = std::ptr::null_mut();
+        if PowerGetActiveScheme(0, &mut ptr) != 0 || ptr.is_null() {
+            return None;
+        }
+        let g = *ptr;
+        LocalFree(ptr.cast());
+        if g == GUID_POWER_SAVER {
+            Some(PowerPlan::Saver)
+        } else if g == GUID_POWER_BALANCED {
+            Some(PowerPlan::Balanced)
+        } else if g == GUID_POWER_HIGH {
+            Some(PowerPlan::High)
+        } else {
+            None
+        }
+    }
+}
+
+/// Switch the active Windows power plan via `PowerSetActiveScheme`.
+pub fn set_power_plan(plan: PowerPlan) -> bool {
+    let guid = match plan {
+        PowerPlan::Saver => GUID_POWER_SAVER,
+        PowerPlan::Balanced => GUID_POWER_BALANCED,
+        PowerPlan::High => GUID_POWER_HIGH,
+    };
+    unsafe { PowerSetActiveScheme(0, &guid) == 0 }
 }
 
 const EWX_SHUTDOWN: u32 = 0x0000_0001;

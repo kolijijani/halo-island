@@ -1114,6 +1114,10 @@ pub(crate) fn draw_header(ui: &mut Ui, st: &mut AppState, r: Rect, page: PageKin
             st.ui.power_confirm = None;
             st.ui.tab_more_open = false;
             st.ui.power_menu_since = ui.now;
+            #[cfg(windows)]
+            if st.ui.power_menu_open {
+                st.ui.power_plan = crate::services::power::active_power_plan();
+            }
             ui.request_anim();
         }
         if st.ui.power_menu_open {
@@ -1210,11 +1214,17 @@ pub(crate) fn draw_power_popover(ui: &mut Ui, st: &mut AppState, body: Rect, anc
     const POP_R: f32 = 16.0;
     const POP_DUR: f64 = 0.22;
 
+    const PLAN_H: f32 = 24.0;
+    const PLAN_GAP: f32 = 6.0;
     let confirming = st.ui.power_confirm;
     let (pop_w, pop_h) = if confirming.is_some() {
         (208.0, 112.0)
     } else {
-        (2.0 * TILE_W + TILE_GAP + 2.0 * POP_PAD, 2.0 * TILE_H + TILE_GAP + 2.0 * POP_PAD)
+        #[cfg(windows)]
+        let extra = PLAN_H + PLAN_GAP;
+        #[cfg(not(windows))]
+        let extra = 0.0;
+        (2.0 * TILE_W + TILE_GAP + 2.0 * POP_PAD, 2.0 * TILE_H + TILE_GAP + 2.0 * POP_PAD + extra)
     };
     let x = (anchor.center().x - pop_w / 2.0).clamp(body.x + 12.0, (body.right() - 12.0 - pop_w).max(body.x + 12.0));
     let y = (anchor.bottom() + 4.0).min((body.bottom() - 8.0 - pop_h).max(body.y + 42.0));
@@ -1325,6 +1335,39 @@ pub(crate) fn draw_power_popover(ui: &mut Ui, st: &mut AppState, body: Rect, anc
                     st.ui.power_confirm = Some(action);
                 } else {
                     trigger_power_action(st, ui.now, action);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            use crate::commands::PowerPlan;
+            const PLANS: [PowerPlan; 3] = [PowerPlan::Saver, PowerPlan::Balanced, PowerPlan::High];
+            let py = snap(pop_r.y + POP_PAD + 2.0 * TILE_H + TILE_GAP + PLAN_GAP, scale);
+            let row_w = pop_r.w - 2.0 * POP_PAD;
+            let seg_gap = 3.0;
+            let seg_w = (row_w - 2.0 * seg_gap) / 3.0;
+            for (i, &plan) in PLANS.iter().enumerate() {
+                let sx = snap(pop_r.x + POP_PAD + i as f32 * (seg_w + seg_gap), scale);
+                let sr = Rect::new(sx, py, snap(seg_w, scale), PLAN_H);
+                let active = st.ui.power_plan == Some(plan);
+                let resp = ui.button(wid_n("power.plan", i as u64), sr);
+                let fill = if active {
+                    palette::BLUE.with_alpha(0.22)
+                } else if resp.pressed || resp.hovered {
+                    palette::SURFACE_HOVER
+                } else {
+                    palette::SURFACE
+                };
+                ui.c.fill_rrect(sr, 7.0, fill);
+                if active {
+                    ui.c.stroke_rrect(sr, 7.0, palette::BLUE.with_alpha(0.55), 1.0);
+                }
+                let col = if active || resp.hovered { palette::TEXT } else { palette::TEXT_DIM };
+                ui.c.text(plan.short_label(), sr, &TextStyle::caption().color(col).center());
+                if resp.clicked {
+                    st.ui.power_plan = Some(plan);
+                    st.ui.power_menu_open = false;
+                    st.cmd(Command::SetPowerPlan(plan));
                 }
             }
         }

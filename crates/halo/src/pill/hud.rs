@@ -452,8 +452,9 @@ fn toggle(ui: &mut Ui, st: &AppState, body: Rect, k: &HudKind, p: &Pose) {
     let c = Point::new(body.x + body.h / 2.0, cy);
     let icon = crate::activities::toggle_glyph(k).0;
     let fill = match k {
-        HudKind::Mic { muted: true } => palette::RED,
-        HudKind::Mic { muted: false } | HudKind::PowerMode { .. } => palette::GREEN,
+        HudKind::Mic { muted: true } | HudKind::Wifi { connected: false, .. } => palette::RED,
+        HudKind::Wifi { connected: true, internet: false, .. } => palette::ORANGE,
+        HudKind::Mic { muted: false } | HudKind::PowerMode { .. } | HudKind::Wifi { connected: true, internet: true, .. } => palette::GREEN,
         _ => st.accent,
     };
     disc(ui, c, DISC / 2.0, icon, DISC_GLYPH, fill, ink_on(fill), p);

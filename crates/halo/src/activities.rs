@@ -1440,8 +1440,8 @@ fn inline_done(st: &AppState, a: InlineAction) -> bool {
         InlineAction::StopAdzan => !st.prayer.adzan,
         // Done once clicked: the app puts the check in the notice's icon.
         InlineAction::WhatsNew => st.notice.as_ref().is_some_and(|n| n.icon == Icon::Check),
-        // Hide, Open, DownloadClip and TranslateClip act at once.
-        InlineAction::Hide | InlineAction::Open | InlineAction::DownloadClip | InlineAction::TranslateClip => false,
+        // Hide, Open, DownloadClip, TranslateClip and EjectUsb act at once.
+        InlineAction::Hide | InlineAction::Open | InlineAction::DownloadClip | InlineAction::TranslateClip | InlineAction::EjectUsb => false,
     }
 }
 
@@ -1493,6 +1493,7 @@ pub(crate) fn inline_look(st: &AppState, n: &Notice, a: InlineAction) -> (&'stat
         InlineAction::Open => ("Open", Some(Icon::Open), n.color),
         InlineAction::DownloadClip => ("Download?", Some(Icon::Download), n.color),
         InlineAction::TranslateClip => ("Translate?", Some(Icon::Clipboard), n.color),
+        InlineAction::EjectUsb => ("Eject", Some(Icon::Disk), palette::ORANGE),
         InlineAction::Hide => ("Hide", None, palette::TEXT_DIM),
     }
 }

@@ -2555,7 +2555,7 @@ impl App {
             match n.action {
                 Some(NoticeAction::OpenPage(p)) => self.st.page = p,
                 Some(NoticeAction::OpenUpdate) => self.st.open_update(),
-                Some(NoticeAction::OpenApp(_)) => {}
+                Some(NoticeAction::OpenApp(_)) | Some(NoticeAction::OpenDrive(_)) => {}
                 Some(NoticeAction::StartFocus) => {
                     self.st.page = PageKind::Focus;
                     if !self.st.pomodoro.is_active() {
@@ -2849,7 +2849,7 @@ impl App {
         }
         match a {
             InlineAction::StartFocus => st.pomodoro.start(st.now),
-            InlineAction::ShowAmount | InlineAction::StopAdzan | InlineAction::Hide | InlineAction::WhatsNew | InlineAction::Open | InlineAction::DownloadClip | InlineAction::TranslateClip => {}
+            InlineAction::ShowAmount | InlineAction::StopAdzan | InlineAction::Hide | InlineAction::WhatsNew | InlineAction::Open | InlineAction::DownloadClip | InlineAction::TranslateClip | InlineAction::EjectUsb => {}
         }
         let until = st.now + INLINE_DONE_S;
         if let Some(n) = st.notice.as_mut() {
@@ -2944,6 +2944,7 @@ impl App {
                 Command::Power(action) => {
                     services::power::execute(action);
                 }
+                Command::SetPowerPlan(_) => {}
                 Command::Play(s) => services::play(s == Sound::Chime),
                 Command::OpenUrl(u) => services::open(&u),
                 Command::RedeemLicense(code) => {
@@ -2973,6 +2974,7 @@ impl App {
                     self.refresh_menu();
                 }
                 Command::Phone(c) => self.phone_cmd(c),
+                Command::Beam(_) => {}
                 // Paired phones come to the Mac in a later slice (its Shelf
                 // shows no Pair a phone yet).
                 Command::Pair(_) => {}

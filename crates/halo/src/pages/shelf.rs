@@ -19,12 +19,12 @@
 
 use super::entrance::{hover, rise, scaled, Entrance};
 use super::PageKind;
-use crate::commands::{Command, PairCmd, PhoneCmd};
+use crate::commands::{BeamCmd, Command, PairCmd, PhoneCmd};
 use crate::dragdrop;
 use crate::gfx::{Image, ImageData, TextStyle, Weight};
 use crate::icons::Icon;
 use crate::services::imaging::{self, PathKind};
-use crate::state::{AppState, PairedPhone, PhoneDrop, PhoneView};
+use crate::state::{AppState, BeamState, PairedPhone, PhoneDrop, PhoneView};
 use crate::ui::{wid, wid_n, PillStyle, Ui, WidgetId, PILL_GAP, PILL_SMALL};
 use halo_core::geom::{palette, Color, Point, Rect};
 use halo_core::phonedrop::{fmt_bytes, QrMatrix};
@@ -60,14 +60,16 @@ const DROP_LABEL: &str = "Drop to add to Shelf";
 const PHONE_GAP: f32 = 12.0;
 const PHONE_H: f32 = 152.0;
 const PHONE_R: f32 = 18.0;
+/// The PC-to-PC LAN Beam panel under the shelf while Beam is open.
+const BEAM_GAP: f32 = 12.0;
+const BEAM_H: f32 = 136.0;
 /// White square behind the QR code, and the light margin inside it.
 const QR_BOX: f32 = 128.0;
 const QR_MARGIN: f32 = 6.0;
 /// The Phone tile beside the drop zone on an empty shelf.
 const PHONE_TILE_W: f32 = 196.0;
-/// Pairing (`services::pairdrop`) is built only in the Windows app so far;
-/// elsewhere the phone panel has Done alone.
-const PAIRING: bool = cfg!(windows);
+/// Phone pairing (`services::pairdrop`) is disabled (removed from Island UI).
+const PAIRING: bool = false;
 /// What the phone panel calls this computer.
 const THIS_COMPUTER: &str = if cfg!(windows) { "this PC" } else { "this Mac" };
 /// What to allow if the system asks about Phone drop's incoming connections.
@@ -76,7 +78,9 @@ const ALLOW_HINT: &str = if cfg!(windows) { "If Windows asks, allow Halo Island 
 pub const PHONE_OUTCOME_S: f64 = 8.0;
 
 pub fn height(st: &AppState) -> f32 {
-    if st.phone.is_some() {
+    if st.beam.is_some() {
+        PAGE_H + BEAM_GAP + BEAM_H
+    } else if st.phone.is_some() {
         PAGE_H + PHONE_GAP + PHONE_H
     } else {
         PAGE_H
@@ -118,6 +122,11 @@ enum Action {
     PhoneOpen,
     PhoneClose,
     PhoneAnswer(u64, bool),
+    BeamOpen,
+    BeamClose,
+    BeamSendClipboard(String, u16, String),
+    BeamSendShelf(String, u16, String),
+    BeamAnswer(u64, bool),
     Pair(PairCmd),
     Open(String),
     Reveal(String),
@@ -169,16 +178,22 @@ fn draw_page(ui: &mut Ui, st: &mut AppState, area: Rect, l: &mut Local) {
     let mut actions = Vec::new();
     // Pill: the boxes that reach the card's bottom corners follow them.
     let card = super::card::pill_card(st, area);
-    // With Phone drop open the shelf keeps its height and the panel sits below.
-    let (main, phone_r) = match &st.phone {
-        Some(_) => (Rect::new(area.x, area.y, area.w, PAGE_H), Some(Rect::new(area.x, area.y + PAGE_H + PHONE_GAP, area.w, PHONE_H))),
-        None => (area, None),
+    // With Beam or Phone drop open the shelf keeps its height and the panel sits below.
+    let (main, beam_r, phone_r) = if st.beam.is_some() {
+        (Rect::new(area.x, area.y, area.w, PAGE_H), Some(Rect::new(area.x, area.y + PAGE_H + BEAM_GAP, area.w, BEAM_H)), None)
+    } else if st.phone.is_some() {
+        (Rect::new(area.x, area.y, area.w, PAGE_H), None, Some(Rect::new(area.x, area.y + PAGE_H + PHONE_GAP, area.w, PHONE_H)))
+    } else {
+        (area, None, None)
     };
     let e = Entrance::of(ui, st, PageKind::Shelf);
     if items.is_empty() {
         draw_empty(ui, st, l, main, card, e, &mut actions);
     } else {
         draw_items(ui, st, l, main, &items, dt, shown, card, e, &mut actions);
+    }
+    if let (Some(r), Some(bm)) = (beam_r, st.beam.clone()) {
+        draw_beam(ui, st, &bm, items.len(), r, card, &mut actions);
     }
     if let (Some(r), Some(pd)) = (phone_r, st.phone.clone()) {
         draw_phone(ui, st, l, &pd, r, card, &mut actions);
@@ -273,6 +288,11 @@ fn apply(st: &mut AppState, l: &mut Local, items: &[ShelfItem], actions: Vec<Act
             Action::PhoneOpen => st.cmd(Command::Phone(PhoneCmd::Open)),
             Action::PhoneClose => st.cmd(Command::Phone(PhoneCmd::Close)),
             Action::PhoneAnswer(id, accept) => st.cmd(Command::Phone(PhoneCmd::Answer { id, accept })),
+            Action::BeamOpen => st.cmd(Command::Beam(BeamCmd::Open)),
+            Action::BeamClose => st.cmd(Command::Beam(BeamCmd::Close)),
+            Action::BeamSendClipboard(ip, port, peer_name) => st.cmd(Command::Beam(BeamCmd::SendClipboard { ip, port, peer_name })),
+            Action::BeamSendShelf(ip, port, peer_name) => st.cmd(Command::Beam(BeamCmd::SendShelf { ip, port, peer_name })),
+            Action::BeamAnswer(id, accept) => st.cmd(Command::Beam(BeamCmd::Answer { id, accept })),
             Action::Pair(c) => st.cmd(Command::Pair(c)),
             Action::Open(p) => st.cmd(Command::OpenPath(p)),
             Action::Reveal(p) => st.cmd(Command::RevealPath(p)),
@@ -562,16 +582,6 @@ fn draw_header(ui: &mut Ui, st: &AppState, l: &Local, head: Rect, items: &[Shelf
         }
         right = undo_r.x;
     }
-    // Phone drop: send from or save to a phone (the panel opens below).
-    if st.phone.is_none() {
-        let phone_w = ui.pill_width("Phone", true, true);
-        let gap = if right < head.right() { PILL_GAP } else { 0.0 };
-        let phone_r = Rect::new(right - gap - phone_w, head.y, phone_w, PILL_SMALL);
-        if scaled(ui, phone_r.center(), e.pop(0.14), |ui| ui.pill(wid("shelf.phone"), phone_r, "Phone", Some(Icon::Phone), PillStyle::Utility)).clicked {
-            actions.push(Action::PhoneOpen);
-        }
-        right = phone_r.x;
-    }
     // Shelf folder: click to change watched folder, right-click to open it.
     let folder_w = ui.pill_width("Folder", true, true);
     let gap = if right < head.right() { PILL_GAP } else { 0.0 };
@@ -585,6 +595,16 @@ fn draw_header(ui: &mut Ui, st: &AppState, l: &Local, head: Rect, items: &[Shelf
         actions.push(Action::OpenFolder);
     }
     right = folder_r.x;
+
+    // PC-to-PC LAN Beam toggle pill (0% idle until opened).
+    let beam_on = st.beam.is_some();
+    let beam_w = ui.pill_width("Beam", true, true);
+    let beam_r = Rect::new(right - PILL_GAP - beam_w, head.y, beam_w, PILL_SMALL);
+    let beam_style = if beam_on { PillStyle::UtilityAccent(st.accent) } else { PillStyle::Utility };
+    if scaled(ui, beam_r.center(), e.pop(0.20), |ui| ui.pill(wid("shelf.beam"), beam_r, "Beam", Some(Icon::Wifi), beam_style)).clicked {
+        actions.push(if beam_on { Action::BeamClose } else { Action::BeamOpen });
+    }
+    right = beam_r.x;
 
     // No instructions by default: the row only describes the hovered tile
     // (where it lives) or a full shelf.
@@ -659,16 +679,8 @@ fn draw_empty(ui: &mut Ui, st: &AppState, l: &Local, area: Rect, card: Option<(R
     let accent = st.accent;
     // Same bottom edge as the drop overlay over a filled shelf.
     let full = Rect::new(area.x, area.y + TOP, area.w, (area.h - TOP - 4.0).max(0.0));
-    // The Phone tile shares the row until Phone drop is open.
-    let zone = if st.phone.is_none() {
-        let tile = Rect::new(full.right() - PHONE_TILE_W, full.y, PHONE_TILE_W, full.h);
-        if rise(ui, e.pop(0.08), |ui| draw_phone_tile(ui, tile, 1.0 - g, card)) {
-            actions.push(Action::PhoneOpen);
-        }
-        Rect::new(full.x, full.y, (full.w - PHONE_TILE_W - PILL_GAP).max(0.0), full.h)
-    } else {
-        full
-    };
+    // Full-width drop zone (Phone drop / scan-to-pair removed).
+    let zone = full;
     let fill = Color::lerp(Color::white(0.03), accent.with_alpha(0.10), g);
     let stroke = Color::lerp(Color::white(0.12), accent.with_alpha(0.9), g);
     rise(ui, e.pop(0.0), |ui| drop_zone(ui, card, zone, 18.0, fill, stroke));
@@ -697,12 +709,21 @@ fn draw_empty(ui: &mut Ui, st: &AppState, l: &Local, area: Rect, card: Option<(R
         ui.c.text(hint, Rect::new(zone.x + 16.0, c.y + 16.0, zone.w - 32.0, 18.0), &TextStyle::footnote().color(palette::TEXT_DIM).center());
         if g < 0.5 {
             let fw = ui.pill_width("Folder", true, true);
-            let fr = Rect::new(c.x - fw / 2.0, zone.bottom() - PILL_SMALL - 8.0, fw, PILL_SMALL);
+            let bw = ui.pill_width("Beam", true, true);
+            let total_w = fw + PILL_GAP + bw;
+            let py = zone.bottom() - PILL_SMALL - 8.0;
+            let fr = Rect::new(c.x - total_w / 2.0, py, fw, PILL_SMALL);
             let fresp = ui.pill(wid("shelf.empty.folder"), fr, "Folder", Some(Icon::Folder), PillStyle::Utility);
             if fresp.clicked {
                 actions.push(Action::PickFolder);
             } else if fresp.rclicked {
                 actions.push(Action::OpenFolder);
+            }
+            let beam_on = st.beam.is_some();
+            let br = Rect::new(fr.right() + PILL_GAP, py, bw, PILL_SMALL);
+            let bstyle = if beam_on { PillStyle::UtilityAccent(accent) } else { PillStyle::Utility };
+            if ui.pill(wid("shelf.empty.beam"), br, "Beam", Some(Icon::Wifi), bstyle).clicked {
+                actions.push(if beam_on { Action::BeamClose } else { Action::BeamOpen });
             }
         }
     }
@@ -762,12 +783,119 @@ pub fn next_wake(st: &AppState) -> Option<f64> {
         Some(PhoneView::Pairing { until, .. }) => Some(if *until > st.now { st.now + (until - st.now).rem_euclid(60.0) + 0.05 } else { st.now }),
         _ => None,
     };
-    [undo, outcome, pairing].into_iter().flatten().reduce(f64::min)
+    let beam_out = st.beam.as_ref().and_then(|b| b.outcome.as_ref()).map(|o| o.2).filter(|t| *t > st.now);
+    [undo, outcome, pairing, beam_out].into_iter().flatten().reduce(f64::min)
+}
+
+// ---------------------------------------------------------------- PC-to-PC LAN Beam
+
+fn draw_beam(
+    ui: &mut Ui,
+    st: &AppState,
+    bm: &BeamState,
+    shelf_count: usize,
+    r: Rect,
+    card: Option<(Rect, f32)>,
+    actions: &mut Vec<Action>,
+) {
+    super::card::fill_box(ui, card, r, PHONE_R, Color::white(0.04));
+    super::card::stroke_box(ui, card, r, PHONE_R, Color::white(0.10), 1.0);
+
+    let pad = 12.0;
+    let inner = Rect::new(r.x + pad, r.y + 10.0, r.w - pad * 2.0, r.h - 18.0);
+
+    // Header row: status dot + title on left, Close pill on right.
+    let close_w = ui.pill_width("Close", true, true);
+    let close_r = Rect::new(inner.right() - close_w, inner.y, close_w, PILL_SMALL);
+    if ui.pill(wid("beam.close"), close_r, "Close", Some(Icon::Close), PillStyle::Utility).clicked {
+        actions.push(Action::BeamClose);
+    }
+    let dot_col = if bm.error.is_some() { palette::RED } else { palette::GREEN };
+    let dot_c = Point::new(inner.x + 5.0, inner.y + PILL_SMALL / 2.0);
+    ui.c.fill_circle(dot_c, 4.0, dot_col);
+    let title = match &bm.ip {
+        Some(ip) if !bm.pc_name.is_empty() => format!("LAN Beam · {} ({ip})", bm.pc_name),
+        _ => "LAN Beam".to_string(),
+    };
+    ui.c.text(
+        &title,
+        Rect::new(inner.x + 15.0, inner.y, (close_r.x - inner.x - 22.0).max(0.0), PILL_SMALL),
+        &TextStyle::body().weight(Weight::Semibold),
+    );
+
+    let body = Rect::new(inner.x, inner.y + PILL_SMALL + 8.0, inner.w, (inner.h - PILL_SMALL - 26.0).max(0.0));
+    if let Some(err) = &bm.error {
+        ui.c.text(err, body, &TextStyle::footnote().color(palette::RED).center());
+    } else if let Some(offer) = &bm.pending {
+        let size = fmt_bytes(offer.bytes);
+        let msg = format!("{} wants to send {} ({size})", offer.from, offer.label);
+        ui.c.text(&msg, Rect::new(body.x, body.y + 2.0, body.w, 20.0), &TextStyle::body().weight(Weight::Medium).center());
+        let acc_w = ui.pill_width("Accept", true, true);
+        let dec_w = ui.pill_width("Decline", true, true);
+        let total = acc_w + PILL_GAP + dec_w;
+        let bx = body.center().x - total / 2.0;
+        let by = body.y + 28.0;
+        if ui.pill(wid("beam.accept"), Rect::new(bx, by, acc_w, PILL_SMALL), "Accept", Some(Icon::Check), PillStyle::UtilityAccent(st.accent)).clicked {
+            actions.push(Action::BeamAnswer(offer.id, true));
+        }
+        if ui.pill(wid("beam.decline"), Rect::new(bx + acc_w + PILL_GAP, by, dec_w, PILL_SMALL), "Decline", Some(Icon::Close), PillStyle::Utility).clicked {
+            actions.push(Action::BeamAnswer(offer.id, false));
+        }
+    } else if bm.peers.is_empty() {
+        let cy = body.center().y;
+        ui.c.text(
+            "Looking for Halo Island on this Wi-Fi…",
+            Rect::new(body.x, cy - 16.0, body.w, 18.0),
+            &TextStyle::body().color(palette::TEXT_DIM).center(),
+        );
+        ui.c.text(
+            "Open Beam on another PC to send clipboard or Shelf files",
+            Rect::new(body.x, cy + 4.0, body.w, 16.0),
+            &TextStyle::caption().color(palette::TEXT_FAINT).center(),
+        );
+    } else {
+        for (i, peer) in bm.peers.iter().take(2).enumerate() {
+            let row = Rect::new(body.x, body.y + i as f32 * (PILL_SMALL + 8.0), body.w, PILL_SMALL + 2.0);
+            let mut rx = row.right();
+            if shelf_count > 0 {
+                let lbl = format!("Shelf ({shelf_count})");
+                let sw = ui.pill_width(&lbl, true, true);
+                let sr = Rect::new(rx - sw, row.y, sw, PILL_SMALL);
+                if ui.pill(wid_n("beam.shelf", i as u64), sr, &lbl, Some(Icon::Tray), PillStyle::UtilityAccent(st.accent)).clicked {
+                    actions.push(Action::BeamSendShelf(peer.ip.clone(), peer.port, peer.name.clone()));
+                }
+                rx = sr.x - PILL_GAP;
+            }
+            let cw = ui.pill_width("Clipboard", true, true);
+            let cr = Rect::new(rx - cw, row.y, cw, PILL_SMALL);
+            if ui.pill(wid_n("beam.clip", i as u64), cr, "Clipboard", Some(Icon::Clipboard), PillStyle::Utility).clicked {
+                actions.push(Action::BeamSendClipboard(peer.ip.clone(), peer.port, peer.name.clone()));
+            }
+            let label = format!("{} · {}", peer.name, peer.ip);
+            ui.c.text(
+                &label,
+                Rect::new(row.x + 2.0, row.y, (cr.x - row.x - 10.0).max(0.0), PILL_SMALL),
+                &TextStyle::body().weight(Weight::Medium),
+            );
+        }
+    }
+
+    // Footer status / outcome line.
+    let foot = Rect::new(inner.x, inner.bottom() - 16.0, inner.w, 16.0);
+    if let Some(busy) = &bm.busy {
+        ui.c.text(busy, foot, &TextStyle::caption().color(st.accent));
+    } else if let Some((msg, ok, until)) = &bm.outcome {
+        if st.now < *until {
+            let col = if *ok { palette::GREEN } else { palette::RED };
+            ui.c.text(msg, foot, &TextStyle::caption().color(col));
+        }
+    }
 }
 
 // ---------------------------------------------------------------- phone drop
 
 /// The Phone tile on an empty shelf; true when clicked.
+#[allow(dead_code)]
 fn draw_phone_tile(ui: &mut Ui, tile: Rect, alpha: f32, card: Option<(Rect, f32)>) -> bool {
     let resp = ui.button(wid("shelf.phone.tile"), tile);
     let base = ui.c.alpha();

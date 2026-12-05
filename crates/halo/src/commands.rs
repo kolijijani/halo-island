@@ -35,6 +35,16 @@ pub enum PhoneCmd {
     Answer { id: u64, accept: bool },
 }
 
+/// PC-to-PC LAN Beam (the Shelf's Beam panel; `services::lan_beam`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeamCmd {
+    Open,
+    Close,
+    SendClipboard { ip: String, port: u16, peer_name: String },
+    SendShelf { ip: String, port: u16, peer_name: String },
+    Answer { id: u64, accept: bool },
+}
+
 /// Paired phones (also in the Shelf's phone panel; `services::pairdrop`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairCmd {
@@ -192,6 +202,8 @@ pub enum Command {
     Locate,
     /// Notifications.
     Notify(NotifyCmd),
+    /// PC-to-PC LAN Beam (`services::lan_beam`).
+    Beam(BeamCmd),
     Usage(UsageCmd),
     /// The Downloads page (`pages::downloads`).
     Download(DownloadCmd),
@@ -204,12 +216,40 @@ pub enum Command {
     PreviewHud(crate::state::HudKind),
     /// Notch power menu: run a system power action via `services::power`.
     Power(PowerAction),
+    /// Switch active Windows power plan (Saver / Balanced / High Performance).
+    SetPowerPlan(PowerPlan),
     /// 1-Click Device Cleaner (`services::cleaner`).
     CleanDevice,
     /// Live Google Translate request (`services::translate`).
     Translate { req_id: u64, text: String, sl: String, tl: String },
     /// On-demand Email Rephrase/Generate request (`services::email`).
     EmailRun { req_id: u64, mode: crate::state::EmailMode, tone: crate::state::EmailTone, text: String },
+}
+
+/// Standard Windows power plans selectable from the power popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerPlan {
+    Saver,
+    Balanced,
+    High,
+}
+
+impl PowerPlan {
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            PowerPlan::Saver => "Saver",
+            PowerPlan::Balanced => "Balanced",
+            PowerPlan::High => "High",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            PowerPlan::Saver => "Power Saver",
+            PowerPlan::Balanced => "Balanced",
+            PowerPlan::High => "High Performance",
+        }
+    }
 }
 
 /// System power actions offered by the notch power menu.

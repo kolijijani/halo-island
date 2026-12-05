@@ -807,7 +807,6 @@ fn draw_switch_k(c: &mut crate::gfx::Canvas, r: Rect, k: f32, accent: Color) {
 pub fn whats_new() -> &'static str {
     "\u{1F3AE} FPS, GPU and CPU over your games, right on the island\n\
      \u{1F3E1} Diorama: a little pixel house whose sky follows your day\n\
-     \u{1F4F2} Drop files from your paired phone, from any network\n\
      \u{2728} Glass and Pill: frosted glass, or a capsule that floats\n\
      \u{2B07}\u{FE0F} Downloader: save the video or sound of any link\n\
      \n\
@@ -918,7 +917,7 @@ mod tests {
         // sheet's ten (`ABOUT_LINES`), so it never scrolls. Was 7 before the
         // second block; more than the sheet holds would need scrolling.
         assert!(whats_new().lines().count() <= ABOUT_LINES as usize - 1, "fits the sheet");
-        assert_eq!(whats_new().lines().take_while(|l| !l.is_empty()).count(), 5, "five first");
+        assert_eq!(whats_new().lines().take_while(|l| !l.is_empty()).count(), 4, "four first");
         assert_eq!(lead_emoji("Halo Island \u{2014} Version 1"), None);
     }
 

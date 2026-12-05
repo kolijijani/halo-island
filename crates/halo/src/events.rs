@@ -133,6 +133,10 @@ pub enum AppEvent {
     BluetoothBatteries(Vec<(String, u8, u8)>),
     /// Wi-Fi joined, left or another network (`services::network`).
     Wifi(halo_core::popups::Wifi),
+    /// Camera or microphone active state changed (`services::privacy`).
+    Privacy { cam: bool, mic: bool },
+    /// Background USB safe-eject finished (`services::usb`).
+    UsbEjected { letter: char, ok: bool, err: Option<String> },
     /// A full-screen app took over (or left) the island's monitor. `true` is
     /// sent again when another window comes to the foreground while the
     /// monitor stays full-screen, so the island can be raised back on top.
@@ -165,6 +169,9 @@ pub enum AppEvent {
     FpsAccess(crate::state::FpsAccess),
     /// Phone drop's server: a phone opened the page, asked, sent, gave up.
     Phone(halo_core::phonedrop::Event),
+    /// PC-to-PC LAN Beam (`services::lan_beam`).
+    #[cfg(windows)]
+    Beam(crate::services::lan_beam::BeamEvent),
     /// Paired phones: pairing done, the list changed, files from a phone.
     Paired(halo_core::pairdrop::MeetEvent),
     Halo(HaloEvent),
