@@ -5250,6 +5250,7 @@ impl App {
                 self.expand();
             }
             CheckForUpdates => self.check_for_updates(),
+            Feedback => shell::open(&crate::version::feedback_url(&self.st.settings, self.st.app_light)),
             Quit => {
                 self.quit(0);
                 return;

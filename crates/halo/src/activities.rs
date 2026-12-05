@@ -645,25 +645,6 @@ fn draw_lumina(ui: &mut Ui, st: &AppState, body: Rect) {
     let pose = st.mascot.pose(st.now);
 
     ui.c.unthemed(|cv| {
-        // Subtle ambient aura behind the eyes
-        let aura = if light {
-            match pose {
-                Pose::Sleep => Color::rgba(0.28, 0.36, 0.78, 0.11),
-                Pose::Doze(_) => Color::rgba(0.82, 0.46, 0.12, 0.12),
-                Pose::Wave(_) => Color::rgba(0.06, 0.62, 0.56, 0.16),
-                Pose::Open { .. } => Color::rgba(0.16, 0.44, 0.88, 0.13),
-            }
-        } else {
-            match pose {
-                Pose::Sleep => Color::rgba(0.51, 0.61, 1.0, 0.12),
-                Pose::Doze(_) => Color::rgba(1.0, 0.75, 0.47, 0.14),
-                Pose::Wave(_) => Color::rgba(0.43, 0.92, 0.82, 0.20),
-                Pose::Open { .. } if glass => Color::rgba(0.86, 0.94, 1.0, 0.18),
-                Pose::Open { .. } => Color::rgba(0.41, 0.76, 1.0, 0.16),
-            }
-        };
-        cv.fill_circle(Point::new(c.x + lx * 0.4, c.y + ly * 0.4), 14.0, aura);
-
         let gap = 10.5f32;
         let shift_x = if matches!(pose, Pose::Wave(_)) { -4.0 } else { 0.0 };
         for side in [-1.0f32, 1.0] {

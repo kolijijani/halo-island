@@ -366,6 +366,7 @@ pub enum Key {
     ShelfFolder,
     ReleaseNotes,
     LyricsCredit,
+    Feedback,
     DockEnabled,
     DockTheme,
     DockGlassMaterial,
@@ -1082,6 +1083,7 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
                 vec![
                     item(Key::ReleaseNotes, "What's new", Some("What this version brings"), Ctl::Button("Open")),
                     item(Key::LyricsCredit, "Lyrics", Some("Synced lyrics come from LRCLIB"), Ctl::Button("lrclib.net")),
+                    item(Key::Feedback, "Feedback", Some("Report a bug or suggest a feature"), Ctl::Button("Send")),
                 ],
             ),
             Block::Group(
@@ -1201,6 +1203,7 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::Ai, "Close to the limit at", Key::AiNear),
     (Section::About, "What's new", Key::ReleaseNotes),
     (Section::About, "Lyrics", Key::LyricsCredit),
+    (Section::About, "Feedback", Key::Feedback),
     (Section::About, "Data folder", Key::DataFolder),
     (Section::About, "Shelf folder", Key::ShelfFolder),
 ];
@@ -1552,6 +1555,11 @@ pub fn apply(st: &mut AppState, key: Key, act: Act) {
         }
         Key::LyricsCredit => {
             st.cmd(Command::OpenUrl("https://lrclib.net".into()));
+            return;
+        }
+        Key::Feedback => {
+            let url = crate::version::feedback_url(&st.settings, st.app_light);
+            st.cmd(Command::OpenUrl(url));
             return;
         }
         Key::WizardPreset(idx) => {
@@ -3472,7 +3480,7 @@ mod tests {
                     // GameStats without Pro notifies instead of toggling and getting reverted.
                     Key::Autostart => assert!(st.cmds.is_empty()),
                     Key::GameStats | Key::DockEnabled if !st.settings.pro => assert!(st.notice.is_some()),
-                    Key::DataFolder | Key::ShelfFolder | Key::ReleaseNotes | Key::LyricsCredit => assert!(opens, "{:?}", it.key),
+                    Key::DataFolder | Key::ShelfFolder | Key::ReleaseNotes | Key::LyricsCredit | Key::Feedback => assert!(opens, "{:?}", it.key),
                     _ => assert!(saved, "{:?} didn't save", it.key),
                 }
             }

@@ -67,6 +67,8 @@ pub enum MenuCmd {
     Update,
     /// "Check for updates…": read the update file now (`crate::updates`).
     CheckForUpdates,
+    /// "Send feedback…": open the Tally feedback & bug report form with diagnostics.
+    Feedback,
     Quit,
 }
 
@@ -96,6 +98,7 @@ pub fn menu_items(s: &Settings, pinned: bool, recorder: bool, update: UpdateLine
         // Which version and build this is, as the Mac menu says it.
         item(&crate::version::about_label(), MenuCmd::About, false),
         item(if s.pro { "Halo Pro…" } else { "Activate Halo Pro…" }, MenuCmd::ShowPro, false),
+        item("Send feedback…", MenuCmd::Feedback, false),
         MenuItem::Separator,
         item(&format!("Quit {}", crate::version::APP_NAME), MenuCmd::Quit, false),
     ];
@@ -282,7 +285,8 @@ mod tests {
         assert!(labels[about].0.starts_with(&format!("About Halo Island {}", crate::version::VERSION)), "{}", labels[about].0);
         assert_eq!(at(MenuCmd::WhatsNew), Some(about - 1));
         assert_eq!(at(MenuCmd::ShowPro), Some(about + 1));
-        assert_eq!(at(MenuCmd::Quit), Some(about + 2));
+        assert_eq!(at(MenuCmd::Feedback), Some(about + 2));
+        assert_eq!(at(MenuCmd::Quit), Some(about + 3));
     }
 
     #[test]
@@ -310,7 +314,7 @@ mod tests {
         };
         let items = cmds(UpdateLine::Check);
         let about = items.iter().position(|c| *c == MenuCmd::About).expect("no About line");
-        assert_eq!(&items[about..], &[MenuCmd::About, MenuCmd::CheckForUpdates, MenuCmd::ShowPro, MenuCmd::Quit]);
+        assert_eq!(&items[about..], &[MenuCmd::About, MenuCmd::CheckForUpdates, MenuCmd::ShowPro, MenuCmd::Feedback, MenuCmd::Quit]);
         // Not while a version is on offer (its line comes first), nor with the checks off.
         assert!(!cmds(UpdateLine::Offer("0.2.5".into())).contains(&MenuCmd::CheckForUpdates));
         assert!(!cmds(UpdateLine::None).contains(&MenuCmd::CheckForUpdates));
