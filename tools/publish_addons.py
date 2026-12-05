@@ -4,7 +4,7 @@ files the app pins.
 
 Every add-on file the app downloads from its own release is pinned in
 crates/halo-core/src/addons.rs by name, size and SHA-256, under its add-on's
-tag (`addon-sholat-3`, `addon-ja-1`, ...). This gathers each tag's files from
+tag (`addon-sholat-4`, `addon-ja-1`, ...). This gathers each tag's files from
 where the repository and the builds keep them, checks every one against its
 pin, and only then publishes. It never changes a pin: a file that doesn't
 match is reported and the tag is not published.
@@ -23,8 +23,7 @@ Usage:
         Download every pinned asset from its release and check it.
 
 Where a tag's files come from:
-    addon-sholat-3             addons/sholat/places.json, adzan.m4a, sholat-3/NOTICE.txt
-    addon-sholat-4             addons/sholat/adzan-makkah.m4a, adzan-subuh.m4a, NOTICE.txt
+    addon-sholat-4             addons/sholat/places.json, adzan.mp3, adzan-makkah.m4a, adzan-subuh.m4a, NOTICE.txt
     addon-ja-1                 crates/halo-core/data/ja-readings.dic.zst, addons/ja/NOTICE.txt
     addon-downloader-1         ffmpeg.exe (tools/build-ffmpeg-min.sh), addons/downloader/NOTICE.txt
     addon-downloader-mac-1     ffmpeg and qjs (mac.yml's downloader-tools job),
@@ -55,11 +54,6 @@ RELEASES = f"https://github.com/{REPO}/releases/download"
 
 # Where each asset is kept in the repository, or the names a build gives it.
 SOURCES = {
-    ("addon-sholat-3", "places.json"): ["addons/sholat/places.json"],
-    ("addon-sholat-3", "adzan.m4a"): ["addons/sholat/adzan.m4a"],
-    # The notice as addon-sholat-3 pins it; addons/sholat/NOTICE.txt went on
-    # to credit the voices, and goes on addon-sholat-4.
-    ("addon-sholat-3", "NOTICE.txt"): ["addons/sholat/sholat-3/NOTICE.txt"],
     ("addon-sholat-4", "places.json"): ["addons/sholat/places.json"],
     ("addon-sholat-4", "adzan.mp3"): ["addons/sholat/adzan.mp3"],
     ("addon-sholat-4", "adzan-makkah.m4a"): ["addons/sholat/adzan-makkah.m4a"],
@@ -76,7 +70,6 @@ SOURCES = {
 
 # What each pre-release says.
 NOTES = {
-    "addon-sholat-3": "Prayer times add-on: the place list, the adzan (Aaqib Azeez) and its notice.",
     "addon-sholat-4": "Prayer times add-on: adzan voices, each downloaded only when picked (Makkah; Subuh's own). Licences in addons/sholat/NOTICE.txt.",
     "addon-ja-1": "Japanese readings add-on: Halo Island's reading dictionary and its notice.",
     "addon-downloader-1": "Downloader add-on (Windows): our minimal FFmpeg build and the notice. yt-dlp and QuickJS-ng come from their own releases.",

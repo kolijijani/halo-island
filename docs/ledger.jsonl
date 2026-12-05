@@ -271,3 +271,5 @@
 {"id": "v032-translate-addon-and-device-cleaner", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 4", "ts": 1796148796}
 {"id": "v032-control-center-popup-items", "ev": "done", "owner": "ag", "who": "ag", "commit": "local", "note": "Completed in v0.3.2 Fasa 3", "ts": 1796148796}
 {"id": "release-next-version-cut-version-notes-w", "ev": "done", "owner": "ag", "who": "ag", "commit": "", "note": "Closed by maintainer", "ts": 1796456598}
+{"id": "release-next-version-verify-before-tag", "ev": "blocked", "owner": "ag", "who": "ag", "note": "Maintainer approved close (stale >72h, superseded by v0.3.3)", "ts": 1796468347}
+{"id": "release-next-version-verify-before-tag", "ev": "done", "owner": "ag", "who": "ag", "commit": "", "note": "Closed per maintainer approval (superseded by v0.3.3)", "ts": 1796468347}
