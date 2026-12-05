@@ -135,3 +135,4 @@ The section shows when: Halo Pro, and AI usage not switched off.
 | What's new | Always. |
 | Lyrics | Always. |
 | Data folder | Always. |
+| Shelf folder | Always. |

@@ -2883,6 +2883,7 @@ impl App {
                 Command::RevealPath(p) => services::reveal(&p),
                 // Starts with the next drag event (AppKit needs one to start from).
                 Command::DragOut(paths) => self.pending_drag = Some(paths),
+                Command::ScanShelfFolder | Command::PickShelfFolder => {}
                 Command::LoadThumb(p) => {
                     if !self.st.shelf_thumbs.contains_key(&p) {
                         self.st.shelf_thumbs.insert(p.clone(), None);

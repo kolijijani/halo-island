@@ -191,6 +191,39 @@ unsafe fn dropped_paths(data: &IDataObject) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Record the island HWND (used by `drag_out` for shell drag images even when
+/// `RegisterDragDrop` is skipped under UIPI elevation).
+pub fn set_island(hwnd: HWND) {
+    ISLAND.store(hwnd.0 as isize, Ordering::Relaxed);
+}
+
+/// True when the current process runs with an elevated (Administrator) token.
+/// Under Windows UIPI, OLE `RegisterDragDrop` cannot receive drops from
+/// medium-integrity Explorer, so elevated builds use `WM_DROPFILES` instead.
+pub fn is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
 /// Make the island a drop target for files.
 pub fn register(hwnd: HWND, sink: EventSink) -> windows::core::Result<()> {
     let helper: Option<IDropTargetHelper> = match unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) } {

@@ -222,6 +222,37 @@ pub fn pick_folder_for_dock(owner: windows::Win32::Foundation::HWND, sink: crate
     });
 }
 
+/// Open a Windows folder picker to choose the Shelf folder; sends `AppEvent::ShelfFolderPicked`.
+pub fn pick_shelf_folder(owner: windows::Win32::Foundation::HWND, sink: crate::events::EventSink) {
+    let raw_owner = owner.0 as isize;
+    run("pick_shelf_folder", move || unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        };
+        let Ok(dlg) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else {
+            return;
+        };
+        if let Ok(opts) = dlg.GetOptions() {
+            let _ = dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PICKFOLDERS);
+        }
+        let _ = dlg.SetTitle(w!("Choose Shelf Folder"));
+        if dlg.Show(HWND(raw_owner as *mut _)).is_err() {
+            return;
+        }
+        if let Ok(item) = dlg.GetResult() {
+            if let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                let chosen = pwstr.to_string().ok();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                if let Some(p) = chosen.filter(|p| !p.trim().is_empty()) {
+                    sink.send(crate::events::AppEvent::ShelfFolderPicked(p.trim().to_string()));
+                }
+            }
+        }
+    });
+}
+
 /// Query `(total_desktops, active_index)` from Explorer's `VirtualDesktops` registry state (0 COM GUID fragility).
 pub fn virtual_desktop_info() -> (usize, usize) {
     use windows::Win32::System::Registry::{

@@ -152,6 +152,8 @@ pub enum AppEvent {
     TopWindows(Vec<[i32; 4]>),
     /// Files dropped on the island.
     ShelfAdd(Vec<String>),
+    /// User chose a new custom Shelf folder from the picker dialog.
+    ShelfFolderPicked(String),
     /// Files are being dragged over the island (true) or left (false).
     DragHover(bool),
     ShelfThumb { path: String, image: Option<Image> },

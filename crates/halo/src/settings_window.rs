@@ -364,6 +364,7 @@ pub enum Key {
     AiNotices,
     AiNear,
     DataFolder,
+    ShelfFolder,
     ReleaseNotes,
     LyricsCredit,
     DockEnabled,
@@ -1091,6 +1092,12 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
                 Some("Files"),
                 vec![
                     item(Key::DataFolder, "Data folder", Some("Tasks, the Shelf and your Focus history"), Ctl::Button("Open")),
+                    item(
+                        Key::ShelfFolder,
+                        "Shelf folder",
+                        Some(&crate::paths::shelf_folder_dir(&s.shelf_folder).to_string_lossy()),
+                        Ctl::Button("Change"),
+                    ),
                 ],
             ),
         ],
@@ -1200,6 +1207,7 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::About, "What's new", Key::ReleaseNotes),
     (Section::About, "Lyrics", Key::LyricsCredit),
     (Section::About, "Data folder", Key::DataFolder),
+    (Section::About, "Shelf folder", Key::ShelfFolder),
 ];
 
 /// The same key with a widget slot's number dropped: the slots are one item.
@@ -1532,6 +1540,10 @@ pub fn apply(st: &mut AppState, key: Key, act: Act) {
         Key::AiNear => s.usage.near_pct = (s.usage.near_pct as i32 + step * 5).clamp(50, 95) as u8,
         Key::DataFolder => {
             st.cmd(Command::OpenPath(crate::paths::data_dir().to_string_lossy().into_owned()));
+            return;
+        }
+        Key::ShelfFolder => {
+            st.cmd(Command::PickShelfFolder);
             return;
         }
         Key::ReleaseNotes => {
@@ -3455,13 +3467,13 @@ mod tests {
                 };
                 apply(&mut st, it.key, act);
                 let saved = st.cmds.iter().any(|c| matches!(c, Command::SaveSettings));
-                let opens = st.cmds.iter().any(|c| matches!(c, Command::OpenPath(_) | Command::OpenUrl(_) | Command::ShowWhatsNew));
+                let opens = st.cmds.iter().any(|c| matches!(c, Command::OpenPath(_) | Command::OpenUrl(_) | Command::ShowWhatsNew | Command::PickShelfFolder));
                 match it.key {
                     // Start with Windows waits for its reading; the buttons open things;
                     // GameStats without Pro notifies instead of toggling and getting reverted.
                     Key::Autostart => assert!(st.cmds.is_empty()),
                     Key::GameStats | Key::DockEnabled if !st.settings.pro => assert!(st.notice.is_some()),
-                    Key::DataFolder | Key::ReleaseNotes | Key::LyricsCredit => assert!(opens, "{:?}", it.key),
+                    Key::DataFolder | Key::ShelfFolder | Key::ReleaseNotes | Key::LyricsCredit => assert!(opens, "{:?}", it.key),
                     _ => assert!(saved, "{:?} didn't save", it.key),
                 }
             }

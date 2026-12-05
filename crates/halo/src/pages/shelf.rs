@@ -122,6 +122,8 @@ enum Action {
     Open(String),
     Reveal(String),
     DragOut(String),
+    PickFolder,
+    OpenFolder,
     Recheck(String),
     TogglePin(String),
     Remove(String),
@@ -232,6 +234,7 @@ fn sync(st: &mut AppState, l: &mut Local, items: &[ShelfItem], now: f64, shown: 
 
     // Files may have been moved or deleted while the page was out of view.
     if shown {
+        st.cmd(Command::ScanShelfFolder);
         for it in items {
             recheck(st, l, &it.path, now, RECHECK_SHOWN_SECS);
         }
@@ -276,6 +279,12 @@ fn apply(st: &mut AppState, l: &mut Local, items: &[ShelfItem], actions: Vec<Act
             Action::DragOut(p) => {
                 l.after_drag = Some(p.clone());
                 st.cmd(Command::DragOut(vec![p]));
+            }
+            Action::PickFolder => st.cmd(Command::PickShelfFolder),
+            Action::OpenFolder => {
+                let dir = crate::paths::shelf_folder_dir(&st.settings.shelf_folder);
+                let _ = std::fs::create_dir_all(&dir);
+                st.cmd(Command::OpenPath(dir.to_string_lossy().into_owned()));
             }
             Action::Recheck(p) => recheck(st, l, &p, now, 0.0),
             Action::TogglePin(p) => match st.store.shelf.toggle_pin(&p) {
@@ -563,6 +572,19 @@ fn draw_header(ui: &mut Ui, st: &AppState, l: &Local, head: Rect, items: &[Shelf
         }
         right = phone_r.x;
     }
+    // Shelf folder: click to change watched folder, right-click to open it.
+    let folder_w = ui.pill_width("Folder", true, true);
+    let gap = if right < head.right() { PILL_GAP } else { 0.0 };
+    let folder_r = Rect::new(right - gap - folder_w, head.y, folder_w, PILL_SMALL);
+    let folder_resp = scaled(ui, folder_r.center(), e.pop(0.16), |ui| {
+        ui.pill(wid("shelf.folder"), folder_r, "Folder", Some(Icon::Folder), PillStyle::Utility)
+    });
+    if folder_resp.clicked {
+        actions.push(Action::PickFolder);
+    } else if folder_resp.rclicked {
+        actions.push(Action::OpenFolder);
+    }
+    right = folder_r.x;
 
     // No instructions by default: the row only describes the hovered tile
     // (where it lives) or a full shelf.
@@ -673,6 +695,16 @@ fn draw_empty(ui: &mut Ui, st: &AppState, l: &Local, area: Rect, card: Option<(R
         }
     } else {
         ui.c.text(hint, Rect::new(zone.x + 16.0, c.y + 16.0, zone.w - 32.0, 18.0), &TextStyle::footnote().color(palette::TEXT_DIM).center());
+        if g < 0.5 {
+            let fw = ui.pill_width("Folder", true, true);
+            let fr = Rect::new(c.x - fw / 2.0, zone.bottom() - PILL_SMALL - 8.0, fw, PILL_SMALL);
+            let fresp = ui.pill(wid("shelf.empty.folder"), fr, "Folder", Some(Icon::Folder), PillStyle::Utility);
+            if fresp.clicked {
+                actions.push(Action::PickFolder);
+            } else if fresp.rclicked {
+                actions.push(Action::OpenFolder);
+            }
+        }
     }
 }
 

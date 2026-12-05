@@ -84,6 +84,8 @@ const TIMER_EYE_GAZE: usize = 17;
 /// Live 1 s tick for desktop widgets that display seconds (analog clock, wide Swiss clock,
 /// active Focus timer, playing media scrubber); runs ONLY while placed & user is present.
 const TIMER_WIDGET_SEC: usize = 18;
+/// Polls LBUTTON + cursor bounds ONLY while an elevated `WM_DROPFILES` drag hovers the island.
+const TIMER_DRAG_HOVER: usize = 19;
 const EYE_GAZE_MS: u32 = 66;
 const DOCK_PREVIEW_OPEN_MS: u32 = 180;
 const DOCK_PREVIEW_SWITCH_MS: u32 = 85;
@@ -638,6 +640,10 @@ pub struct App {
     hovering: bool,
     expanded: bool,
     drag_hover: bool,
+    /// True when Halo runs elevated and uses `WM_DROPFILES` instead of OLE `RegisterDragDrop`
+    /// (Windows UIPI blocks OLE drops from medium-integrity Explorer into elevated windows).
+    elevated_drop: bool,
+    drag_hover_armed: bool,
     text_focus: bool,
     prev_foreground: HWND,
     monitor: MonitorInfo,
@@ -667,6 +673,9 @@ pub struct App {
     screenshot_popup: Option<crate::screenshot_popup::ScreenshotPopup>,
     /// Last Windows clipboard sequence number shown in `screenshot_popup` (avoids duplicates).
     last_clip_image_seq: u32,
+    /// Lower-cased paths already imported from the Shelf folder during this session
+    /// (prevents manually removed items from reappearing until folder change or restart).
+    shelf_folder_seen: HashSet<String>,
     /// Clipboard image arrived while `fullscreen_hidden` (e.g. `ScreenClippingHost` still closing); flush on exit.
     pending_clip_image: bool,
     /// Global low-level mouse hook, active ONLY while transient dock popovers (Flyout/Stack/Launchpad) are open.
@@ -998,6 +1007,8 @@ impl App {
             hovering: false,
             expanded: false,
             drag_hover: false,
+            elevated_drop: false,
+            drag_hover_armed: false,
             text_focus: false,
             prev_foreground: HWND::default(),
             monitor,
@@ -1014,6 +1025,7 @@ impl App {
             dock_preview_pending: None,
             screenshot_popup: None,
             last_clip_image_seq: crate::services::clipboard::sequence_number(),
+            shelf_folder_seen: HashSet::new(),
             pending_clip_image: false,
             dock_click_hook: None,
             dock_win_key_hook: None,
@@ -1161,8 +1173,28 @@ impl App {
                 self.fetch_setup();
             }
         }
-        if let Err(e) = dragdrop::register(self.hwnd, self.sink.clone()) {
-            pwarn!("drop target registration failed: {e}");
+        if dragdrop::is_elevated() {
+            // Elevated processes cannot receive OLE drops from medium-integrity Explorer (UIPI),
+            // and registering an OLE target prevents Explorer from falling back to WM_DROPFILES.
+            self.elevated_drop = true;
+            dragdrop::set_island(self.hwnd);
+            unsafe {
+                windows::Win32::UI::Shell::DragAcceptFiles(self.hwnd, true);
+                let _ = ChangeWindowMessageFilterEx(self.hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+                let _ = ChangeWindowMessageFilterEx(self.hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+                let _ = ChangeWindowMessageFilterEx(self.hwnd, 0x0049, MSGFLT_ALLOW, None);
+            }
+            pinfo!("drop target: elevated mode (WM_DROPFILES + UIPI filter)");
+        } else {
+            if let Err(e) = dragdrop::register(self.hwnd, self.sink.clone()) {
+                pwarn!("drop target registration failed: {e}");
+            }
+            unsafe {
+                windows::Win32::UI::Shell::DragAcceptFiles(self.hwnd, true);
+                let _ = ChangeWindowMessageFilterEx(self.hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+                let _ = ChangeWindowMessageFilterEx(self.hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+                let _ = ChangeWindowMessageFilterEx(self.hwnd, 0x0049, MSGFLT_ALLOW, None);
+            }
         }
         // Refresh shelf thumbnails.
         for p in self.st.store.shelf.paths() {
@@ -1532,6 +1564,55 @@ impl App {
                 self.on_timer(wp.0);
                 Some(LRESULT(0))
             }
+            WM_NCHITTEST => {
+                // In elevated WM_DROPFILES mode, Explorer probes the island with WM_NCHITTEST
+                // while dragging files with LBUTTON held. Wait 60ms before activating DragHover
+                // so a normal mouse click (where WM_LBUTTONDOWN immediately follows WM_NCHITTEST)
+                // never flashes the drop glow or switches pages.
+                if self.elevated_drop && !self.drag_hover && !self.drag_hover_armed && !self.input.down && !dragdrop::is_dragging_out() && self.grab.is_none() {
+                    let ldown = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+                    if ldown {
+                        self.drag_hover_armed = true;
+                        unsafe {
+                            SetTimer(self.hwnd, TIMER_DRAG_HOVER, 60, None);
+                        }
+                    }
+                }
+                None
+            }
+            WM_DROPFILES => {
+                self.drag_hover_armed = false;
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_DRAG_HOVER);
+                }
+                use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+                let hdrop = HDROP(wp.0 as *mut core::ffi::c_void);
+                let mut paths = Vec::new();
+                unsafe {
+                    let count = DragQueryFileW(hdrop, u32::MAX, None);
+                    for i in 0..count {
+                        let len = DragQueryFileW(hdrop, i, None) as usize;
+                        if len == 0 {
+                            continue;
+                        }
+                        let mut buf = vec![0u16; len + 1];
+                        let n = DragQueryFileW(hdrop, i, Some(&mut buf)) as usize;
+                        if n > 0 {
+                            paths.push(String::from_utf16_lossy(&buf[..n.min(len)]));
+                        }
+                        if paths.len() >= halo_core::shelf::MAX_SHELF_ITEMS {
+                            break;
+                        }
+                    }
+                    DragFinish(hdrop);
+                }
+                if !paths.is_empty() {
+                    paths.reverse();
+                    self.on_event(AppEvent::ShelfAdd(paths));
+                    self.request_frame();
+                }
+                Some(LRESULT(0))
+            }
             // Someone is back while Halo dozes or sleeps: a frame wakes them
             // (`sync_mascot`, which also stops listening). Caps Lock's
             // pop-up reads the one key from the keyboard's raw input.
@@ -1607,6 +1688,12 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                if self.drag_hover_armed {
+                    self.drag_hover_armed = false;
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_DRAG_HOVER);
+                    }
+                }
                 let p = self.mouse_dip(lp);
                 if self.over_shadow(p) {
                     // A press on the floating pill's shadow (software renderer): not the island.
@@ -4479,6 +4566,37 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         match id {
+            TIMER_DRAG_HOVER => {
+                let ldown = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+                let external_drag = ldown && !self.input.down && !dragdrop::is_dragging_out() && self.grab.is_none();
+                let mut over = false;
+                if external_drag {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                        let s = self.gfx.scale().max(1.0);
+                        let p = Point::new((pt.x - self.surface.x) as f32 / s, (pt.y - self.surface.y) as f32 / s);
+                        over = self.hit_mask().contains(p);
+                    }
+                }
+                if over {
+                    if !self.drag_hover {
+                        self.on_event(AppEvent::DragHover(true));
+                        self.request_frame();
+                        unsafe {
+                            SetTimer(self.hwnd, TIMER_DRAG_HOVER, 150, None);
+                        }
+                    }
+                } else {
+                    self.drag_hover_armed = false;
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_DRAG_HOVER);
+                    }
+                    if self.drag_hover {
+                        self.on_event(AppEvent::DragHover(false));
+                        self.request_frame();
+                    }
+                }
+            }
             TIMER_HOVER => {
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_HOVER);
@@ -5497,6 +5615,20 @@ impl App {
                 self.st.drag_hover = false;
                 self.expand();
                 pinfo!("shelf: {n} new item(s)");
+            }
+            AppEvent::ShelfFolderPicked(dir) => {
+                self.st.settings.shelf_folder = dir.clone();
+                self.shelf_folder_seen.clear();
+                self.st.store.shelf.clear_unpinned();
+                self.st.save();
+                self.save_settings();
+                self.scan_shelf_folder();
+                if let Some(w) = self.settings_win.as_mut() {
+                    w.view.dirty = true;
+                }
+                self.st.toast("Shelf folder updated");
+                self.request_frame();
+                pinfo!("shelf folder set to: {dir}");
             }
             AppEvent::DragHover(on) => {
                 self.drag_hover = on;
@@ -7825,6 +7957,8 @@ impl App {
                 Command::OpenPath(p) => shell::open(&p),
                 Command::RevealPath(p) => shell::reveal(&p),
                 Command::DragOut(paths) => deferred.push(Deferred::DragOut(paths)),
+                Command::ScanShelfFolder => self.scan_shelf_folder(),
+                Command::PickShelfFolder => shell::pick_shelf_folder(self.hwnd, self.sink.clone()),
                 Command::TabMenu(tabs) => deferred.push(Deferred::TabMenu(tabs)),
                 Command::LicenseConflictChoice { take_over, code } => {
                     self.sink.send(AppEvent::LicenseConflictChoice { take_over, code });
@@ -8370,6 +8504,57 @@ impl App {
             },
         }
         self.request_frame();
+    }
+
+    /// Lazily scan the Shelf folder (`settings.shelf_folder` or `Downloads\Halo Island`)
+    /// when the Shelf opens and import newly added files/folders from the PC.
+    fn scan_shelf_folder(&mut self) {
+        let dir = paths::shelf_folder_dir(&self.st.settings.shelf_folder);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut entries: Vec<(std::time::SystemTime, String)> = Vec::new();
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.is_empty() || name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") {
+                continue;
+            }
+            let path = entry.path().to_string_lossy().into_owned();
+            let key = path.to_lowercase();
+            if self.shelf_folder_seen.contains(&key) {
+                continue;
+            }
+            let modified = entry.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
+            entries.push((modified, path));
+        }
+        if entries.is_empty() {
+            return;
+        }
+        // Sort oldest -> newest so `Shelf::add_paths` (newest-first) puts the latest file at index 0.
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let cap = halo_core::shelf::MAX_SHELF_ITEMS;
+        let skip = entries.len().saturating_sub(cap);
+        let mut new_paths = Vec::new();
+        for (_, path) in entries.into_iter().skip(skip) {
+            let key = path.to_lowercase();
+            self.shelf_folder_seen.insert(key.clone());
+            if !self.st.store.shelf.items.iter().any(|it| it.path.to_lowercase() == key) {
+                new_paths.push(path);
+            }
+        }
+        if new_paths.is_empty() {
+            return;
+        }
+        let n = self.st.store.shelf.add_paths(&new_paths, self.st.unix);
+        for p in &new_paths {
+            self.st.cmds.push(Command::LoadThumb(p.clone()));
+        }
+        if n > 0 {
+            self.st.save();
+            self.sync_dock_tray();
+            self.request_frame();
+            pinfo!("shelf folder scan: {n} new item(s) from {}", dir.display());
+        }
     }
 
     fn save_now(&mut self) {

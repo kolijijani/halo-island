@@ -120,6 +120,11 @@ pub enum Command {
     RevealPath(String),
     /// Begin an OLE drag of these paths out of the island.
     DragOut(Vec<String>),
+    /// Lazily scan the Shelf folder (`settings.shelf_folder` or `Downloads\Halo Island`)
+    /// for files added from the PC.
+    ScanShelfFolder,
+    /// Open a folder picker to change the Shelf folder path.
+    PickShelfFolder,
     /// Request a thumbnail for a shelf item (async; arrives as `AppEvent::ShelfThumb`).
     LoadThumb(String),
     /// Give the island keyboard focus for a text field.

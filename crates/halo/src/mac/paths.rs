@@ -50,6 +50,16 @@ pub fn phone_inbox_dir() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("Downloads").join("Halo Island")
 }
 
+/// Folder scanned lazily when the Shelf opens. Uses `custom` when non-empty,
+/// falling back to [`phone_inbox_dir`] (`~/Downloads/Halo Island`).
+pub fn shelf_folder_dir(custom: &str) -> PathBuf {
+    let trimmed = custom.trim();
+    if !trimmed.is_empty() {
+        return PathBuf::from(trimmed);
+    }
+    phone_inbox_dir()
+}
+
 /// Where the Downloader saves videos and sound: `~/Downloads`, as a browser
 /// would. An app may create files there without asking (macOS asks before
 /// it reads one it didn't make). Under `HALO_HOME` for the smoke run.

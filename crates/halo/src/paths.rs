@@ -66,6 +66,16 @@ pub fn phone_inbox_dir() -> PathBuf {
     downloads_dir().unwrap_or_else(|| env_dir("USERPROFILE").join("Downloads")).join("Halo Island")
 }
 
+/// Folder scanned lazily when the Shelf opens. Uses `custom` when non-empty,
+/// falling back to [`phone_inbox_dir`] (`Downloads\Halo Island`).
+pub fn shelf_folder_dir(custom: &str) -> PathBuf {
+    let trimmed = custom.trim();
+    if !trimmed.is_empty() {
+        return PathBuf::from(trimmed);
+    }
+    phone_inbox_dir()
+}
+
 /// Where the Downloader saves videos and sound: the user's Downloads folder
 /// (wherever they moved it), as a browser would. Under `HALO_HOME` for the
 /// self-test.

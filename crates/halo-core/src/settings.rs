@@ -429,6 +429,10 @@ pub struct Settings {
     /// Halo Pro: settings and the store copied to a folder a sync app
     /// carries between PCs (OneDrive), and read from it at start when newer.
     pub cloud_sync: bool,
+    /// Optional custom folder path watched lazily when the Shelf page opens.
+    /// Empty uses the default `Downloads\Halo Island` folder.
+    #[serde(default)]
+    pub shelf_folder: String,
 }
 
 /// What the AI tab shows and whether it gives heads-up notices.
@@ -654,6 +658,7 @@ impl Default for Settings {
             weather_city: None,
             custom_look: None,
             cloud_sync: false,
+            shelf_folder: String::new(),
         }
     }
 }
