@@ -195,6 +195,10 @@ pub enum InlineAction {
     WhatsNew,
     /// Open the app a notification came from (the notice's `OpenApp`).
     Open,
+    /// Download the video URL currently in the clipboard.
+    DownloadClip,
+    /// Open Translate for the foreign text currently in the clipboard.
+    TranslateClip,
 }
 
 /// Whether this copy may read other apps' notifications (the Notifications

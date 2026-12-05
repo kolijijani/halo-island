@@ -93,11 +93,47 @@ impl App {
 
     /// Something was copied (`WM_CLIPBOARDUPDATE`, the helper window's).
     pub(super) fn clip_copied(&mut self) {
+        let text = crate::services::clipboard::read_text(self.helper);
         if self.st.settings.clips && self.st.settings.widgets_on() {
-            if let Some(t) = crate::services::clipboard::read_text(self.helper) {
+            if let Some(ref t) = text {
                 let cap = halo::clip_cap(self.st.settings.pro);
-                if self.st.clips.push(&t, cap) && self.expanded && self.st.page == PageKind::Widgets {
+                if self.st.clips.push(t, cap) && self.expanded && self.st.page == PageKind::Widgets {
                     self.request_frame();
+                }
+            }
+        }
+        if let Some(ref t) = text {
+            if !self.locked
+                && !self.display_off
+                && !self.fullscreen_hidden
+                && self.st.notice.is_none()
+                && !crate::services::fullscreen::in_quiet_session()
+            {
+                let trimmed = t.trim();
+                if self.st.settings.addon_on("downloader") && looks_like_video_url(trimmed) {
+                    self.st.notify(
+                        Icon::Download,
+                        self.st.accent,
+                        "Video link copied",
+                        "Save to Downloads?",
+                        3.0,
+                        Some(NoticeAction::OpenPage(PageKind::Downloads)),
+                    );
+                    if let Some(n) = self.st.notice.as_mut() {
+                        n.inline = Some(crate::state::InlineAction::DownloadClip);
+                    }
+                } else if self.st.settings.addon_on("translate") && looks_like_foreign_text(trimmed) {
+                    self.st.notify(
+                        Icon::Clipboard,
+                        self.st.accent,
+                        "Text copied",
+                        "Open in Translate?",
+                        3.0,
+                        Some(NoticeAction::OpenPage(PageKind::Translate)),
+                    );
+                    if let Some(n) = self.st.notice.as_mut() {
+                        n.inline = Some(crate::state::InlineAction::TranslateClip);
+                    }
                 }
             }
         }
@@ -288,4 +324,32 @@ impl App {
         }
         self.request_frame();
     }
+}
+
+fn looks_like_video_url(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://"))
+        && !lower.contains('\n')
+        && [
+            "youtube.com/watch",
+            "youtu.be/",
+            "youtube.com/shorts/",
+            "tiktok.com/",
+            "instagram.com/reel",
+            "x.com/",
+            "twitter.com/",
+            "facebook.com/",
+            "fb.watch/",
+            "vimeo.com/",
+        ]
+        .iter()
+        .any(|host| lower.contains(host))
+}
+
+fn looks_like_foreign_text(s: &str) -> bool {
+    let len = s.chars().count();
+    if !(4..=400).contains(&len) || s.starts_with("http://") || s.starts_with("https://") {
+        return false;
+    }
+    s.chars().any(|c| !c.is_ascii() && !c.is_whitespace())
 }

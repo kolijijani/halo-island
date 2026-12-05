@@ -170,7 +170,7 @@ mod tests {
         s.addons.insert("sholat".into(), true);
         let u = build_feedback_url(&s, true, "Windows 11 (26100)", "150% 2560x1440", 2, "setup", "app");
         assert!(u.starts_with("https://tally.so/r/peBlZV?"));
-        for key in ["version=", "os=Windows%2011%20%2826100%29", "theme=Classic", "shape=Notch", "idle=Lumina", "dpi=150%25%202560x1440", "monitors=2", "win_theme=light", "dock=off", "addons=sholat", "lang=en", "install=setup", "source=app"] {
+        for key in ["version=", "os=Windows%2011%20%2826100%29", "theme=Classic", "shape=Notch", "idle=Clock", "dpi=150%25%202560x1440", "monitors=2", "win_theme=light", "dock=off", "addons=sholat", "lang=en", "install=setup", "source=app"] {
             assert!(u.contains(key), "missing {key} in {u}");
         }
     }

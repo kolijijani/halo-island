@@ -528,6 +528,41 @@ fn evaluate(w: &Watch, hint: Option<HMONITOR>) -> Verdict {
     Verdict::off()
 }
 
+/// True when the user is in presentation mode, busy, or has a meeting/screen-share app focused.
+pub fn in_quiet_session() -> bool {
+    let quns = unsafe { SHQueryUserNotificationState() }.unwrap_or(QUERY_USER_NOTIFICATION_STATE(0));
+    if quns == QUNS_PRESENTATION_MODE || quns == QUNS_BUSY {
+        return true;
+    }
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return false;
+    }
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    let Ok(proc) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len) }.is_ok();
+    unsafe { let _ = CloseHandle(proc); }
+    if !ok || len == 0 {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    let exe = path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        exe.as_str(),
+        "zoom.exe" | "ms-teams.exe" | "teams.exe" | "obs64.exe" | "obs32.exe" | "webex.exe" | "cisco_collab_host.exe"
+    )
+}
+
 fn track(w: &Watch, hwnd: HWND, mon: HMONITOR, rect: Option<&RECT>) -> Tracked {
     if hwnd.is_invalid() {
         // No foreground window (mid-switch): it is on no other monitor.

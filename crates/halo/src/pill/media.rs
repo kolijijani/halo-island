@@ -133,11 +133,35 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, body: Rect) -> bool {
     draw_art(ui, st, art, lerp(PAUSED_ART, 1.0, level));
     // The bars keep moving while they sink at a pause; on battery saver they stand.
     let moving = (playing || level > 0.0) && !st.power.saver;
-    let eq_x = body.right() - EQ_RIGHT - EQ_W;
-    // The open card's equalizer colour, so the bars keep it through a morph.
-    let bars = super::music::eq_color(accent, ui.c.look().light);
-    equalizer(ui, eq_x, cy, bars, level, moving, now);
-    middle(ui, st, body, art.right() + TEXT_CLEAR, eq_x - TEXT_CLEAR, lerp(PAUSED_TEXT, 1.0, level));
+    let hovered = ui.input.mouse.is_some_and(|p| body.contains(p));
+    let right_x = if hovered && st.media.is_some() {
+        const BTN: f32 = 18.0;
+        const GAP: f32 = 2.0;
+        let x2 = body.right() - 8.0 - BTN;
+        let x1 = x2 - GAP - BTN;
+        let x0 = x1 - GAP - BTN;
+        let y = cy - BTN / 2.0;
+        let cmds = [
+            ("pill.media.prev", Icon::Prev, crate::commands::MediaCmd::Prev, x0),
+            ("pill.media.play", if playing { Icon::Pause } else { Icon::Play }, crate::commands::MediaCmd::PlayPause, x1),
+            ("pill.media.next", Icon::Next, crate::commands::MediaCmd::Next, x2),
+        ];
+        for (id, icon, cmd, x) in cmds {
+            let r = Rect::new(x, y, BTN, BTN);
+            if ui.button(crate::ui::wid(id), r).clicked {
+                st.media_cmd(cmd);
+            }
+            ui.c.icon(icon, Rect::from_center(r.center(), 12.0, 12.0), palette::TEXT);
+        }
+        x0
+    } else {
+        let eq_x = body.right() - EQ_RIGHT - EQ_W;
+        // The open card's equalizer colour, so the bars keep it through a morph.
+        let bars = super::music::eq_color(accent, ui.c.look().light);
+        equalizer(ui, eq_x, cy, bars, level, moving, now);
+        eq_x
+    };
+    middle(ui, st, body, art.right() + TEXT_CLEAR, right_x - TEXT_CLEAR, lerp(PAUSED_TEXT, 1.0, level));
     true
 }
 

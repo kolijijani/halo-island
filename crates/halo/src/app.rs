@@ -3549,6 +3549,7 @@ impl App {
                     self.st.cmds.push(Command::LoadThumb(p.clone()));
                 }
                 self.st.save();
+                self.st.mascot.greet(self.st.now);
                 self.st.page = PageKind::Shelf;
                 self.expand_from_dock();
                 self.sync_dock_tray();
@@ -5422,6 +5423,9 @@ impl App {
                 }
                 if self.st.settings.hud_power && p.has_battery {
                     if p.on_ac != old.on_ac {
+                        if p.on_ac && !self.locked && !self.display_off {
+                            self.st.mascot.greet(self.st.now);
+                        }
                         self.st.show_hud(HudKind::Charging { percent: p.percent, plugged: p.on_ac }, 2.2);
                     } else if !p.on_ac && ((old.percent > 20 && p.percent <= 20) || (old.percent > 10 && p.percent <= 10)) {
                         self.st.show_hud(HudKind::LowBattery { percent: p.percent }, 4.0);
@@ -5611,6 +5615,7 @@ impl App {
                     self.st.cmds.push(Command::LoadThumb(p.clone()));
                 }
                 self.st.save();
+                self.st.mascot.greet(self.st.now);
                 self.st.page = PageKind::Shelf;
                 self.drag_hover = false;
                 self.st.drag_hover = false;
@@ -6881,6 +6886,7 @@ impl App {
         }
         if let Some(ended) = self.st.pomodoro.tick(now) {
             pages::focus::on_phase_ended(&mut self.st, ended);
+            self.st.mascot.greet(now);
         }
         self.prayer_tick();
         // Caffeine's reminder before last call waits for the island the same
@@ -7613,6 +7619,18 @@ impl App {
             }
             return;
         }
+        if a == InlineAction::DownloadClip {
+            self.st.notice = None;
+            self.st.page = PageKind::Downloads;
+            self.expand();
+            return;
+        }
+        if a == InlineAction::TranslateClip {
+            self.st.notice = None;
+            self.st.page = PageKind::Translate;
+            self.expand();
+            return;
+        }
         if a == InlineAction::StopAdzan {
             self.adzan.stop();
             self.st.prayer.adzan = false;
@@ -7650,7 +7668,7 @@ impl App {
         }
         match a {
             InlineAction::StartFocus => st.pomodoro.start(st.now),
-            InlineAction::ShowAmount | InlineAction::StopAdzan | InlineAction::Hide | InlineAction::WhatsNew | InlineAction::Open => {}
+            InlineAction::ShowAmount | InlineAction::StopAdzan | InlineAction::Hide | InlineAction::WhatsNew | InlineAction::Open | InlineAction::DownloadClip | InlineAction::TranslateClip => {}
         }
         let until = st.now + INLINE_DONE_S;
         if let Some(n) = st.notice.as_mut() {
@@ -7795,7 +7813,7 @@ impl App {
     fn prayer_moment(&mut self, m: PrayerMoment, ring: bool) {
         let Some(site) = self.st.prayer_site() else { return };
         let place = self.st.prayer.place.as_ref().map_or(String::new(), |p| p.label.clone());
-        let quiet = !ring || self.fullscreen_hidden;
+        let quiet = !ring || self.fullscreen_hidden || services::fullscreen::in_quiet_session();
         let sound = if quiet { PrayerSound::Silent } else { self.st.settings.prayer.sound };
         let mut adzan = false;
         match halo_core::addons::adzan_file(sound, m.prayer == Prayer::Subuh) {
@@ -8167,7 +8185,7 @@ impl App {
                     return;
                 }
                 if let Some(n) = pages::notifications::message_notice(&seen, &self.st.settings.notifications, self.st.accent, self.st.now) {
-                    self.st.show_or_hold(n, self.fullscreen_hidden);
+                    self.st.show_or_hold(n, self.fullscreen_hidden || services::fullscreen::in_quiet_session());
                 }
             }
         }
