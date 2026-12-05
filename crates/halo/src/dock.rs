@@ -1200,7 +1200,7 @@ impl Dock {
             dirty: true,
             mask: None,
             snow: DockSnow::new(),
-            snow_paused: false,
+            snow_paused: true,
             snow_bounce_idx: None,
         })
     }
@@ -3222,11 +3222,16 @@ const SNOW_MAX_FLAKES: usize = 34;
 const SNOW_SPAWN_RATE: f32 = 14.0;
 const SNOW_MAX_PILE: f32 = 3.2;
 
+/// Pure date check for seasonal Christmas snow (active through 26 Dec 2026;
+/// automatically off starting 27/12/2026).
+fn christmas_snow_active_on(d: halo_core::datetime::LocalDateTime) -> bool {
+    d.year == 2026 && d.month == 12 && d.day <= 26
+}
+
 /// Seasonal Christmas snow on the dock: active through 26 Dec 2026 and
 /// automatically disappears starting 27/12/2026 (0% CPU & no drawing after).
 fn christmas_snow_active() -> bool {
-    let d = crate::clock::local_shown();
-    d.year == 2026 && d.month == 12 && d.day <= 26
+    christmas_snow_active_on(crate::clock::local_shown())
 }
 
 #[derive(Clone, Copy)]
@@ -3364,17 +3369,24 @@ impl DockSnow {
         let inset = 5.0;
         let left_edge = shelf.x + inset;
         let usable_w = (shelf.w - inset * 2.0).max(1.0);
+        let mut emitted = false;
+        let mut total_removed = 0.0f32;
         for i in 0..SNOW_BINS {
             let bx = left_edge + (i as f32 / (SNOW_BINS - 1) as f32) * usable_w;
             let dist = (bx - world_x).abs();
-            if dist < radius_px && self.pile[i] > 0.25 {
+            if dist < radius_px && self.pile[i] > 0.2 {
                 let falloff = 1.0 - dist / radius_px;
                 let removed = (self.pile[i] * 0.55 * falloff * strength).min(self.pile[i]);
                 self.pile[i] -= removed;
-                if removed > 0.25 && self.rand01() < 0.65 {
+                total_removed += removed;
+                if removed > 0.15 && self.rand01() < 0.7 {
                     self.spawn_puff(bx, shelf.y - self.pile[i], (bx - world_x) * 1.3, -32.0 * strength, 2);
+                    emitted = true;
                 }
             }
+        }
+        if !emitted && total_removed > 0.15 {
+            self.spawn_puff(world_x, shelf.y - 1.0, 0.0, -32.0 * strength, 3);
         }
     }
 
@@ -9273,13 +9285,10 @@ mod tests {
     #[test]
     fn christmas_dock_snow_date_gate_and_physics() {
         use halo_core::datetime::LocalDateTime;
-        crate::clock::hold_local(Some(LocalDateTime { year: 2026, month: 12, day: 6, hour: 12, minute: 0, second: 0 }));
-        assert!(christmas_snow_active());
-        crate::clock::hold_local(Some(LocalDateTime { year: 2026, month: 12, day: 26, hour: 23, minute: 59, second: 0 }));
-        assert!(christmas_snow_active());
-        crate::clock::hold_local(Some(LocalDateTime { year: 2026, month: 12, day: 27, hour: 0, minute: 0, second: 0 }));
-        assert!(!christmas_snow_active());
-        crate::clock::hold_local(None);
+        assert!(christmas_snow_active_on(LocalDateTime { year: 2026, month: 12, day: 6, hour: 12, minute: 0, second: 0 }));
+        assert!(christmas_snow_active_on(LocalDateTime { year: 2026, month: 12, day: 26, hour: 23, minute: 59, second: 0 }));
+        assert!(!christmas_snow_active_on(LocalDateTime { year: 2026, month: 12, day: 27, hour: 0, minute: 0, second: 0 }));
+        assert!(!christmas_snow_active_on(LocalDateTime { year: 2027, month: 1, day: 1, hour: 0, minute: 0, second: 0 }));
 
         let shelf = Rect::new(100.0, 80.0, 520.0, 62.0);
         let mut snow = DockSnow::new();

@@ -2347,6 +2347,7 @@ impl App {
                     Ok(mut d) => {
                         d.set_config(&self.monitor, cfg);
                         d.set_fullscreen_hidden(self.fullscreen_hidden);
+                        d.set_snow_paused(self.locked || self.display_off || self.st.power.saver || self.reduce_motion || self.in_selftest || self.selftest.is_some());
                         let mut watcher = services::dock_apps::DockAppsWatcher::start(self.sink.clone());
                         d.set_apps(watcher.refresh_with_pinned_and_recent(
                             &self.st.settings.dock_pinned,
