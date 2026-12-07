@@ -3,12 +3,13 @@
 <rect width="820" height="730" rx="16" fill="#FFF1DE"/>
 <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, Helvetica, Arial, sans-serif">
 <path d="M86.5,68.0L86.5,448.0" stroke="#D8BF9C" stroke-width="1"/>
-<path d="M53.0,634.5L792.0,634.5" stroke="#EAD7BC" stroke-width="1"/>
+<path d="M53.0,634.5L765.4,634.5" stroke="#EAD7BC" stroke-width="1"/>
+<path d="M787.8,634.5L792.0,634.5" stroke="#EAD7BC" stroke-width="1"/>
 <path d="M53.0,584.5L792.0,584.5" stroke="#EAD7BC" stroke-width="1"/>
 <path d="M53.0,534.5L515.0,534.5" stroke="#EAD7BC" stroke-width="1"/>
 <path d="M545.6,534.5L792.0,534.5" stroke="#EAD7BC" stroke-width="1"/>
 <path d="M53.0,684.5L792.0,684.5" stroke="#D8BF9C" stroke-width="1"/>
-<path d="M87.0,75.0H252.3A4.0,4.0 0 0 1 256.3,79.0V89.0A4.0,4.0 0 0 1 252.3,93.0H87.0Z" fill="#D9661C"/>
+<path d="M87.0,75.0H387.7A4.0,4.0 0 0 1 391.7,79.0V89.0A4.0,4.0 0 0 1 387.7,93.0H87.0Z" fill="#D9661C"/>
 <path d="M87.0,107.0H320.0A4.0,4.0 0 0 1 324.0,111.0V121.0A4.0,4.0 0 0 1 320.0,125.0H87.0Z" fill="#D9661C"/>
 <path d="M87.0,139.0H320.0A4.0,4.0 0 0 1 324.0,143.0V153.0A4.0,4.0 0 0 1 320.0,157.0H87.0Z" fill="#D9661C"/>
 <path d="M87.0,171.0H760.1A4.0,4.0 0 0 1 764.1,175.0V185.0A4.0,4.0 0 0 1 760.1,189.0H87.0Z" fill="#D9661C"/>
@@ -41,9 +42,10 @@
 <path d="M675.0,684.0V618.0A4.0,4.0 0 0 1 679.0,614.0H689.5A4.0,4.0 0 0 1 693.5,618.0V684.0Z" fill="#D9661C"/>
 <path d="M705.8,684.0V628.0A4.0,4.0 0 0 1 709.8,624.0H720.3A4.0,4.0 0 0 1 724.3,628.0V684.0Z" fill="#D9661C"/>
 <path d="M736.6,684.0V618.0A4.0,4.0 0 0 1 740.6,614.0H751.1A4.0,4.0 0 0 1 755.1,618.0V684.0Z" fill="#D9661C"/>
+<path d="M767.4,684.0V648.0A4.0,4.0 0 0 1 771.4,644.0H781.8A4.0,4.0 0 0 1 785.8,648.0V684.0Z" fill="#D9661C"/>
 <text x="28.0" y="44.0" font-size="16" fill="#2B1B10" font-weight="600">Downloads per release</text>
 <text x="77.0" y="88.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.3.4</text>
-<text x="264.3" y="88.5" font-size="14" fill="#2B1B10" font-weight="600">5</text>
+<text x="399.7" y="88.5" font-size="14" fill="#2B1B10" font-weight="600">9</text>
 <text x="77.0" y="120.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.3.3</text>
 <text x="332.0" y="120.5" font-size="14" fill="#2B1B10" font-weight="600">7</text>
 <text x="77.0" y="152.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.3.2</text>
@@ -67,7 +69,7 @@
 <text x="77.0" y="440.0" font-size="14" fill="#6B5442" text-anchor="end" style="font-variant-numeric: tabular-nums">0.2.40</text>
 <text x="264.3" y="440.5" font-size="14" fill="#2B1B10" font-weight="600">5</text>
 <text x="28.0" y="496.0" font-size="16" fill="#2B1B10" font-weight="600">Downloads per day</text>
-<text x="776.6" y="677.0" font-size="13" fill="#2B1B10" font-weight="600" text-anchor="middle">0</text>
+<text x="776.6" y="637.0" font-size="13" fill="#2B1B10" font-weight="600" text-anchor="middle">4</text>
 <text x="530.3" y="537.0" font-size="13" fill="#2B1B10" font-weight="600" text-anchor="middle">14</text>
 <text x="43.0" y="688.5" font-size="12" fill="#7A6450" text-anchor="end" style="font-variant-numeric: tabular-nums">0</text>
 <text x="43.0" y="638.5" font-size="12" fill="#7A6450" text-anchor="end" style="font-variant-numeric: tabular-nums">5</text>
