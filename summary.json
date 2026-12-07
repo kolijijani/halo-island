@@ -1,11 +1,11 @@
 {
   "repo": "kolijijani/halo-island",
-  "checked_at": "2026-12-06T09:30:28Z",
+  "checked_at": "2026-12-07T00:42:21Z",
   "since": "2026-11-14",
   "downloads": 94,
   "github_count": 94,
   "ci_count": 0,
-  "last_7_days": 30,
+  "last_7_days": 29,
   "latest": {
     "release": "v0.3.4",
     "downloads": 5
@@ -252,6 +252,10 @@
     {
       "date": "2026-12-06",
       "downloads": 7
+    },
+    {
+      "date": "2026-12-07",
+      "downloads": 0
     }
   ]
 }
