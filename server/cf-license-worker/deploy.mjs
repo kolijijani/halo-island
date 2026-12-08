@@ -110,6 +110,15 @@ async function applySchema(dbId) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sql }),
   });
+  try {
+    await cf(`/d1/database/${dbId}/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql: 'ALTER TABLE licenses ADD COLUMN note TEXT;' }),
+    });
+  } catch (e) {
+    if (!String(e.message || e).includes('duplicate column')) throw e;
+  }
 }
 
 async function deployWorker(dbId, material) {

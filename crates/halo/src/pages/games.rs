@@ -23,7 +23,7 @@ use super::system::{
 use super::PageKind;
 use crate::commands::Command;
 use crate::gfx::{TextStyle, Weight};
-use crate::state::{AppState, FpsAccess};
+use crate::state::{AppState, FpsAccess, PawnIoStatus};
 use crate::ui::{wid, PillStyle, Ui, PILL_SMALL};
 use halo_core::frames::{fmt_fps, fmt_frame_ms};
 use halo_core::geom::{palette, Rect};
@@ -34,6 +34,9 @@ use halo_core::sysmon::{fmt_bytes, fmt_pct};
 const HEIGHT: f32 = 256.0;
 const SEP_H: f32 = 20.0;
 const ROW_H: f32 = 24.0;
+const SWITCH_ROW_H: f32 = 23.0;
+const ABOUT_H: f32 = 26.0;
+const FOOTER_H: f32 = 24.0;
 const DASH_H: f32 = 86.0;
 const DETAIL_H: f32 = 20.0;
 const PLACEHOLDER: &str = "\u{2013}";
@@ -147,7 +150,7 @@ fn draw_settings(ui: &mut Ui, st: &mut AppState, r: Rect) {
         st.settings.game_peek = GAME_READOUT[i].0;
         st.cmd(Command::SaveSettings);
     }
-    let (about, rest) = rest.split_top(28.0);
+    let (about, rest) = rest.split_top(ABOUT_H);
     let about_text = if st.settings.game_peek {
         "A few seconds as a game starts, when FPS drops and on Alt+Shift+F."
     } else {
@@ -166,7 +169,7 @@ fn draw_settings(ui: &mut Ui, st: &mut AppState, r: Rect) {
     // What the readout shows beside the GPU's load.
     let (head, rest) = rest.split_top(SEP_H);
     separator(ui, head, "READOUT SHOWS");
-    let (row, rest) = rest.split_top(ROW_H);
+    let (row, rest) = rest.split_top(SWITCH_ROW_H);
     if crate::pages::settings::switch_row(
         ui,
         wid("games.fps"),
@@ -178,7 +181,7 @@ fn draw_settings(ui: &mut Ui, st: &mut AppState, r: Rect) {
         st.settings.game_fps = !st.settings.game_fps;
         st.cmd(Command::SaveSettings);
     }
-    let (row, rest) = rest.split_top(ROW_H);
+    let (row, rest) = rest.split_top(SWITCH_ROW_H);
     if crate::pages::settings::switch_row(
         ui,
         wid("games.temp"),
@@ -190,7 +193,7 @@ fn draw_settings(ui: &mut Ui, st: &mut AppState, r: Rect) {
         st.settings.game_temp = !st.settings.game_temp;
         st.cmd(Command::SaveSettings);
     }
-    let (row, rest) = rest.split_top(ROW_H);
+    let (row, rest) = rest.split_top(SWITCH_ROW_H);
     if crate::pages::settings::switch_row(
         ui,
         wid("games.cpu"),
@@ -202,7 +205,7 @@ fn draw_settings(ui: &mut Ui, st: &mut AppState, r: Rect) {
         st.settings.game_cpu = !st.settings.game_cpu;
         st.cmd(Command::SaveSettings);
     }
-    let (row, rest) = rest.split_top(ROW_H);
+    let (row, rest) = rest.split_top(SWITCH_ROW_H);
     if crate::pages::settings::switch_row(
         ui,
         wid("games.cpu_temp"),
@@ -236,12 +239,53 @@ fn draw_settings(ui: &mut Ui, st: &mut AppState, r: Rect) {
         st.cmd(Command::SaveSettings);
     }
     if cpu_temp_missing(st) {
-        let (note, _) = rest.split_top(16.0);
-        ui.c.text(
-            "No CPU temp sensor reported by Windows.",
-            note,
-            &TextStyle::caption().color(palette::TEXT_FAINT),
-        );
+        let (footer, _) = rest.split_top(FOOTER_H);
+        draw_cpu_sensor_footer(ui, st, footer, accent);
+    }
+}
+
+fn draw_cpu_sensor_footer(ui: &mut Ui, st: &mut AppState, footer: Rect, accent: halo_core::geom::Color) {
+    let row = Rect::new(footer.x, footer.y + 2.0, footer.w, (footer.h - 2.0).max(0.0));
+    let (note_text, note_color, btn_label): (&str, _, Option<&str>) = match &st.game.pawnio {
+        PawnIoStatus::Installing => ("Installing CPU sensor\u{2026}", palette::TEXT_DIM, None),
+        PawnIoStatus::RebootNeeded => ("Sensor installed \u{b7} restart PC.", palette::TEXT_DIM, None),
+        PawnIoStatus::Failed(_) => ("Sensor install failed.", palette::TEXT_DIM, Some("Retry")),
+        PawnIoStatus::Idle => {
+            #[cfg(windows)]
+            {
+                if crate::services::pawnio::is_supported_cpu() {
+                    let (drv, mdl) = crate::services::pawnio::ui_status();
+                    if !drv {
+                        ("No CPU sensor.", palette::TEXT_DIM, Some("Install PawnIO"))
+                    } else if !mdl {
+                        ("No CPU sensor.", palette::TEXT_DIM, Some("Add sensor"))
+                    } else {
+                        ("No CPU temp sensor reported by Windows.", palette::TEXT_FAINT, None)
+                    }
+                } else {
+                    ("No CPU temp sensor reported by Windows.", palette::TEXT_FAINT, None)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                ("No CPU temp sensor reported by Windows.", palette::TEXT_FAINT, None)
+            }
+        }
+    };
+
+    if let Some(label) = btn_label {
+        let w = ui.pill_width(label, false, true);
+        let btn = Rect::new(row.right() - w, row.y, w, row.h);
+        let note = Rect::new(row.x, row.y, (btn.x - 6.0 - row.x).max(0.0), row.h);
+        ui.c.text(note_text, note, &TextStyle::caption().color(note_color));
+        if ui
+            .pill(wid("games.pawnio"), btn, label, None, PillStyle::Primary(accent))
+            .clicked
+        {
+            st.cmd(Command::InstallPawnIo);
+        }
+    } else {
+        ui.c.text(note_text, row, &TextStyle::caption().color(note_color));
     }
 }
 
@@ -417,8 +461,9 @@ mod tests {
 
     #[test]
     fn the_settings_column_fits_the_page() {
-        // OVER GAMES, two rows and the note; READOUT SHOWS, four switches, rate and optional sensor note.
-        let used = SEP_H + 2.0 * ROW_H + 28.0 + SEP_H + 4.0 * ROW_H + (ROW_H + 2.0) + 16.0;
+        // OVER GAMES, two rows and the note; READOUT SHOWS, four switches, rate and optional sensor footer.
+        let used =
+            SEP_H + 2.0 * ROW_H + ABOUT_H + SEP_H + 4.0 * SWITCH_ROW_H + (ROW_H + 2.0) + FOOTER_H;
         assert!(used <= HEIGHT, "{used}");
         // IN FRONT: the dashboard, the name, two rows, the note and its button.
         let used = SEP_H + DASH_H + 3.0 * DETAIL_H + 30.0 + PILL_SMALL;

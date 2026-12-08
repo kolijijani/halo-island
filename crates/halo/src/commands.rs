@@ -187,6 +187,10 @@ pub enum Command {
     CheckFps,
     /// Show over games: ask Windows once for the right to read frames.
     AllowFps,
+    /// One-click download & silent install of signed PawnIO CPU temp driver + module.
+    InstallPawnIo,
+    /// Open the in-app bug/crash report dialog (Windows).
+    OpenBugReport,
     Phone(PhoneCmd),
     Pair(PairCmd),
     /// Get one of Prayer times' online city files ("ed", "near/55_-5"; the
@@ -224,6 +228,12 @@ pub enum Command {
     Translate { req_id: u64, text: String, sl: String, tl: String },
     /// On-demand Email Rephrase/Generate request (`services::email`).
     EmailRun { req_id: u64, mode: crate::state::EmailMode, tone: crate::state::EmailTone, text: String },
+    /// Connect Google Calendar via loopback OAuth2 PKCE (`services::gcal`).
+    GcalConnect,
+    /// Disconnect Google Calendar and delete the local DPAPI token.
+    GcalDisconnect,
+    /// Force-refresh Google Calendar events now.
+    GcalRefresh,
 }
 
 /// Standard Windows power plans selectable from the power popover.

@@ -7,7 +7,7 @@ Shelf, Tasks, Focus, AI and Halo, plus the add-ons' IELTS, Notes,
 System, Script, Prayer, Stocks, Caffeine and Downloads pages once they are switched on). The Shelf's Phone drop serves a
 small web page on the local network so a phone can send files to it.
 
-The code keeps the short name where people don't see it: the crates (`halo`, `halo-core`), `halo.exe`,
+The code keeps the short name where people don't see it: the crates (`halo`, `halo-core`), `halo-island.exe`,
 its folders (`%LOCALAPPDATA%\Programs\Halo`, `%APPDATA%\Halo`), the uninstall key and
 Run value, `Local\Halo.Island`, the Mac bundle id `com.halo.halo` and the `HALO_*`
 variables. Changing those would break upgrades and settings, so they stay. New crates use `studio-*` names (`studio-usage`, `studio-diorama`).
@@ -254,19 +254,19 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect);  // draw + handle input
   ends with it. The app's side (`app_downloads.rs`, and the Mac's twin
   `mac/app_downloads.rs`) starts queued jobs as places free up and puts
   finished files, saved to the Downloads folder, on the Shelf.
-* Notifications (`pages/notifications.rs`) is a tab wherever the copy can
-  read notifications (`AppState::notify_can`, the Store copy) until its chip
-  in Settings' tabs row switches it off (`AppState::notifications_on`; on
-  by default, not an add-on): what Windows allows
-  (`AppState::notify_access`, with Allow or Windows settings), the apps
-  that sent a notification since it came on with a switch each, and
+* Notifications (`pages/notifications.rs`) is a tab on Windows (`AppState::notify_can`)
+  until its chip in Settings' tabs row switches it off (`AppState::notifications_on`;
+  on by default, not an add-on): an **All apps** master switch (`all_apps`, on by default),
+  the apps that sent a notification since it came on with a switch each, and
   whether a notice shows who it's from and the message
-  (`settings.notifications`, `halo_core::notifications`). Windows'
-  notification listener (`services::notifications`) needs a package
-  identity, so only the Store copy listens; its NotificationChanged event
-  brings each new notification (no polling), and `pages::notifications::
-  message_notice` turns one from an app that's on into a notice whose Open,
-  or a click on it, opens the app (`shell::open_app`, the Apps folder).
+  (`settings.notifications`, `halo_core::notifications`). `services::notifications`
+  uses two event-driven backends with zero polling: in packaged Store builds,
+  Windows' `UserNotificationListener` (`NotificationChanged` after `Allow`); in
+  unpackaged installer/portable builds, `ToastWatcher` (`SetWinEventHook` on
+  `shellexperiencehost.exe` toast windows + lazy `UIAutomationCore` loaded on the
+  first toast). `pages::notifications::message_notice` turns one from an app that's
+  on into an island notice (Store AUMIDs also get Open / click-to-open via
+  `shell::open_app`).
 * IELTS (`pages/ielts.rs`) is a tab only while the IELTS add-on is on
   (`AppState::ielts_on`; built in, nothing to download): Halo as an IELTS
   Speaking examiner through the Halo account (catat-server's
@@ -345,12 +345,12 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect);  // draw + handle input
 | `state.rs`, `events.rs`, `commands.rs` | shared contracts |
 | `pages/*.rs` | expanded pages |
 | `last_call.rs` | the Caffeine add-on's reminder: the minute it shows (`halo_core::caffeine::reminder_at`, worked out again only when the drinks, the settings or the day change), once a day, as a notice from `tick`; the app's wake time includes it; nothing runs in between |
-| `services/*.rs` | media (Apple Music's own progress slider and back button through UI Automation in `applemusic_ui`: it declines both from Windows' media controls), lyrics/http, audio, bluetooth, fullscreen, clipboard (plain-text read and write for paste and the Apple Music token; nothing watches it), imaging, ielts (the IELTS page's calls, microphone and voice, only while that page is open or a session runs), mic (WASAPI capture, only while recording), notes (Meeting notes: the microphone and the PC's own sound, only while recording; the hand-over to the server, only after Stop until the notes are saved), voice (Halo's clips, only while one plays), halo, power, sound, stocks (the Stocks page's prices from Yahoo Finance, only while the page is open), notifications (Notifications: Windows' notification listener, in the Store copy only, event-driven while it is on and Windows allows it), sysstats, usage (the AI tab's readings: each service's own sign-in files and server, only while the tab is open or the heads-up notices are on; see [AI usage](#ai-usage)), phonedrop (started and stopped by the Shelf's phone panel), sysmon (the System page's readings: each second while the page is open or a game's readout shows, a light reading a second for the kept minute while it's closed; all of it rests while nobody is at the PC, the kept minute also on battery saver; while the page is open on a desktop it also loads NVML for an NVIDIA card's watts and reads a power supply that reports over USB, both closed with the page), psu (that power supply: found among the HID devices by its USB ids, read with requests only, replies matched to them), addons (add-on files: downloaded from their GitHub pre-release, or a tool's own release for the Downloader's yt-dlp and QuickJS-ng, when an add-on is switched on, checked against the size and SHA-256 in `halo_core::addons`, deleted when it is switched off; asleep otherwise), downloader (the Downloader's yt-dlp: one per download, without a window, in a job object that ends it and what it started; nothing between downloads), frames (Show over games' frame count: a real-time event tracing session of the game's Present calls, only while the readout shows; the one-time OK that lets the app read it is `halo.exe --allow-fps <SID>`, run elevated) |
+| `services/*.rs` | media (Apple Music's own progress slider and back button through UI Automation in `applemusic_ui`: it declines both from Windows' media controls), lyrics/http, audio, bluetooth, fullscreen, clipboard (plain-text read and write for paste and the Apple Music token; nothing watches it), imaging, ielts (the IELTS page's calls, microphone and voice, only while that page is open or a session runs), mic (WASAPI capture, only while recording), notes (Meeting notes: the microphone and the PC's own sound, only while recording; the hand-over to the server, only after Stop until the notes are saved), voice (Halo's clips, only while one plays), halo, power, sound, stocks (the Stocks page's prices from Yahoo Finance, only while the page is open), notifications (Notifications: event-driven `UserNotificationListener` in the Store copy or `SetWinEventHook` + lazy UI Automation `ToastWatcher` in unpackaged builds while Notifications is on), sysstats, usage (the AI tab's readings: each service's own sign-in files and server, only while the tab is open or the heads-up notices are on; see [AI usage](#ai-usage)), phonedrop (started and stopped by the Shelf's phone panel), sysmon (the System page's readings: each second while the page is open or a game's readout shows, a light reading a second for the kept minute while it's closed; all of it rests while nobody is at the PC, the kept minute also on battery saver; while the page is open on a desktop it also loads NVML for an NVIDIA card's watts and reads a power supply that reports over USB, both closed with the page), psu (that power supply: found among the HID devices by its USB ids, read with requests only, replies matched to them), addons (add-on files: downloaded from their GitHub pre-release, or a tool's own release for the Downloader's yt-dlp and QuickJS-ng, when an add-on is switched on, checked against the size and SHA-256 in `halo_core::addons`, deleted when it is switched off; asleep otherwise), downloader (the Downloader's yt-dlp: one per download, without a window, in a job object that ends it and what it started; nothing between downloads), frames (Show over games' frame count: a real-time event tracing session of the game's Present calls, only while the readout shows; the one-time OK that lets the app read it is `halo-island.exe --allow-fps <SID>`, run elevated) |
 | `settings_window.rs`, `settings_host.rs` | the Settings window: its sections, rows and drawing (shared with the Mac), and the Windows window that shows them |
 | `dragdrop.rs`, `shell.rs`, `tray.rs`, `autostart.rs` | OS integration |
 | `version.rs` | which build this is for the menu's About line: the version, and from `build.rs` release, test build (commit) or local build, and the day CI built it |
 | `updates.rs` | new versions, the app's side: when to read the update file (`update.json` remembers), the island's notice ("Update available x", Hide), the offer the menu and Settings show, and on Windows the new version's Setup (downloaded first, run with `/S /reopen` now or before the next start); the Update sheet it opens is drawn by `pages/settings.rs` (rules in `halo_core::update`, the read and signature check in `services/update.rs`; docs/updates.md) |
-| `selftest.rs` | `halo.exe --selftest <dir>` scripted screenshots for CI |
+| `selftest.rs` | `halo-island.exe --selftest <dir>` scripted screenshots for CI |
 
 ## Data
 
@@ -471,7 +471,7 @@ cargo test -p halo-core          # logic tests, any OS
 cargo test -p studio-diorama     # the Diorama theme's picture, any OS
 python3 tools/make_ja_dict.py    # rebuild the Japanese reading dictionary, fixes in tools/ja_dict_fixes.csv (--check compares)
 cargo wcheck                     # type-check the Windows app from macOS/Linux
-cargo wbuild                     # cross-build target/x86_64-pc-windows-gnu/release/halo.exe (needs mingw-w64)
+cargo wbuild                     # cross-build target/x86_64-pc-windows-gnu/release/halo-island.exe (needs mingw-w64)
 cargo build -p halo --release    # on Windows (MSVC)
 cargo mcheck                     # type-check the Mac app from Linux/Windows (no linker needed)
 cargo build -p halo --release    # on a Mac: the Mac app (tools/make_mac_app.sh makes the .app and DMG)

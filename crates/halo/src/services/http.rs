@@ -233,6 +233,27 @@ impl Client {
         let _ = request.Close();
         out
     }
+
+    /// POST `url` with an `application/x-www-form-urlencoded` body.
+    pub fn post_form(&self, url: &str, form_body: &str, timeout: Duration) -> Result<Response, FetchError> {
+        let deadline = Instant::now() + timeout;
+        let uri = Uri::CreateUri(&HSTRING::from(url)).map_err(|e| other("invalid URL", &e))?;
+        let method = HttpMethod::Post().map_err(|e| other("could not create a request", &e))?;
+        let request = HttpRequestMessage::Create(&method, &uri).map_err(|e| other("could not create a request", &e))?;
+        let content = HttpStringContent::CreateFromStringWithEncodingAndMediaType(
+            &HSTRING::from(form_body),
+            UnicodeEncoding::Utf8,
+            h!("application/x-www-form-urlencoded"),
+        )
+        .map_err(|e| other("could not set the request body", &e))?;
+        request.SetContent(&content).map_err(|e| other("could not set the request body", &e))?;
+        let op = self.http.SendRequestAsync(&request).map_err(classify)?;
+        let resp = wait(&op, deadline)?;
+        let out = read_response(&resp, deadline);
+        let _ = resp.Close();
+        let _ = request.Close();
+        out
+    }
 }
 
 impl Client {

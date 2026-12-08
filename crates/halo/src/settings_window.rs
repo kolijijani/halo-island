@@ -157,6 +157,7 @@ pub enum Section {
     Widgets,
     Music,
     Popups,
+    Notifications,
     Tabs,
     Addons,
     Focus,
@@ -169,7 +170,7 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 16] = [
+    pub const ALL: [Section; 17] = [
         Section::QuickSetup,
         Section::General,
         Section::Appearance,
@@ -178,6 +179,7 @@ impl Section {
         Section::Widgets,
         Section::Music,
         Section::Popups,
+        Section::Notifications,
         Section::Tabs,
         Section::Addons,
         Section::Focus,
@@ -198,6 +200,7 @@ impl Section {
             Section::Widgets => "Widgets",
             Section::Music => "Music and lyrics",
             Section::Popups => "Pop-ups",
+            Section::Notifications => "Notifications",
             Section::Tabs => "Tabs",
             Section::Addons => "Add-ons",
             Section::Focus => "Focus",
@@ -220,6 +223,7 @@ impl Section {
             Section::Widgets => "widgets",
             Section::Music => "music",
             Section::Popups => "popups",
+            Section::Notifications => "notifications",
             Section::Tabs => "tabs",
             Section::Addons => "addons",
             Section::Focus => "focus",
@@ -241,6 +245,7 @@ impl Section {
             Section::Widgets => Icon::App,
             Section::Music => Icon::Music,
             Section::Popups => Icon::Volume,
+            Section::Notifications => Icon::Bell,
             Section::Tabs => Icon::App,
             Section::Addons => Icon::Addons,
             Section::Focus => Icon::Timer,
@@ -263,6 +268,7 @@ impl Section {
             Section::Widgets => Color::hex(0xBF5AF2),
             Section::Music => palette::PINK,
             Section::Popups => palette::CYAN,
+            Section::Notifications => palette::ORANGE,
             Section::Tabs => palette::GREEN,
             Section::Addons => Color::hex(0x0A84FF),
             Section::Focus => palette::ORANGE,
@@ -275,10 +281,12 @@ impl Section {
     }
 
     /// Prayer times and Caffeine have a section only while their add-ons are
-    /// on, AI usage only with Studio Pro, and Dock/Widgets on Windows.
+    /// on, AI usage only with Studio Pro, Notifications where supported, and
+    /// Dock/Widgets on Windows.
     pub fn shown(self, st: &AppState) -> bool {
         match self {
             Section::Dock | Section::Widgets => cfg!(windows),
+            Section::Notifications => st.notify_can,
             Section::Prayer => st.prayer_on(),
             Section::Caffeine => st.caffeine_on(),
             Section::Ai => st.ai_usage_on(),
@@ -337,11 +345,19 @@ pub enum Key {
     HudNightLight,
     HudPowerMode,
     HudDnd,
+    NotifyEnabled,
+    NotifyAllApps,
+    NotifyPrivacy,
+    NotifyWho,
+    NotifyText,
+    NotifyMuteFullscreen,
+    NotifyHideBanner,
+    NotifyTest,
+    NotifyAsk,
+    NotifyWinSettings,
     RememberPage,
     StartPage,
     ResetTabOrder,
-    /// The Today page's news source (`halo_core::news::PRESETS`).
-    NewsFeed,
     Tab(PageKind),
     FocusMin,
     ShortBreak,
@@ -444,6 +460,8 @@ pub enum Block {
     WidgetActive,
     /// Categorized visual preview gallery for desktop widgets (`2x2`, `4x2`).
     WidgetGallery(halo_core::settings::DesktopWidgetSize),
+    /// Per-app notification toggles with real Windows application icons.
+    NotifyApps,
     /// Quick Setup navigation bar (Back / Next / Finish).
     WizardFooter(u8),
 }
@@ -520,10 +538,10 @@ const DISPLAYS: [(MonitorChoice, &str); 4] = [
     (MonitorChoice::Cursor, "Under the pointer"),
 ];
 const FULLSCREEN: [(bool, &str); 2] = [(true, "Hide"), (false, "Stay on top")];
-/// Prayer times' Sound choices (`halo_core::addons::SOUNDS`, the Prayer page's too).
-const SOUNDS: [(PrayerSound, &str); 4] = {
+/// Prayer times' Sound choices (matches the Prayer page's `Adzan`, `Tone`, `Silent`).
+const SOUNDS: [(PrayerSound, &str); 3] = {
     let s = &halo_core::addons::SOUNDS;
-    [(s[0].0, s[0].1), (s[1].0, s[1].1), (s[2].0, s[2].1), (s[3].0, s[3].1)]
+    [(s[0].0, s[0].1), (s[2].0, s[2].1), (s[3].0, s[3].1)]
 };
 /// Whose times and Hijri dates (the Prayer page's place picker has the same).
 const FOLLOWS: [(PrayerFollow, &str); 1] = [(PrayerFollow::Jakim, "Malaysia")];
@@ -601,12 +619,6 @@ fn offset_text(ms: i32) -> String {
         0 => "On time".into(),
         _ => format!("{}{:.1} s", if ms > 0 { "−" } else { "+" }, ms.unsigned_abs() as f32 / 1000.0),
     }
-}
-
-/// The Today page's news source as the row names it: a preset, or "Your
-/// own feed" for an address typed into settings.json.
-fn news_name(setting: &str) -> String {
-    halo_core::news::preset_index(setting).map_or_else(|| "Your own feed".to_string(), |i| halo_core::news::PRESETS[i].0.to_string())
 }
 
 #[allow(dead_code)]
@@ -740,7 +752,6 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
                 item(Key::Autostart, AUTOSTART.0, Some(AUTOSTART.1), Ctl::Switch(st.ui.autostart)),
                 switch(Key::Sounds, "Sounds", Some("A soft sound for timers, drops and reminders"), s.sounds),
                 switch(Key::Clock24, "24-hour clock", None, s.use_24h),
-                item(Key::NewsFeed, "News on Today", Some("Top stories, read only while Today is open"), Ctl::Stepper(news_name(&s.news_feed))),
             ];
             if s.system_on() && s.pro {
                 rows.push(switch(Key::SystemHistory, "Keep System page history", Some("Halo Pro: the charts go on while the page is closed"), s.system_history));
@@ -964,6 +975,54 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
                 switch(Key::HudDnd, "Do Not Disturb", Some("When Do Not Disturb turns on or off"), s.hud_dnd),
             ],
         )],
+        Section::Notifications => {
+            use crate::state::NotifyAccess;
+            let on = st.notifications_on();
+            let status_sub = if !on {
+                "Off. Switch on to show app notifications on the island."
+            } else {
+                match st.notify_access {
+                    NotifyAccess::Unknown => "Checking notification access with Windows\u{2026}",
+                    NotifyAccess::NoPackage => "Windows lets only the Microsoft Store copy read notifications.",
+                    NotifyAccess::Ask => "Windows asks you once before the island can read notifications.",
+                    NotifyAccess::Asking => "Answer Windows' permission prompt to continue.",
+                    NotifyAccess::Unanswered => "Windows got no answer. Ask again or turn it on in Windows settings.",
+                    NotifyAccess::Denied => "Turned off for Halo Island in Windows settings.",
+                    NotifyAccess::Allowed => "On. New notifications from enabled apps show on the island.",
+                    NotifyAccess::Failed => "Windows didn't let the island listen. Switch it off and on again.",
+                }
+            };
+            let mut top = vec![switch(Key::NotifyEnabled, "Show notifications on the island", Some(status_sub), on)];
+            if on {
+                if st.notify_access == NotifyAccess::Allowed {
+                    top.push(item(Key::NotifyTest, "Test notification", Some("Send a sample notification to the island"), Ctl::Button("Test popup")));
+                }
+                if matches!(st.notify_access, NotifyAccess::Ask | NotifyAccess::Unanswered) {
+                    let lbl = if st.notify_access == NotifyAccess::Ask { "Allow" } else { "Ask again" };
+                    top.push(item(Key::NotifyAsk, "Windows permission", Some("Allow Halo Island to read Windows notifications"), Ctl::Button(lbl)));
+                }
+                if matches!(st.notify_access, NotifyAccess::Unanswered | NotifyAccess::Denied) {
+                    top.push(item(Key::NotifyWinSettings, "Windows settings", Some("Enable notification access for Halo Island"), Ctl::Button("Open")));
+                }
+            }
+            let mut out = vec![Block::Group(Some("Notifications"), top)];
+            if on {
+                let n = &s.notifications;
+                out.push(Block::Group(
+                    Some("What the island shows"),
+                    vec![
+                        switch(Key::NotifyAllApps, "All apps", Some("Show notifications from every new app by default"), n.all_apps),
+                        switch(Key::NotifyPrivacy, "Privacy mode", Some("Hide sender and message preview until you click Show"), !n.who && !n.text),
+                        switch(Key::NotifyWho, "Who it's from", Some("Show sender name on incoming notifications"), n.who),
+                        switch(Key::NotifyText, "Message text", Some("Show message preview instead of hiding behind Show"), n.text),
+                        switch(Key::NotifyMuteFullscreen, "Mute in fullscreen", Some("Hide notifications while in fullscreen apps or games"), n.mute_fullscreen),
+                        switch(Key::NotifyHideBanner, "Hide Windows banner", Some("Dismiss the default Windows toast popup once shown on the island"), n.hide_windows_banner),
+                    ],
+                ));
+                out.push(Block::NotifyApps);
+            }
+            out
+        }
         Section::Tabs => {
             let pages = start_pages(st);
             let start = PageKind::from_key(&s.start_page);
@@ -978,8 +1037,7 @@ pub fn blocks(section: Section, st: &AppState) -> Vec<Block> {
                 .into_iter()
                 .map(|p| {
                     if p.hideable() {
-                        let sub = (p == PageKind::Notifications).then_some("Messages from WhatsApp, Telegram and your phone");
-                        item(Key::Tab(p), p.title(), sub, Ctl::Switch(Some(!st.tab_hidden(p))))
+                        item(Key::Tab(p), p.title(), None, Ctl::Switch(Some(!st.tab_hidden(p))))
                     } else {
                         item(Key::Tab(p), p.title(), Some("Add-on tab"), Ctl::Switch(None))
                     }
@@ -1112,7 +1170,6 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::General, AUTOSTART.0, Key::Autostart),
     (Section::General, "Sounds", Key::Sounds),
     (Section::General, "24-hour clock", Key::Clock24),
-    (Section::General, "News on Today", Key::NewsFeed),
     (Section::General, "Keep System page history", Key::SystemHistory),
     (Section::General, "Drink water", Key::WaterEvery),
     (Section::General, "Glasses a day", Key::WaterGoal),
@@ -1161,6 +1218,16 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::Popups, "Night Light", Key::HudNightLight),
     (Section::Popups, "Power mode", Key::HudPowerMode),
     (Section::Popups, "Do Not Disturb", Key::HudDnd),
+    (Section::Notifications, "Show notifications on the island", Key::NotifyEnabled),
+    (Section::Notifications, "Test notification", Key::NotifyTest),
+    (Section::Notifications, "Windows permission", Key::NotifyAsk),
+    (Section::Notifications, "Windows settings", Key::NotifyWinSettings),
+    (Section::Notifications, "All apps", Key::NotifyAllApps),
+    (Section::Notifications, "Privacy mode", Key::NotifyPrivacy),
+    (Section::Notifications, "Who it's from", Key::NotifyWho),
+    (Section::Notifications, "Message text", Key::NotifyText),
+    (Section::Notifications, "Mute in fullscreen", Key::NotifyMuteFullscreen),
+    (Section::Notifications, "Hide Windows banner", Key::NotifyHideBanner),
     (Section::Tabs, "Open where you left off", Key::RememberPage),
     (Section::Tabs, "Opens on", Key::StartPage),
     (Section::Tabs, "Music", Key::Tab(PageKind::Media)),
@@ -1180,7 +1247,6 @@ const INVENTORY: &[(Section, &str, Key)] = &[
     (Section::Tabs, "Translate", Key::Tab(PageKind::Translate)),
     (Section::Tabs, "Email", Key::Tab(PageKind::Email)),
     (Section::Tabs, "Downloads", Key::Tab(PageKind::Downloads)),
-    (Section::Tabs, "Notifications", Key::Tab(PageKind::Notifications)),
     (Section::Tabs, "Reset to default", Key::ResetTabOrder),
     (Section::Focus, "Focus", Key::FocusMin),
     (Section::Focus, "Short break", Key::ShortBreak),
@@ -1475,6 +1541,48 @@ pub fn apply(st: &mut AppState, key: Key, act: Act) {
         Key::HudNightLight => s.hud_night_light = !s.hud_night_light,
         Key::HudPowerMode => s.hud_power_mode = !s.hud_power_mode,
         Key::HudDnd => s.hud_dnd = !s.hud_dnd,
+        Key::NotifyEnabled => {
+            let key = PageKind::Notifications.key();
+            match s.hidden_tabs.iter().position(|k| k == key) {
+                Some(i) => {
+                    s.hidden_tabs.remove(i);
+                }
+                None => s.hidden_tabs.push(key.to_string()),
+            }
+        }
+        Key::NotifyAllApps => s.notifications.all_apps = !s.notifications.all_apps,
+        Key::NotifyPrivacy => {
+            let enable = s.notifications.who || s.notifications.text;
+            s.notifications.who = !enable;
+            s.notifications.text = !enable;
+        }
+        Key::NotifyWho => s.notifications.who = !s.notifications.who,
+        Key::NotifyText => s.notifications.text = !s.notifications.text,
+        Key::NotifyMuteFullscreen => s.notifications.mute_fullscreen = !s.notifications.mute_fullscreen,
+        Key::NotifyHideBanner => {
+            s.notifications.hide_windows_banner = !s.notifications.hide_windows_banner;
+            crate::services::notifications::set_hide_windows_banner(s.notifications.hide_windows_banner);
+        }
+        Key::NotifyTest => {
+            let sample = halo_core::notifications::Seen {
+                app_id: "toast:halo-test".into(),
+                app: "Halo Island".into(),
+                lines: vec!["Test notification".into(), "Notifications are working on the island.".into()],
+            };
+            if let Some(n) = crate::pages::notifications::message_notice(&sample, &st.settings.notifications, st.accent, st.now) {
+                st.show_or_hold(n, false);
+            }
+            return;
+        }
+        Key::NotifyAsk => {
+            st.notify_access = crate::state::NotifyAccess::Asking;
+            st.cmd(Command::Notify(crate::commands::NotifyCmd::Ask));
+            return;
+        }
+        Key::NotifyWinSettings => {
+            st.cmd(Command::Notify(crate::commands::NotifyCmd::OpenWindowsSettings));
+            return;
+        }
         Key::ResetTabOrder => s.tab_order.clear(),
         Key::RememberPage => s.remember_page = !s.remember_page,
         Key::StartPage => {
@@ -1485,20 +1593,6 @@ pub fn apply(st: &mut AppState, key: Key, act: Act) {
             let at = pages.iter().position(|p| p.key() == st.settings.start_page).unwrap_or(0) as i32;
             let next = (at + step).rem_euclid(pages.len() as i32) as usize;
             st.settings.start_page = pages[next].key().to_string();
-        }
-        // The presets in turn; an address of its own steps to the first one.
-        Key::NewsFeed => {
-            if step == 0 {
-                return;
-            }
-            let n = halo_core::news::PRESETS.len() as i32;
-            let next = match halo_core::news::preset_index(&s.news_feed) {
-                Some(i) => (i as i32 + step).rem_euclid(n) as usize,
-                None => 0,
-            };
-            s.news_feed = halo_core::news::PRESETS[next].0.to_string();
-            // Another source: its stories, not the last one's.
-            st.news = Default::default();
         }
         Key::Tab(p) => {
             if !p.hideable() {
@@ -1558,8 +1652,7 @@ pub fn apply(st: &mut AppState, key: Key, act: Act) {
             return;
         }
         Key::Feedback => {
-            let url = crate::version::feedback_url(&st.settings, st.app_light);
-            st.cmd(Command::OpenUrl(url));
+            st.cmd(Command::OpenBugReport);
             return;
         }
         Key::WizardPreset(idx) => {
@@ -2254,6 +2347,7 @@ fn block_h(st: &AppState, b: &Block) -> f32 {
         Block::WizardTips => GROUP_TITLE_H + 3.0 * ROW_H_SUB + 30.0,
         Block::WidgetActive => widget_active_h(st),
         Block::WidgetGallery(size) => widget_gallery_h(*size),
+        Block::NotifyApps => notify_apps_h(st),
         Block::WizardFooter(_) => 44.0,
     }
 }
@@ -2314,6 +2408,7 @@ fn draw_block(ui: &mut Ui, st: &mut AppState, b: &Block, bi: usize, at: Rect, vi
         Block::WizardTips => draw_wizard_tips(ui, r, sf),
         Block::WidgetActive => draw_widget_active(ui, st, r, view, sf),
         Block::WidgetGallery(size) => draw_widget_gallery(ui, st, *size, r, view, sf),
+        Block::NotifyApps => draw_notify_apps(ui, st, r, view, sf, m),
         Block::WizardFooter(step) => nav = draw_wizard_footer(ui, st, *step, r, view),
     }
     (next, nav)
@@ -2442,22 +2537,10 @@ fn draw_pro_key(ui: &mut Ui, st: &mut AppState, r: Rect, view: Rect) {
     let bw = ui.c.measure(badge, &badge_st, 300.0).0.ceil() + 18.0;
     let px = 1.0 / ui.c.scale().max(0.5);
 
-    // Header: tinted icon badge + title/status on the left, status pill on the right.
-    let icon_r = Rect::new(r.x, r.y + 3.0, 32.0, 32.0);
-    let icon_tint = match state {
-        State::Trial => palette::ORANGE,
-        State::Key | State::Licensed => palette::YELLOW,
-        State::Expired | State::Revoked => palette::RED,
-        State::Free | State::NoServer => palette::TEXT_DIM,
-    };
-    ui.c.fill_rrect(icon_r, 8.0, icon_tint.with_alpha(0.16));
-    ui.c.stroke_rrect(icon_r, 8.0, icon_tint.with_alpha(0.32), 1.0);
-    ui.c.icon(Icon::Lock, icon_r.inset(8.0, 8.0), icon_tint);
-
-    let tx = icon_r.right() + 12.0;
-    let tw = (r.right() - bw - 10.0 - tx).max(40.0);
-    ui.c.text("Halo Pro License", Rect::new(tx, r.y, tw, 20.0), &TextStyle::headline());
-    ui.c.text(state.line(), Rect::new(tx, r.y + 20.0, tw, 17.0), &TextStyle::footnote().color(palette::TEXT_DIM));
+    // Header: clean title & status on the left, status pill on the right.
+    let tw = (r.right() - bw - 12.0 - r.x).max(40.0);
+    ui.c.text("Halo Pro", Rect::new(r.x, r.y, tw, 20.0), &TextStyle::headline());
+    ui.c.text(state.line(), Rect::new(r.x, r.y + 21.0, tw, 17.0), &TextStyle::footnote().color(palette::TEXT_DIM));
 
     let br = Rect::new(r.right() - bw, r.y + 8.0, bw, 20.0);
     ui.c.fill_rrect(br, 10.0, fill);
@@ -2471,6 +2554,9 @@ fn draw_pro_key(ui: &mut Ui, st: &mut AppState, r: Rect, view: Rect) {
     let mut rows: Vec<(&str, String)> = Vec::new();
     match (&grant, state) {
         (Some(g), _) => {
+            if let Some(holder) = g.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                rows.push(("Licensed to", holder.to_string()));
+            }
             rows.push(("Plan", if g.kind == "trial" { "Trial Pro".into() } else { "Halo Pro".into() }));
             rows.push(("Expires", match g.exp {
                 Some(e) => format!("{} \u{b7} {}", license::countdown(Some(e), st.unix), license::end_date(e, offset)),
@@ -2573,9 +2659,13 @@ const PRO_ROW_H: f32 = 26.0;
 /// How tall the Halo Pro page's top block is: its head, a line per detail,
 /// the field and its message.
 fn pro_key_h(st: &AppState) -> f32 {
-    let grant = st.ui.license.as_ref().is_some_and(|l| l.is_ok());
+    let grant = st.ui.license.as_ref().and_then(|l| l.as_ref().ok());
+    let has_holder = grant
+        .and_then(|g| g.note.as_deref())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
     let key = !st.settings.pro_key.is_empty() && halo_core::license::valid(&st.settings.pro_key);
-    let details = if grant { 4 } else if key { 3 } else { 0 } + 2;
+    let details = if grant.is_some() { 4 + usize::from(has_holder) } else if key { 3 } else { 0 } + 2;
     28.0 + 56.0 + details as f32 * PRO_ROW_H + 16.0 + PILL_SMALL + 30.0
 }
 
@@ -3143,6 +3233,104 @@ fn draw_picker_card(
 const WIDGET_CARD_H: f32 = 132.0;
 const WIDGET_CARD_GAP: f32 = 10.0;
 const WIDGET_ACTIVE_ROW_H: f32 = 38.0;
+const NOTIFY_APP_ROW_H: f32 = 48.0;
+
+fn notify_apps_h(st: &AppState) -> f32 {
+    let n = st.settings.notifications.apps.len();
+    let body = if n == 0 { 52.0 } else { n as f32 * NOTIFY_APP_ROW_H };
+    GROUP_TITLE_H + body
+}
+
+fn draw_notify_apps(ui: &mut Ui, st: &mut AppState, r: Rect, view: Rect, sf: &Surfaces, m: &mut Motion) {
+    let count = st.settings.notifications.apps.len();
+    let title = if count == 0 { "Apps".to_string() } else { format!("Apps ({count})") };
+    ui.c.text(&title, Rect::new(r.x + 2.0, r.y, r.w, GROUP_TITLE_H - 6.0), &TextStyle::footnote().weight(Weight::Semibold).color(palette::TEXT_DIM));
+    let card = Rect::new(r.x, r.y + GROUP_TITLE_H, r.w, (r.h - GROUP_TITLE_H).max(0.0));
+    fill_group(ui, card, sf.group);
+
+    if count == 0 {
+        let note = if st.settings.notifications.all_apps {
+            "Apps show up here after their first notification. Every app starts on."
+        } else {
+            "Apps show up here after their first notification. WhatsApp, Telegram and Phone Link start on."
+        };
+        ui.c.text(note, card.inset(ROW_PAD, 10.0), &TextStyle::footnote().color(palette::TEXT_DIM).wrap());
+        return;
+    }
+
+    let mut apps: Vec<(String, String, bool)> =
+        st.settings.notifications.apps.iter().map(|a| (a.id.clone(), a.name.clone(), a.on)).collect();
+    apps.sort_by_key(|(_, _, on)| !*on);
+
+    let accent = st.accent;
+    let px = 1.0 / ui.c.scale().max(0.5);
+    let mut toggle_id: Option<(String, bool)> = None;
+
+    for (i, (id, name, on)) in apps.iter().enumerate() {
+        let row = Rect::new(card.x, card.y + i as f32 * NOTIFY_APP_ROW_H, card.w, NOTIFY_APP_ROW_H);
+        let ends = (i == 0, i + 1 == apps.len());
+        if i > 0 {
+            ui.c.fill_rect(Rect::new(row.x + ROW_PAD, row.y, row.w - ROW_PAD, px), RULE);
+        }
+        let rid = wid_n("settingswin.notify.app", i as u64);
+        let resp = match visible(row, view) {
+            Some(hit) => ui.button(rid, hit),
+            None => Default::default(),
+        };
+        let wash_to = if resp.pressed { 0.07 } else if resp.hovered { 0.04 } else { 0.0 };
+        let wash = m.fade(mkey(rid, K_WASH), wash_to, WASH);
+        if wash != wash_to {
+            m.cover(row);
+        }
+        if wash > 0.0 {
+            fill_row(ui, row, Color::white(wash), ends);
+        }
+        if resp.clicked {
+            toggle_id = Some((id.clone(), !*on));
+        }
+
+        let inner = row.inset(ROW_PAD, 0.0);
+        let icon_sz = 26.0;
+        let icon_r = Rect::new(inner.x, row.center().y - icon_sz * 0.5, icon_sz, icon_sz);
+
+        #[cfg(windows)]
+        let real_icon = crate::services::dock_apps::resolve_notification_app_icon(id, name);
+        #[cfg(not(windows))]
+        let real_icon: Option<crate::gfx::Image> = None;
+
+        ui.c.with_alpha(if *on { 1.0 } else { 0.48 }, |c| {
+            if let Some(img) = real_icon.as_ref() {
+                c.image(img, icon_r, 6.0);
+            } else if name.to_ascii_lowercase().contains("halo") {
+                halo_mascot(c, icon_r.center(), icon_sz);
+            } else {
+                let tint = halo_core::notifications::color(id, name).unwrap_or(accent);
+                c.fill_rrect(icon_r, 6.0, tint.with_alpha(0.20));
+                c.icon(Icon::Bell, icon_r.inset(5.0, 5.0), tint);
+            }
+        });
+
+        let sw = Rect::new(inner.right() - SWITCH_W, row.center().y - SWITCH_H * 0.5, SWITCH_W, SWITCH_H);
+        let sw_to = if *on { 1.0 } else { 0.0 };
+        let k = m.fade(mkey(rid, K_ON), sw_to, SWITCHING);
+        if k != sw_to {
+            m.cover(sw.inset(-1.0, -1.0));
+        }
+        draw_switch_at(ui.c, sw, k, accent);
+
+        let tx = icon_r.right() + 12.0;
+        let tw = (sw.x - 14.0 - tx).max(0.0);
+        let name_col = if *on { palette::TEXT } else { palette::TEXT_DIM };
+        ui.c.text(name, Rect::new(tx, row.y + 7.0, tw, 18.0), &TextStyle::body().weight(Weight::Medium).color(name_col));
+        let sub = if *on { "Showing on island" } else { "Muted" };
+        ui.c.text(sub, Rect::new(tx, row.y + 25.0, tw, 16.0), &TextStyle::footnote().color(palette::TEXT_FAINT));
+    }
+
+    if let Some((id, next_on)) = toggle_id {
+        st.settings.notifications.set(&id, next_on);
+        st.cmd(Command::SaveSettings);
+    }
+}
 
 fn widget_active_h(st: &AppState) -> f32 {
     let n = st.settings.desktop_widgets.len();
@@ -3574,25 +3762,6 @@ mod tests {
         assert!(Settings { licensed: true, ..Settings::default() }.sanitized().pro);
     }
 
-    #[test]
-    fn the_news_source_steps_through_the_presets_and_starts_over() {
-        let mut st = state();
-        assert_eq!(row(Section::General, &st, Key::NewsFeed).map(|i| i.ctl), Some(Ctl::Stepper("Astro Awani".into())));
-        st.news.asked();
-        apply(&mut st, Key::NewsFeed, Act::Step(1));
-        assert_eq!(st.settings.news_feed, "BBC World");
-        assert!(st.cmds.contains(&Command::SaveSettings));
-        assert!(!st.news.asking, "another source starts over");
-        apply(&mut st, Key::NewsFeed, Act::Step(-1));
-        apply(&mut st, Key::NewsFeed, Act::Step(-1));
-        assert_eq!(st.settings.news_feed, "Sinar Harian", "wraps around");
-        // An address of its own (typed into settings.json) shows as such, and a step goes to the first preset.
-        st.settings.news_feed = "https://example.org/feed.xml".into();
-        assert_eq!(row(Section::General, &st, Key::NewsFeed).map(|i| i.ctl), Some(Ctl::Stepper("Your own feed".into())));
-        apply(&mut st, Key::NewsFeed, Act::Step(-1));
-        assert_eq!(st.settings.news_feed, "Astro Awani");
-    }
-
     /// Add fills every slot the copy promises, each one saved and shown on
     /// the Widgets tab, then goes; never a slot nothing can fill.
     #[test]
@@ -3704,15 +3873,17 @@ mod tests {
     }
 
     #[test]
-    fn notifications_switches_off_under_tabs_only_where_the_copy_can_read_them() {
+    fn notifications_lives_in_advanced_settings_not_island_tabs() {
         let mut st = state();
-        let listed = |st: &AppState| row(Section::Tabs, st, Key::Tab(PageKind::Notifications)).is_some();
-        assert!(!listed(&st), "the download has no Notifications");
+        assert!(!Section::Notifications.shown(&st), "hidden when copy cannot read notifications");
+        assert!(row(Section::Tabs, &st, Key::Tab(PageKind::Notifications)).is_none());
         st.notify_can = true;
-        assert!(listed(&st) && st.notifications_on(), "on from the start in the Store copy");
-        apply(&mut st, Key::Tab(PageKind::Notifications), Act::Toggle);
+        assert!(Section::Notifications.shown(&st) && st.notifications_on(), "on from the start where supported");
+        assert!(row(Section::Tabs, &st, Key::Tab(PageKind::Notifications)).is_none(), "never in Island tabs");
+        assert!(row(Section::Notifications, &st, Key::NotifyEnabled).is_some());
+        apply(&mut st, Key::NotifyEnabled, Act::Toggle);
         assert!(!st.notifications_on() && st.cmds.iter().any(|c| matches!(c, Command::SaveSettings)));
-        apply(&mut st, Key::Tab(PageKind::Notifications), Act::Toggle);
+        apply(&mut st, Key::NotifyEnabled, Act::Toggle);
         assert!(st.notifications_on());
     }
 

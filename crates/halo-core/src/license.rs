@@ -64,6 +64,9 @@ pub struct Grant {
     /// `/api/status`. None in tokens from before seats.
     #[serde(default)]
     pub seat: Option<u32>,
+    /// Optional holder name / label from the license server (e.g. "Aniq pilot test").
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// A token split up for checking: the signed text, its signature (r || s)

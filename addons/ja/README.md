@@ -13,7 +13,7 @@ file downloads once and the song is read again once it's in place
 keeps it off; from then on the Music page offers it under the lyrics
 ("Romaji for kanji: get Japanese readings"), one click away.
 The code that reads with it (`crates/halo-core/src/romanize/ja_dict.rs`,
-`crates/halo/src/services/romanize.rs`) is part of halo.exe and loads the
+`crates/halo/src/services/romanize.rs`) is part of halo-island.exe and loads the
 dictionary only for a Japanese song, about 30 MB for that song.
 
 The files are published, byte for byte, on the pre-release

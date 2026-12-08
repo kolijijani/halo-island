@@ -273,3 +273,8 @@
 {"id": "release-next-version-cut-version-notes-w", "ev": "done", "owner": "ag", "who": "ag", "commit": "", "note": "Closed by maintainer", "ts": 1796456598}
 {"id": "release-next-version-verify-before-tag", "ev": "blocked", "owner": "ag", "who": "ag", "note": "Maintainer approved close (stale >72h, superseded by v0.3.3)", "ts": 1796468347}
 {"id": "release-next-version-verify-before-tag", "ev": "done", "owner": "ag", "who": "ag", "commit": "", "note": "Closed per maintainer approval (superseded by v0.3.3)", "ts": 1796468347}
+
+{"id": "rename-exe-halo-island-v0-3-5", "ev": "open", "title": "Rename halo.exe to halo-island.exe and bump to v0.3.5", "owner": "", "who": "ag", "ref": "", "note": "v0.3.5", "ts": 1796579570}
+{"id": "rename-exe-halo-island-v0-3-5", "ev": "claim", "owner": "ag", "who": "ag", "ts": 1796579570}
+{"id": "windows-notifications-island-popup-v0-3-5", "ev": "open", "title": "All Windows notifications on the island for unpackaged & Store builds (v0.3.5)", "owner": "", "who": "ag", "ref": "", "note": "v0.3.5", "ts": 1796587490}
+{"id": "windows-notifications-island-popup-v0-3-5", "ev": "claim", "owner": "ag", "who": "ag", "ts": 1796587490}

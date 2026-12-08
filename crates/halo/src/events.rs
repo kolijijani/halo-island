@@ -165,6 +165,8 @@ pub enum AppEvent {
     /// Show over games: whether Windows lets Halo read frames (a check, or
     /// the one-time OK's outcome).
     FpsAccess(crate::state::FpsAccess),
+    /// Outcome of one-click PawnIO CPU temperature sensor setup (`Ok(true)` = reboot needed).
+    PawnIoInstalled(Result<bool, String>),
     /// Phone drop's server: a phone opened the page, asked, sent, gave up.
     Phone(halo_core::phonedrop::Event),
     /// PC-to-PC LAN Beam (`services::lan_beam`).
@@ -190,6 +192,8 @@ pub enum AppEvent {
     LicenseConflictChoice { take_over: bool, code: Option<String> },
     /// The Today page's news (`services::news`).
     News(Result<halo_core::news::News, halo_core::net::Failure>),
+    /// Google Calendar OAuth2 & event updates (`services::gcal`).
+    Gcal(crate::services::gcal::GcalEvent),
     /// The Weather widget's reading (`services::weather`).
     Weather(Result<halo_core::halo::Weather, halo_core::net::Failure>),
     /// Where the internet address says the PC is, for the Weather widget

@@ -38,15 +38,24 @@ const COL_GAP: f32 = 24.0;
 /// The apps listed at most: with the rows above, the page stays shorter than
 /// the System page (256), so the window keeps its size.
 pub const MAX_ROWS: usize = 6;
-/// Rows the right column takes (who it's from, the message), and the note
-/// that stands in for an empty list.
-const MIN_ROWS: usize = 2;
+/// Rows the right column takes (all apps, who it's from, the message, mute in
+/// fullscreen), and the note that stands in for an empty list.
+const MIN_ROWS: usize = 4;
 
 /// The island's notice for one notification (None: it has no words): who
 /// it's from and the message, or Show for what the person keeps hidden, as
-/// in a Money in notice; Open, or a click on it, opens the app.
+/// in a Money in notice; Open, or a click on it, opens the app when Windows
+/// gave a real AppUserModelID.
 pub fn message_notice(seen: &Seen, choices: &NotificationSettings, accent: Color, now: f64) -> Option<Notice> {
     let said = notifications::compose(seen, choices.who, choices.text)?;
+    let can_open = !seen.app_id.is_empty() && !seen.app_id.starts_with("toast:");
+    let inline = if said.reveal.is_some() {
+        Some(InlineAction::ShowAmount)
+    } else if can_open {
+        Some(InlineAction::Open)
+    } else {
+        None
+    };
     Some(Notice {
         icon: Icon::Message,
         color: notifications::color(&seen.app_id, &seen.app).unwrap_or(accent),
@@ -54,8 +63,8 @@ pub fn message_notice(seen: &Seen, choices: &NotificationSettings, accent: Color
         title_dim: said.title_dim,
         subtitle: said.subtitle,
         until: now + notifications::NOTICE_S,
-        action: Some(NoticeAction::OpenApp(seen.app_id.clone())),
-        inline: Some(if said.reveal.is_some() { InlineAction::ShowAmount } else { InlineAction::Open }),
+        action: can_open.then(|| NoticeAction::OpenApp(seen.app_id.clone())),
+        inline,
         reveal: said.reveal,
     })
 }
@@ -101,6 +110,22 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
     });
     let (line, buttons) = access_look(st.notify_access);
     let mut right = head.right();
+    if st.notify_access == NotifyAccess::Allowed {
+        let label = "Test popup";
+        let w = ui.pill_width(label, false, true);
+        let b = Rect::new(right - w, cy - PILL_SMALL / 2.0, w, PILL_SMALL);
+        if scaled(ui, b.center(), e.pop(0.08), |ui| ui.pill(wid("notify.test"), b, label, None, PillStyle::Utility)).clicked {
+            let sample = Seen {
+                app_id: "toast:halo-test".into(),
+                app: "Halo Island".into(),
+                lines: vec!["Test notification".into(), "Notifications are working on the island.".into()],
+            };
+            if let Some(n) = message_notice(&sample, &st.settings.notifications, accent, st.now) {
+                st.show_or_hold(n, false);
+            }
+        }
+        right = b.x - PILL_GAP;
+    }
     for (i, (label, cmd, primary)) in buttons.into_iter().enumerate() {
         let w = ui.pill_width(label, false, true);
         let b = Rect::new(right - w, cy - PILL_SMALL / 2.0, w, PILL_SMALL);
@@ -128,18 +153,39 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
     ui.c.text("APPS", Rect::new(cols[0], area.y + LABELS_Y, col_w, 14.0), &label_st);
     ui.c.text("THE ISLAND SHOWS", Rect::new(cols[1], area.y + LABELS_Y, col_w, 14.0), &label_st);
 
-    // The apps, in the order they first sent one.
+    // Active apps first (stable), then muted ones, up to MAX_ROWS.
     let row = |i: usize, col: usize| Rect::new(cols[col], area.y + ROWS_Y + i as f32 * ROW_H, col_w, ROW_H);
-    let apps: Vec<(String, String, bool)> =
-        st.settings.notifications.apps.iter().take(MAX_ROWS).map(|a| (a.id.clone(), a.name.clone(), a.on)).collect();
+    let mut apps: Vec<(String, String, bool)> =
+        st.settings.notifications.apps.iter().map(|a| (a.id.clone(), a.name.clone(), a.on)).collect();
+    apps.sort_by_key(|(_, _, on)| !*on);
+    apps.truncate(MAX_ROWS);
     if apps.is_empty() {
-        let note = "Apps show up here after their first notification. WhatsApp, Telegram and Phone Link start on.";
+        let note = if st.settings.notifications.all_apps {
+            "Apps show up here after their first notification. Every app starts on."
+        } else {
+            "Apps show up here after their first notification. WhatsApp, Telegram and Phone Link start on."
+        };
         let r = Rect::new(cols[0], area.y + ROWS_Y + 4.0, col_w, MIN_ROWS as f32 * ROW_H - 4.0);
         ui.c.text(note, r, &TextStyle::footnote().color(palette::TEXT_DIM).wrap().top());
     }
     for (i, (id, name, on)) in apps.iter().enumerate() {
         let k = e.pop(0.15 + 0.05 * i as f32);
-        if rise(ui, k, |ui| switch_row(ui, wid_n("notify.app", i as u64), row(i, 0), name, Some(*on), accent)) {
+        let r = row(i, 0);
+        let badge_r = 9.0;
+        let badge_c = Point::new(r.x + badge_r, r.center().y);
+        let badge_col = if *on { notifications::color(id, name).unwrap_or(accent) } else { palette::TEXT_DIM };
+        let initial = name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().to_string();
+        let label = if *on { name.clone() } else { format!("{name} · Muted") };
+        let rest = Rect::new(r.x + 24.0, r.y, (r.w - 24.0).max(0.0), r.h);
+        if rise(ui, k, |ui| {
+            ui.c.fill_circle(badge_c, badge_r, badge_col.with_alpha(if *on { 0.22 } else { 0.10 }));
+            ui.c.text(
+                &initial,
+                Rect::from_center(badge_c, badge_r * 2.0, badge_r * 2.0),
+                &TextStyle::caption().weight(Weight::Semibold).color(badge_col).center(),
+            );
+            switch_row(ui, wid_n("notify.app", i as u64), rest, &label, Some(*on), accent)
+        }) {
             st.settings.notifications.set(id, !on);
             st.cmd(Command::SaveSettings);
         }
@@ -147,13 +193,21 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
 
     // What a notice shows at once.
     let n = &st.settings.notifications;
-    let (who, text) = (n.who, n.text);
-    if rise(ui, e.pop(0.18), |ui| switch_row(ui, wid("notify.who"), row(0, 1), "Who it's from", Some(who), accent)) {
+    let (all_apps, who, text, mute_fullscreen) = (n.all_apps, n.who, n.text, n.mute_fullscreen);
+    if rise(ui, e.pop(0.16), |ui| switch_row(ui, wid("notify.all_apps"), row(0, 1), "All apps", Some(all_apps), accent)) {
+        st.settings.notifications.all_apps = !all_apps;
+        st.cmd(Command::SaveSettings);
+    }
+    if rise(ui, e.pop(0.21), |ui| switch_row(ui, wid("notify.who"), row(1, 1), "Who it's from", Some(who), accent)) {
         st.settings.notifications.who = !who;
         st.cmd(Command::SaveSettings);
     }
-    if rise(ui, e.pop(0.23), |ui| switch_row(ui, wid("notify.text"), row(1, 1), "Message text", Some(text), accent)) {
+    if rise(ui, e.pop(0.26), |ui| switch_row(ui, wid("notify.text"), row(2, 1), "Message text", Some(text), accent)) {
         st.settings.notifications.text = !text;
+        st.cmd(Command::SaveSettings);
+    }
+    if rise(ui, e.pop(0.31), |ui| switch_row(ui, wid("notify.mute_fullscreen"), row(3, 1), "Mute in fullscreen", Some(mute_fullscreen), accent)) {
+        st.settings.notifications.mute_fullscreen = !mute_fullscreen;
         st.cmd(Command::SaveSettings);
     }
 }

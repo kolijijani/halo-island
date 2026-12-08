@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use windows::core::{w, Interface, IUnknown, Result, GUID, HRESULT, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{BOOL, COLORREF, E_NOTIMPL, HMODULE, HWND, POINT, RECT, SIZE};
@@ -411,18 +411,42 @@ impl SoftTarget {
     }
 }
 
+/// RAII guard for `ID2D1Multithread` so raw D3D11 immediate-context operations
+/// (`GlassPass`, swapchain teardown/resize) serialize cleanly with Direct2D.
+struct D2dLock(Option<ID2D1Multithread>);
+
+impl D2dLock {
+    unsafe fn acquire(mt: &Option<ID2D1Multithread>) -> Self {
+        if let Some(m) = mt.as_ref() {
+            m.Enter();
+            Self(Some(m.clone()))
+        } else {
+            Self(None)
+        }
+    }
+}
+
+impl Drop for D2dLock {
+    fn drop(&mut self) {
+        if let Some(m) = self.0.take() {
+            unsafe { m.Leave() };
+        }
+    }
+}
+
 /// Direct2D on a Direct3D 11 device, drawing into a flip-model swap chain
 /// that DirectComposition shows on the island window.
 struct GpuTarget {
-    // Declaration order is drop order: the composition target goes first, so
-    // the window falls back to its own bitmap before the device goes away.
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    // Explicit Option fields let `Drop` enforce the exact COM release & flush
+    // sequence: D2D context -> D3D11 flush -> DComp detach+wait -> swapchain -> D3D11 flush.
+    _target: Option<IDCompositionTarget>,
+    _visual: Option<IDCompositionVisual>,
     _dcomp: IDCompositionDevice,
     target_bmp: Option<ID2D1Bitmap1>,
-    dc: ID2D1DeviceContext,
+    dc: Option<ID2D1DeviceContext>,
     d2d_dev: ID2D1Device,
-    swap: IDXGISwapChain1,
+    d2d_mt: Option<ID2D1Multithread>,
+    swap: Option<IDXGISwapChain1>,
     staging: Option<(ID3D11Texture2D, i32, i32)>,
     ctx: ID3D11DeviceContext,
     d3d: ID3D11Device,
@@ -438,14 +462,40 @@ struct GpuTarget {
 
 impl Drop for GpuTarget {
     fn drop(&mut self) {
-        // Explicitly unbind swapchain from Direct2D and the shared IDCompositionDevice
-        // and commit before `swap` drops, preventing dangling references inside dxgi.dll.
         unsafe {
-            self.dc.SetTarget(None::<&ID2D1Image>);
+            let _lock = D2dLock::acquire(&self.d2d_mt);
+            // 1. Detach, flush, and release the Direct2D device context first so
+            //    D2D drops every internal reference to the swap chain's buffers.
+            if let Some(dc) = self.dc.take() {
+                dc.SetTarget(None::<&ID2D1Image>);
+                self.target_bmp = None;
+                let _ = dc.Flush(None, None);
+                drop(dc);
+            }
             self.target_bmp = None;
-            let _ = self._visual.SetContent(None::<&IUnknown>);
-            let _ = self._target.SetRoot(None::<&IDCompositionVisual>);
+            self.staging = None;
+            // 2. Unbind D3D11 pipeline state and drain deferred destructions before
+            //    tearing down DirectComposition and the flip-model swap chain.
+            self.ctx.ClearState();
+            self.ctx.Flush();
+            // 3. Detach visual & target on this surface's own DComp device and wait
+            //    for DWM to finish processing the commit before releasing `swap` or
+            //    destroying the visual HWND (prevents dxgi.dll / BEX64 UAF).
+            if let Some(visual) = self._visual.as_ref() {
+                let _ = visual.SetContent(None::<&IUnknown>);
+            }
+            if let Some(target) = self._target.as_ref() {
+                let _ = target.SetRoot(None::<&IDCompositionVisual>);
+            }
             let _ = self._dcomp.Commit();
+            let _ = self._dcomp.WaitForCommitCompletion();
+            self._target = None;
+            self._visual = None;
+            let _ = self._dcomp.Commit();
+            let _ = self._dcomp.WaitForCommitCompletion();
+            // 4. Drop the swap chain and flush deferred D3D11 cleanup synchronously.
+            self.swap = None;
+            self.ctx.Flush();
         }
     }
 }
@@ -488,11 +538,15 @@ unsafe fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool
 /// missing or a stub on some systems, and must never load from the app folder).
 pub(crate) unsafe fn dcomp_create_device(dxgi: &IDXGIDevice) -> Result<IDCompositionDevice> {
     type Create = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
-    let lib = LoadLibraryExW(w!("dcomp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
-    let Some(f) = GetProcAddress(lib, windows::core::s!("DCompositionCreateDevice")) else {
+    static PROC: OnceLock<Option<usize>> = OnceLock::new();
+    let ptr = *PROC.get_or_init(|| {
+        let lib = LoadLibraryExW(w!("dcomp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        GetProcAddress(lib, windows::core::s!("DCompositionCreateDevice")).map(|f| f as usize)
+    });
+    let Some(ptr) = ptr else {
         return Err(E_NOTIMPL.into());
     };
-    let create: Create = std::mem::transmute(f);
+    let create: Create = std::mem::transmute(ptr);
     let mut out = std::ptr::null_mut();
     create(dxgi.as_raw(), &IDCompositionDevice::IID, &mut out).ok()?;
     if out.is_null() {
@@ -507,13 +561,20 @@ pub struct SharedD3d {
     ctx: ID3D11DeviceContext,
     d2d_dev: ID2D1Device,
     d2d_factory_raw: usize,
-    dcomp: IDCompositionDevice,
     warp: bool,
 }
 
 impl GpuTarget {
+    fn dc(&self) -> Result<&ID2D1DeviceContext> {
+        self.dc.as_ref().ok_or_else(|| E_NOTIMPL.into())
+    }
+
+    fn swap(&self) -> Result<&IDXGISwapChain1> {
+        self.swap.as_ref().ok_or_else(|| E_NOTIMPL.into())
+    }
+
     unsafe fn new(d2d: &ID2D1Factory1, hwnd: HWND, w: i32, h: i32, shared: Option<SharedD3d>) -> Result<Self> {
-        let (d3d, ctx, d2d_dev, dcomp, warp) = match shared {
+        let (d3d, ctx, d2d_dev, warp) = match shared {
             Some(s) => {
                 let d2d_dev = if s.d2d_factory_raw == d2d.as_raw() as usize {
                     s.d2d_dev
@@ -521,18 +582,21 @@ impl GpuTarget {
                     let dxgi: IDXGIDevice = s.d3d.cast()?;
                     d2d.CreateDevice(&dxgi)?
                 };
-                (s.d3d, s.ctx, d2d_dev, s.dcomp, s.warp)
+                (s.d3d, s.ctx, d2d_dev, s.warp)
             }
             None => {
                 let (d3d, ctx, warp) = create_d3d_device()?;
                 let dxgi: IDXGIDevice = d3d.cast()?;
                 let d2d_dev = d2d.CreateDevice(&dxgi)?;
-                let dcomp = dcomp_create_device(&dxgi)?;
-                (d3d, ctx, d2d_dev, dcomp, warp)
+                (d3d, ctx, d2d_dev, warp)
             }
         };
         let dxgi: IDXGIDevice = d3d.cast()?;
+        // Each surface gets its own DirectComposition channel on the shared IDXGIDevice
+        // so rapid popup open/close never races with the Island or Dock's DComp batch.
+        let dcomp = dcomp_create_device(&dxgi)?;
         let dc = d2d_dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        let d2d_mt: Option<ID2D1Multithread> = d2d.cast().ok();
         let dxgi_adapter = dxgi.GetAdapter()?;
         let (soft_adapter, adapter) = match dxgi_adapter.GetDesc() {
             Ok(d) => {
@@ -562,14 +626,37 @@ impl GpuTarget {
         visual.SetContent(&swap)?;
         target.SetRoot(&visual)?;
         dcomp.Commit()?;
-        Ok(Self { _target: target, _visual: visual, _dcomp: dcomp, target_bmp: None, dc, d2d_dev, swap, staging: None, ctx, d3d, w, h, warp, soft_adapter, adapter })
+        Ok(Self {
+            _target: Some(target),
+            _visual: Some(visual),
+            _dcomp: dcomp,
+            target_bmp: None,
+            dc: Some(dc),
+            d2d_dev,
+            d2d_mt,
+            swap: Some(swap),
+            staging: None,
+            ctx,
+            d3d,
+            w,
+            h,
+            warp,
+            soft_adapter,
+            adapter,
+        })
     }
 
     unsafe fn resize(&mut self, w: i32, h: i32) -> Result<()> {
-        self.dc.SetTarget(None::<&ID2D1Image>);
+        let _lock = D2dLock::acquire(&self.d2d_mt);
+        if let Some(dc) = self.dc.as_ref() {
+            dc.SetTarget(None::<&ID2D1Image>);
+            let _ = dc.Flush(None, None);
+        }
         self.target_bmp = None;
         self.staging = None;
-        self.swap.ResizeBuffers(3, w as u32, h as u32, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?;
+        self.ctx.ClearState();
+        self.ctx.Flush();
+        self.swap()?.ResizeBuffers(3, w as u32, h as u32, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?;
         self.w = w;
         self.h = h;
         Ok(())
@@ -577,7 +664,8 @@ impl GpuTarget {
 
     /// Point the device context at the swap chain's back buffer.
     unsafe fn begin(&mut self, dpi: f32) -> Result<()> {
-        let surface: IDXGISurface = self.swap.GetBuffer(0)?;
+        let surface: IDXGISurface = self.swap()?.GetBuffer(0)?;
+        let dc = self.dc()?;
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: PREMUL_BGRA,
             dpiX: dpi,
@@ -585,22 +673,24 @@ impl GpuTarget {
             bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
             colorContext: ManuallyDrop::new(None),
         };
-        let bmp = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
-        self.dc.SetTarget(&bmp);
-        self.dc.SetDpi(dpi, dpi);
-        self.dc.BeginDraw();
+        let bmp = dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+        dc.SetTarget(&bmp);
+        dc.SetDpi(dpi, dpi);
+        dc.BeginDraw();
         self.target_bmp = Some(bmp);
         Ok(())
     }
 
     unsafe fn end(&mut self) {
-        self.dc.SetTarget(None::<&ID2D1Image>);
+        if let Some(dc) = self.dc.as_ref() {
+            dc.SetTarget(None::<&ID2D1Image>);
+        }
         self.target_bmp = None;
     }
 
     /// Read `r` back from the frame just drawn (self-test only).
     unsafe fn read(&mut self, r: RECT) -> Result<Vec<u8>> {
-        let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+        let back: ID3D11Texture2D = self.swap()?.GetBuffer(0)?;
         if !self.staging.as_ref().is_some_and(|s| s.1 == self.w && s.2 == self.h) {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: self.w as u32,
@@ -873,7 +963,7 @@ fn pick_font_family(dwrite: &IDWriteFactory) -> Vec<u16> {
 /// Fonts shipped inside the exe: Outfit (SIL Open Font License 1.1, see
 /// `res/fonts/OFL.txt`), the Halo Island website's typeface, in the four weights
 /// the island uses.
-const EMBEDDED_FONTS: [&[u8]; 4] = [
+pub(crate) const EMBEDDED_FONTS: [&[u8]; 4] = [
     include_bytes!("../res/fonts/Outfit-Regular.ttf"),
     include_bytes!("../res/fonts/Outfit-Medium.ttf"),
     include_bytes!("../res/fonts/Outfit-SemiBold.ttf"),
@@ -956,6 +1046,7 @@ impl Drop for Gfx {
             let _ = self.use_main(m);
         }
         self.gpu = None;
+        self.shared_d3d = None;
     }
 }
 
@@ -1055,7 +1146,6 @@ impl Gfx {
             ctx: g.ctx.clone(),
             d2d_dev: g.d2d_dev.clone(),
             d2d_factory_raw: f1.as_raw() as usize,
-            dcomp: g._dcomp.clone(),
             warp: g.warp,
         })
     }
@@ -1198,7 +1288,7 @@ impl Gfx {
         let made = self.d2d.cast::<ID2D1Factory1>().and_then(|f| unsafe { GpuTarget::new(&f, visual, self.surf_w, self.surf_h, self.shared_d3d.clone()) });
         match made {
             Ok(g) => {
-                let main = g.dc.cast::<ID2D1RenderTarget>();
+                let main = g.dc().and_then(|dc| dc.cast::<ID2D1RenderTarget>());
                 match main.and_then(|m| self.use_main(m)) {
                     Ok(()) => {
                         crate::pinfo!("renderer: GPU ({}), DirectComposition, {}x{} px", if g.warp { "WARP" } else { "hardware" }, self.surf_w, self.surf_h);
@@ -1271,7 +1361,8 @@ impl Gfx {
             return false;
         }
         let Some(g) = self.gpu.as_ref() else { return false };
-        match unsafe { GlassPass::new(&g.d3d, &g.dc) } {
+        let Ok(dc) = g.dc() else { return false };
+        match unsafe { GlassPass::new(&g.d3d, dc) } {
             Ok(p) => {
                 crate::pinfo!("glass: shader ready");
                 self.glass = Some(p);
@@ -1293,7 +1384,11 @@ impl Gfx {
         }
         let scale = self.scale();
         let (Some(g), Some(p)) = (self.gpu.as_ref(), self.glass.as_mut()) else { return false };
-        match unsafe { p.set_copy(&g.d3d, &g.ctx, &g.dc, px, w, h, scale) } {
+        let Ok(dc) = g.dc() else { return false };
+        match unsafe {
+            let _lock = D2dLock::acquire(&g.d2d_mt);
+            p.set_copy(&g.d3d, &g.ctx, dc, px, w, h, scale)
+        } {
             Ok(()) => true,
             Err(e) => {
                 crate::pwarn!("glass: uploading the screen copy failed ({e})");
@@ -1335,7 +1430,12 @@ impl Gfx {
         }
         let (w, h, dpi) = (self.surf_w, self.surf_h, self.dpi);
         let (Some(g), Some(p)) = (self.gpu.as_ref(), self.glass.as_mut()) else { return false };
-        match unsafe { p.render(&g.d3d, &g.ctx, &g.dc, w, h, dpi, params, area) } {
+        let Ok(dc) = g.dc() else { return false };
+        let res = unsafe {
+            let _lock = D2dLock::acquire(&g.d2d_mt);
+            p.render(&g.d3d, &g.ctx, dc, w, h, dpi, params, area)
+        };
+        match res {
             Ok(()) => {
                 self.glass_drawn = true;
                 self.glass_drew_last = true;
@@ -1351,6 +1451,13 @@ impl Gfx {
                 self.glass_failures += 1;
                 crate::pwarn!("glass: drawing failed ({e})");
                 self.glass = None;
+                if let Some(g) = self.gpu.as_ref() {
+                    unsafe {
+                        let _lock = D2dLock::acquire(&g.d2d_mt);
+                        g.ctx.ClearState();
+                        g.ctx.Flush();
+                    }
+                }
                 if self.glass_failures >= 3 {
                     self.glass_broken = true;
                     crate::pwarn!("glass: smoked glass from now on");
@@ -1470,7 +1577,8 @@ impl Gfx {
             self.place_visual(x, y);
         }
         if let Some(g) = self.gpu.as_ref() {
-            if let Err(e) = unsafe { g.swap.Present(self.sync_interval, DXGI_PRESENT(0)) }.ok() {
+            let res = g.swap().and_then(|s| unsafe { s.Present(self.sync_interval, DXGI_PRESENT(0)) }.ok());
+            if let Err(e) = res {
                 self.gpu_lost("present", e.clone());
                 return Err(e);
             }

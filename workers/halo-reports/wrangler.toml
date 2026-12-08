@@ -1,0 +1,8 @@
+name = "halo-reports"
+main = "worker.js"
+compatibility_date = "2025-05-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "halo-reports"
+database_id = "8770a5ec-0289-49e5-a5d7-517351e8e712"

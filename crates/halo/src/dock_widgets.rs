@@ -175,6 +175,7 @@ pub const WIDGET_GALLERY: &[WidgetCatalogEntry] = &[
     WidgetCatalogEntry { id: "system", name: "System Bars", subtitle: "CPU, RAM & Disk", size: DesktopWidgetSize::Wide4x2 },
     WidgetCatalogEntry { id: "battery_wide", name: "Batteries", subtitle: "All PC & Bluetooth", size: DesktopWidgetSize::Wide4x2 },
     WidgetCatalogEntry { id: "optimize", name: "Device Boost", subtitle: "1-click RAM & cache", size: DesktopWidgetSize::Wide4x2 },
+    WidgetCatalogEntry { id: "calendar_events", name: "Calendar & Events", subtitle: "Monthly grid & Google Calendar", size: DesktopWidgetSize::Wide4x2 },
     WidgetCatalogEntry { id: "tasks", name: "Tasks", subtitle: "Clean checklist", size: DesktopWidgetSize::Wide4x2 },
 ];
 
@@ -527,6 +528,30 @@ fn preview_live_data() -> WidgetLiveData {
             BatteryDevice { name: "AirPods Pro".into(), percent: 78, charging: false, plugged: false, kind: BatteryDeviceKind::Audio },
             BatteryDevice { name: "MX Master".into(), percent: 42, charging: false, plugged: false, kind: BatteryDeviceKind::Mouse },
         ],
+        gcal_connected: true,
+        gcal_connecting: false,
+        gcal_loading: false,
+        gcal_event_days: (1u32 << 4) | (1u32 << 7) | (1u32 << 12) | (1u32 << 18) | (1u32 << 24),
+        gcal_events: vec![
+            WidgetCalendarEvent {
+                summary: "Design sync".into(),
+                time_label: "Now · 14:00–14:45".into(),
+                live: true,
+                url: None,
+            },
+            WidgetCalendarEvent {
+                summary: "Sprint review".into(),
+                time_label: "Today · 16:30".into(),
+                live: false,
+                url: None,
+            },
+            WidgetCalendarEvent {
+                summary: "Product roadmap".into(),
+                time_label: "Tomorrow · 10:00".into(),
+                live: false,
+                url: None,
+            },
+        ],
     }
 }
 
@@ -575,6 +600,7 @@ pub fn draw_widget_preview(c: &mut Canvas, r: Rect, kind: &str, size: DesktopWid
         "",
         1.0,
         0.35,
+        None,
     );
     c.unclip();
     c.restore_transform(prev);
@@ -590,6 +616,7 @@ pub const WIDGET_CATALOG: &[(&str, &str)] = &[
     ("clock", "Clock B · Braun Analog (1×1)"),
     ("clock_weather", "Clock C · Wide Swiss Clock (2×1)"),
     ("date", "Calendar · Monthly Mini Grid (1×1)"),
+    ("calendar_events", "Calendar & Events · Google Calendar (4×2)"),
     ("world_clock", "World Clock · KUL/TYO/LON (2×1)"),
     ("weather", "Weather · 5-Hour Forecast (2×1)"),
     ("daylight", "Daylight · Horizon Curve (1×1)"),
@@ -663,6 +690,15 @@ pub struct BatteryDevice {
     pub kind: BatteryDeviceKind,
 }
 
+/// Compact event row pushed into the `calendar_events` Desktop Widget.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WidgetCalendarEvent {
+    pub summary: String,
+    pub time_label: String,
+    pub live: bool,
+    pub url: Option<String>,
+}
+
 /// Live snapshot of Halo Island state pushed into Desktop Widgets on paint/change.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WidgetLiveData {
@@ -699,6 +735,12 @@ pub struct WidgetLiveData {
     pub net_down_kbps: f32,
     pub net_up_kbps: f32,
     pub bt_batteries: Vec<BatteryDevice>,
+    pub gcal_connected: bool,
+    pub gcal_connecting: bool,
+    pub gcal_loading: bool,
+    /// Bitmask of day-of-month (bits 1..=31) in the current month with Google Calendar events.
+    pub gcal_event_days: u32,
+    pub gcal_events: Vec<WidgetCalendarEvent>,
 }
 
 /// Theme-derived palette so every widget strictly obeys Halo Island's active `Look`
@@ -893,6 +935,10 @@ pub enum WidgetsAction {
     MediaPlayPause,
     MediaNext,
     FocusToggle,
+    GcalConnect,
+    OpenCalendar,
+    Redraw,
+    OpenUrl(String),
 }
 
 struct WidgetWindow {
@@ -907,6 +953,7 @@ struct WidgetWindow {
     dragging: bool,
     drag_start: (i32, i32),
     initial_pos: (i32, i32),
+    cal_month: Option<(i32, u8)>,
     dirty: bool,
 }
 
@@ -972,6 +1019,7 @@ impl WidgetWindow {
             dragging: false,
             drag_start: (0, 0),
             initial_pos: (0, 0),
+            cal_month: None,
             dirty: true,
         })
     }
@@ -1280,6 +1328,61 @@ impl DockWidgets {
         self.dirty = true;
     }
 
+    /// Mark only widgets matching `pred(kind)` dirty, avoiding repaints of unrelated tiles.
+    pub fn mark_dirty_matching(&mut self, mut pred: impl FnMut(&str) -> bool) -> bool {
+        let mut any = false;
+        for w in &mut self.windows {
+            if pred(w.kind.as_str()) {
+                w.dirty = true;
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Mark only second-tick widgets dirty (`TIMER_WIDGET_SEC`).
+    pub fn mark_second_tick_dirty(&mut self) -> bool {
+        let focus_active = self.live.focus_active;
+        let media_playing = self.live.media_playing;
+        let mut any = false;
+        for w in &mut self.windows {
+            let hit = match w.kind.as_str() {
+                "clock" => true,
+                "clock_weather" => w.size == DesktopWidgetSize::Wide4x2,
+                "focus" => focus_active,
+                "media" | "lyric_editorial" | "lyric_sleeve" | "lyric_compact" => media_playing,
+                _ => false,
+            };
+            if hit {
+                w.dirty = true;
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Mark only animated widgets (weather icons / playing live lyrics) dirty on `TIMER_WIDGET_ANIM`.
+    pub fn mark_anim_dirty(&mut self, allow_weather_motion: bool) -> bool {
+        let live_lyrics = self.has_live_lyrics();
+        let mut any = false;
+        for w in &mut self.windows {
+            let hit = (allow_weather_motion && matches!(w.kind.as_str(), "weather" | "clock_weather"))
+                || (live_lyrics
+                    && matches!(
+                        w.kind.as_str(),
+                        "media" | "lyric_editorial" | "lyric_sleeve" | "lyric_compact"
+                    ));
+            if hit {
+                w.dirty = true;
+                any = true;
+            }
+        }
+        if any && allow_weather_motion {
+            self.last_weather_frame = Instant::now();
+        }
+        any
+    }
+
     pub fn has_network_widget(&self) -> bool {
         self.windows.iter().any(|w| w.kind == "network")
     }
@@ -1294,6 +1397,10 @@ impl DockWidgets {
 
     pub fn has_fps_widget(&self) -> bool {
         self.windows.iter().any(|w| w.kind == "fps")
+    }
+
+    pub fn has_gcal_widget(&self) -> bool {
+        self.windows.iter().any(|w| w.kind == "calendar_events")
     }
 
     /// True when at least one placed widget displays live seconds (analog clock,
@@ -1404,8 +1511,9 @@ impl DockWidgets {
     pub fn check_periodic_tick(&mut self) -> bool {
         if self.last_poll.elapsed().as_secs() >= 5 {
             self.sample_telemetry();
-            self.dirty = true;
-            true
+            self.mark_dirty_matching(|k| {
+                matches!(k, "system" | "hw_strip" | "fps" | "optimize" | "optimize_compact")
+            })
         } else {
             false
         }
@@ -1441,22 +1549,30 @@ impl DockWidgets {
     }
 
     pub fn paint(&mut self, _mon: &MonitorInfo, look: &'static Look) {
-        let global_dirty = self.dirty || self.is_animating();
+        let global_dirty = self.dirty;
+        let lyric_anim = self.lyric_change_at.is_some_and(|t0| t0.elapsed().as_secs_f32() < 0.50);
+        let opt_anim = matches!(self.opt_state, OptimizeState::Cleaning { .. });
+        if !global_dirty && !lyric_anim && !opt_anim && !self.windows.iter().any(|w| w.dirty) {
+            return;
+        }
         let cpu = self.cpu;
         let mem = self.mem;
         let disk = self.disk;
-        let live = self.live.clone();
         let lyric_fade = self.lyric_fade_progress();
-        let lyric_prev_anim = self.lyric_prev_display.clone();
         let opt_state = self.opt_state;
         let mem_used_gb = self.mem_used_gb;
         let disk_free_gb = self.disk_free_gb;
-        let net = self.net.clone();
         let weather_phase = self.weather_anim_start.elapsed().as_secs_f32();
         let t = clock::local_now();
+        let live = &self.live;
+        let lyric_prev_anim = self.lyric_prev_display.as_str();
+        let net = &self.net;
 
         for w in &mut self.windows {
-            if !global_dirty && !w.dirty {
+            let anim_hit = (lyric_anim
+                && matches!(w.kind.as_str(), "media" | "lyric_editorial" | "lyric_sleeve" | "lyric_compact"))
+                || (opt_anim && matches!(w.kind.as_str(), "optimize" | "optimize_compact"));
+            if !global_dirty && !w.dirty && !anim_hit {
                 continue;
             }
             let tr = w.tile_rect();
@@ -1464,6 +1580,7 @@ impl DockWidgets {
             let w_px = w.w_px;
             let h_px = w.h_px;
             let kind = w.kind.as_str();
+            let cal_month = w.cal_month;
 
             let Some(gfx) = w.gfx.as_mut() else { continue };
             let dirty_rect = RECT { left: 0, top: 0, right: w_px, bottom: h_px };
@@ -1475,17 +1592,18 @@ impl DockWidgets {
                 kind,
                 look,
                 &t,
-                &live,
-                &net,
+                live,
+                net,
                 cpu,
                 mem,
                 disk,
                 mem_used_gb,
                 disk_free_gb,
                 opt_state,
-                &lyric_prev_anim,
+                lyric_prev_anim,
                 lyric_fade,
                 weather_phase,
+                cal_month,
             );
 
             drop(c);
@@ -1518,6 +1636,7 @@ impl DockWidgets {
         lyric_prev_anim: &str,
         lyric_fade: f32,
         weather_phase: f32,
+        cal_month: Option<(i32, u8)>,
     ) {
         if look.material == halo_core::look::Material::Glass {
             Self::draw_glass_tile(c, tr, look);
@@ -1529,7 +1648,8 @@ impl DockWidgets {
             "clock" => Self::draw_analog_clock(c, tr, t, look),
             "digital_clock" => Self::draw_digital_clock(c, tr, t, look, live),
             "clock_weather" => Self::draw_clock_weather_tile(c, tr, t, look, live, weather_phase),
-            "date" | "calendar" => Self::draw_date_tile(c, tr, t, look),
+            "date" | "calendar" => Self::draw_date_tile(c, tr, t, look, cal_month),
+            "calendar_events" => Self::draw_calendar_events_tile(c, tr, t, look, live, cal_month),
             "battery" => Self::draw_battery_tile(c, tr, look, live),
             "battery_wide" => Self::draw_battery_wide_tile(c, tr, look, live),
             "system" => Self::draw_system_tile_stats(c, tr, look, live, cpu, mem, disk, mem_used_gb, disk_free_gb),
@@ -1713,21 +1833,30 @@ impl DockWidgets {
     }
 
     /// Calendar · Monthly Mini Grid (1x1).
-    fn draw_date_tile(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, look: &Look) {
+    fn draw_date_tile(c: &mut Canvas<'_>, tr: Rect, t: &LocalDateTime, look: &Look, cal_month: Option<(i32, u8)>) {
         let pal = WidgetPalette::from_look(look);
-        let m_idx = (t.month as usize).saturating_sub(1).min(11);
+        let (view_y, view_m) = cal_month.unwrap_or((t.year, t.month));
+        let is_cur = (view_y, view_m) == (t.year, t.month);
+        let m_idx = (view_m as usize).saturating_sub(1).min(11);
         let head_st = TextStyle::new(10.5).weight(Weight::Bold).color(pal.signal);
-        c.text(&MONTHS[m_idx].to_uppercase(), Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 28.0, 14.0), &head_st);
-
-        let days_in_month = match t.month {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
-            2 => if (t.year % 4 == 0 && t.year % 100 != 0) || t.year % 400 == 0 { 29 } else { 28 },
-            _ => 30,
+        let title = if is_cur {
+            MONTHS[m_idx].to_uppercase()
+        } else {
+            format!("{} {}", &MONTHS[m_idx][..3].to_uppercase(), view_y)
         };
+        c.text(&title, Rect::new(tr.x + 14.0, tr.y + 14.0, tr.w - 60.0, 14.0), &head_st);
+
+        let nav_st = TextStyle::new(11.0).weight(Weight::Bold).color(pal.ink2).align(Align::Center);
+        let prev_r = Rect::new(tr.right() - 46.0, tr.y + 11.0, 16.0, 16.0);
+        let next_r = Rect::new(tr.right() - 26.0, tr.y + 11.0, 16.0, 16.0);
+        c.fill_rrect(prev_r, 5.0, pal.surface_sub);
+        c.fill_rrect(next_r, 5.0, pal.surface_sub);
+        c.text("‹", Rect::new(prev_r.x, prev_r.y - 1.0, prev_r.w, prev_r.h), &nav_st);
+        c.text("›", Rect::new(next_r.x, next_r.y - 1.0, next_r.w, next_r.h), &nav_st);
+
+        let days_in_month = halo_core::datetime::days_in_month(view_y, view_m);
         // Monday-first offset (0=Mon..6=Sun)
-        let today_mon0 = (t.weekday() as i32 + 6) % 7;
-        let first_mon0 = ((today_mon0 - (t.day as i32 - 1)) % 7 + 7) % 7;
+        let first_mon0 = (halo_core::datetime::weekday_from_days(halo_core::datetime::days_from_civil(view_y, view_m, 1)) as i32 + 6) % 7;
 
         let col_w = (tr.w - 24.0) / 7.0;
         let hdrs = ["M", "T", "W", "T", "F", "S", "S"];
@@ -1747,12 +1876,152 @@ impl DockWidgets {
             }
             let cx = tr.x + 12.0 + col as f32 * col_w;
             let cy = tr.y + 49.0 + row as f32 * 17.5;
-            if day == t.day {
+            if is_cur && day == t.day {
                 c.fill_circle(Point::new(cx + col_w * 0.5, cy + 6.5), 8.0, pal.signal);
                 c.text(&day.to_string(), Rect::new(cx, cy, col_w, 13.0), &today_st);
             } else {
                 c.text(&day.to_string(), Rect::new(cx, cy, col_w, 13.0), &d_st);
             }
+        }
+    }
+
+    /// Calendar & Events · Wide 4×2 (left: monthly mini grid with event dots, right: Google Calendar events).
+    fn draw_calendar_events_tile(
+        c: &mut Canvas<'_>,
+        tr: Rect,
+        t: &LocalDateTime,
+        look: &Look,
+        live: &WidgetLiveData,
+        cal_month: Option<(i32, u8)>,
+    ) {
+        let pal = WidgetPalette::from_look(look);
+        let left_w = (tr.w * 0.47).floor();
+        let (view_y, view_m) = cal_month.unwrap_or((t.year, t.month));
+        let is_cur = (view_y, view_m) == (t.year, t.month);
+
+        // Left half: monthly calendar mini grid
+        let m_idx = (view_m as usize).saturating_sub(1).min(11);
+        let head_st = TextStyle::new(10.0).weight(Weight::Bold).color(pal.signal);
+        let title = if is_cur {
+            MONTHS[m_idx].to_uppercase()
+        } else {
+            format!("{} {}", &MONTHS[m_idx][..3].to_uppercase(), view_y)
+        };
+        c.text(
+            &title,
+            Rect::new(tr.x + 14.0, tr.y + 12.0, left_w - 58.0, 14.0),
+            &head_st,
+        );
+
+        let nav_st = TextStyle::new(10.5).weight(Weight::Bold).color(pal.ink2).align(Align::Center);
+        let prev_r = Rect::new(tr.x + left_w - 42.0, tr.y + 10.0, 16.0, 15.0);
+        let next_r = Rect::new(tr.x + left_w - 22.0, tr.y + 10.0, 16.0, 15.0);
+        c.fill_rrect(prev_r, 4.5, pal.surface_sub);
+        c.fill_rrect(next_r, 4.5, pal.surface_sub);
+        c.text("‹", Rect::new(prev_r.x, prev_r.y - 1.0, prev_r.w, prev_r.h), &nav_st);
+        c.text("›", Rect::new(next_r.x, next_r.y - 1.0, next_r.w, next_r.h), &nav_st);
+
+        let days_in_month = halo_core::datetime::days_in_month(view_y, view_m);
+        let first_mon0 = (halo_core::datetime::weekday_from_days(halo_core::datetime::days_from_civil(view_y, view_m, 1)) as i32 + 6) % 7;
+
+        let col_w = (left_w - 22.0) / 7.0;
+        let hdrs = ["M", "T", "W", "T", "F", "S", "S"];
+        let h_st = TextStyle::new(8.0).weight(Weight::Semibold).color(pal.ink3).align(Align::Center);
+        for (i, h) in hdrs.iter().enumerate() {
+            c.text(h, Rect::new(tr.x + 11.0 + i as f32 * col_w, tr.y + 30.0, col_w, 11.0), &h_st);
+        }
+
+        let d_st = TextStyle::new(9.0).weight(Weight::Medium).tabular().color(pal.ink2).align(Align::Center);
+        let today_st = TextStyle::new(9.0).weight(Weight::Bold).tabular().color(Color::white(1.0)).align(Align::Center);
+        for day in 1..=days_in_month {
+            let cell = first_mon0 + (day as i32 - 1);
+            let col = cell % 7;
+            let row = cell / 7;
+            if row > 5 {
+                break;
+            }
+            let cx = tr.x + 11.0 + col as f32 * col_w;
+            let cy = tr.y + 44.0 + row as f32 * 17.5;
+            let has_ev = is_cur && day < 32 && (live.gcal_event_days & (1u32 << day)) != 0;
+            if is_cur && day == t.day {
+                c.fill_circle(Point::new(cx + col_w * 0.5, cy + 6.0), 7.5, pal.signal);
+                c.text(&day.to_string(), Rect::new(cx, cy, col_w, 12.0), &today_st);
+            } else {
+                c.text(&day.to_string(), Rect::new(cx, cy, col_w, 12.0), &d_st);
+                if has_ev {
+                    c.fill_circle(Point::new(cx + col_w * 0.5, cy + 13.5), 1.8, pal.accent);
+                }
+            }
+        }
+
+        // Center divider
+        let split_x = tr.x + left_w + 4.0;
+        c.line(
+            Point::new(split_x, tr.y + 14.0),
+            Point::new(split_x, tr.bottom() - 14.0),
+            pal.hairline,
+            1.0,
+        );
+
+        // Right half: upcoming Google Calendar events
+        let rx = split_x + 10.0;
+        let rw = (tr.right() - rx - 14.0).max(40.0);
+        let rhead_st = TextStyle::new(9.5).weight(Weight::Semibold).color(pal.ink3);
+        c.text("EVENTS", Rect::new(rx, tr.y + 12.0, rw, 13.0), &rhead_st);
+
+        if !live.gcal_connected {
+            let title_st = TextStyle::new(11.0).weight(Weight::Semibold).color(pal.ink1);
+            let sub_st = TextStyle::new(9.5).color(pal.ink3);
+            c.text("Google Calendar", Rect::new(rx, tr.y + 42.0, rw, 15.0), &title_st);
+            c.text(
+                if live.gcal_connecting { "Waiting for browser…" } else { "Connect Gmail to sync" },
+                Rect::new(rx, tr.y + 60.0, rw, 14.0),
+                &sub_st,
+            );
+            let btn = Rect::new(rx, tr.bottom() - 40.0, rw.min(126.0), 26.0);
+            c.fill_rrect(btn, 7.0, pal.accent);
+            let btn_st = TextStyle::new(10.0)
+                .weight(Weight::Semibold)
+                .color(pal.btn_fg)
+                .align(Align::Center);
+            c.text(
+                if live.gcal_connecting { "Connecting…" } else { "Connect Google" },
+                Rect::new(btn.x, btn.y + 6.0, btn.w, 14.0),
+                &btn_st,
+            );
+            return;
+        }
+
+        if live.gcal_events.is_empty() {
+            let empty_st = TextStyle::new(10.5).weight(Weight::Medium).color(pal.ink2);
+            let sub_st = TextStyle::new(9.5).color(pal.ink3);
+            if live.gcal_loading {
+                c.text("Syncing calendar…", Rect::new(rx, tr.y + 56.0, rw, 15.0), &sub_st);
+            } else {
+                c.text("No upcoming events", Rect::new(rx, tr.y + 54.0, rw, 15.0), &empty_st);
+                c.text("Schedule is clear", Rect::new(rx, tr.y + 72.0, rw, 14.0), &sub_st);
+            }
+            return;
+        }
+
+        let title_st = TextStyle::new(10.5).weight(Weight::Semibold).color(pal.ink1);
+        let meta_st = TextStyle::new(9.0).tabular().color(pal.ink3);
+        let live_st = TextStyle::new(9.0).weight(Weight::Semibold).tabular().color(pal.ok);
+
+        for (i, ev) in live.gcal_events.iter().take(3).enumerate() {
+            let ry = tr.y + 32.0 + i as f32 * 39.0;
+            let card = Rect::new(rx, ry, rw, 34.0);
+            c.fill_rrect(card, 7.0, pal.surface_sub);
+            let bar = Rect::new(card.x + 4.0, card.y + 6.0, 2.5, card.h - 12.0);
+            c.fill_rrect(bar, 1.25, if ev.live { pal.ok } else { pal.accent });
+            let tx = card.x + 11.0;
+            let tw = (card.w - 16.0).max(16.0);
+            c.text(&ev.summary, Rect::new(tx, card.y + 4.0, tw, 14.0), &title_st);
+            c.text(
+                &ev.time_label,
+                Rect::new(tx, card.y + 18.0, tw, 12.0),
+                if ev.live { &live_st } else { &meta_st },
+            );
         }
     }
 
@@ -2928,6 +3197,64 @@ impl DockWidgets {
                         if (pt.x - pc.x).abs() <= 16.0 && (pt.y - pc.y).abs() <= 16.0 {
                             return (Some(LRESULT(0)), Some(WidgetsAction::FocusToggle));
                         }
+                    } else if kind == "date" || kind == "calendar" {
+                        let prev_r = Rect::new(tr.right() - 48.0, tr.y + 9.0, 20.0, 20.0);
+                        let next_r = Rect::new(tr.right() - 28.0, tr.y + 9.0, 20.0, 20.0);
+                        let reset_r = Rect::new(tr.x + 10.0, tr.y + 9.0, tr.w - 60.0, 20.0);
+                        let delta = if prev_r.contains(pt) { Some(-1) } else if next_r.contains(pt) { Some(1) } else { None };
+                        if let Some(delta) = delta {
+                            let now = clock::local_now();
+                            let cur = self.windows[idx].cal_month.unwrap_or((now.year, now.month));
+                            let total = cur.0 * 12 + (cur.1.clamp(1, 12) as i32 - 1) + delta;
+                            let nxt = (total.div_euclid(12), (total.rem_euclid(12) + 1) as u8);
+                            self.windows[idx].cal_month = if nxt == (now.year, now.month) { None } else { Some(nxt) };
+                            self.windows[idx].dirty = true;
+                            self.dirty = true;
+                            return (Some(LRESULT(0)), Some(WidgetsAction::Redraw));
+                        } else if self.windows[idx].cal_month.is_some() && reset_r.contains(pt) {
+                            self.windows[idx].cal_month = None;
+                            self.windows[idx].dirty = true;
+                            self.dirty = true;
+                            return (Some(LRESULT(0)), Some(WidgetsAction::Redraw));
+                        }
+                    } else if kind == "calendar_events" {
+                        let left_w = (tr.w * 0.47).floor();
+                        let prev_r = Rect::new(tr.x + left_w - 44.0, tr.y + 8.0, 20.0, 20.0);
+                        let next_r = Rect::new(tr.x + left_w - 24.0, tr.y + 8.0, 20.0, 20.0);
+                        let reset_r = Rect::new(tr.x + 10.0, tr.y + 8.0, left_w - 56.0, 20.0);
+                        let delta = if prev_r.contains(pt) { Some(-1) } else if next_r.contains(pt) { Some(1) } else { None };
+                        if let Some(delta) = delta {
+                            let now = clock::local_now();
+                            let cur = self.windows[idx].cal_month.unwrap_or((now.year, now.month));
+                            let total = cur.0 * 12 + (cur.1.clamp(1, 12) as i32 - 1) + delta;
+                            let nxt = (total.div_euclid(12), (total.rem_euclid(12) + 1) as u8);
+                            self.windows[idx].cal_month = if nxt == (now.year, now.month) { None } else { Some(nxt) };
+                            self.windows[idx].dirty = true;
+                            self.dirty = true;
+                            return (Some(LRESULT(0)), Some(WidgetsAction::Redraw));
+                        } else if self.windows[idx].cal_month.is_some() && reset_r.contains(pt) {
+                            self.windows[idx].cal_month = None;
+                            self.windows[idx].dirty = true;
+                            self.dirty = true;
+                            return (Some(LRESULT(0)), Some(WidgetsAction::Redraw));
+                        }
+                        let rx = tr.x + left_w + 14.0;
+                        let rw = (tr.right() - rx - 14.0).max(40.0);
+                        if !self.live.gcal_connected {
+                            let btn = Rect::new(rx, tr.bottom() - 40.0, rw.min(126.0), 26.0);
+                            if btn.contains(pt) && !self.live.gcal_connecting {
+                                return (Some(LRESULT(0)), Some(WidgetsAction::GcalConnect));
+                            }
+                        } else {
+                            for (i, ev) in self.live.gcal_events.iter().take(3).enumerate() {
+                                let card = Rect::new(rx, tr.y + 32.0 + i as f32 * 39.0, rw, 34.0);
+                                if card.contains(pt) {
+                                    if let Some(url) = ev.url.clone() {
+                                        return (Some(LRESULT(0)), Some(WidgetsAction::OpenUrl(url)));
+                                    }
+                                }
+                            }
+                        }
                     }
                     let mut p = POINT::default();
                     unsafe {
@@ -2956,6 +3283,9 @@ impl DockWidgets {
                 }
             }
             WM_LBUTTONUP => {
+                if !self.windows[idx].dragging {
+                    return (Some(LRESULT(0)), None);
+                }
                 if self.windows[idx].dragging {
                     let w = &mut self.windows[idx];
                     w.dragging = false;
@@ -2989,7 +3319,9 @@ impl DockWidgets {
                 if self.windows[idx].tile_rect().contains(pt) {
                     match self.windows[idx].kind.as_str() {
                         "clock" | "digital_clock" => crate::shell::open_system_uri("ms-clock:"),
-                        "date" | "calendar" => crate::shell::open_system_uri("outlookcal:"),
+                        "date" | "calendar" | "calendar_events" => {
+                            return (Some(LRESULT(0)), Some(WidgetsAction::OpenCalendar));
+                        }
                         "battery" | "battery_wide" => crate::shell::open_system_uri("ms-settings:batterysaver"),
                         "system" => {
                             let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());

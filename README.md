@@ -336,12 +336,12 @@ Click **Pair a phone**, scan the QR code (`drop.halo.com`), and Add to Home Scre
 </details>
 
 <details>
-<summary><b>Halo sign-in (optional), Auto-updates &amp; Store Notifications</b></summary>
+<summary><b>Halo sign-in (optional), Auto-updates &amp; Windows Notifications</b></summary>
 <br>
 
 - **Halo sign-in:** Optional TV-style 8-letter code at `halo.app/connect` for Studio Pro features. Stored encrypted in `%LOCALAPPDATA%\Halo\halo-link.bin`.
 - **Auto-updates:** Checks a small signed feed (`kolijijani.github.io/halo-island`) at most once a day (never while locked/display off/battery saver), verifies the download, and lets you **Install now** or **Install on next start** ([docs/updates.md](docs/updates.md)).
-- **Notifications (Microsoft Store):** Packaged Store builds can show WhatsApp, Telegram, and Phone Link notifications on the island for 8 seconds after you press **Allow**.
+- **Windows Notifications (every build):** Shows live Windows toast notifications from any app on the island for 8 seconds in both GitHub installer/portable and Microsoft Store builds — event-driven at 0% idle CPU, with an **All apps** master switch, per-app switches, and **Who it's from** / **Message text** privacy toggles on the **Notifications** tab.
 
 </details>
 
@@ -423,7 +423,7 @@ Halo Island is a Cargo workspace:
 
 ```powershell
 cargo test -p halo-core -p studio-usage -p studio-diorama
-cargo build -p halo --release        # target\release\halo.exe
+cargo build -p halo --release        # target\release\halo-island.exe
 ```
 
 Cross-build from macOS/Linux (`mingw-w64` + `rustup target add x86_64-pc-windows-gnu`):
@@ -436,7 +436,7 @@ NSIS_HOST=user@linux-box tools/package.sh   # exe + portable zip + installer in 
 
 ### Automated Self-Test
 
-`halo.exe --selftest <dir>` runs a scripted tour of every UI state with fake data, saving screenshots and `report.json` with layout/timing checks. Also runs under Wine (`tools/run-selftest-wine.sh`).
+`halo-island.exe --selftest <dir>` runs a scripted tour of every UI state with fake data, saving screenshots and `report.json` with layout/timing checks. Also runs under Wine (`tools/run-selftest-wine.sh`).
 
 | Variable | Effect |
 |---|---|

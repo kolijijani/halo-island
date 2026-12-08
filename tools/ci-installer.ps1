@@ -66,7 +66,7 @@ function WaitFor([scriptblock]$cond, [int]$seconds) {
 
 $programs = [Environment]::GetFolderPath("Programs")
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\Halo"
-$exe = Join-Path $installDir "halo.exe"
+$exe = Join-Path $installDir "halo-island.exe"
 $dataDir = Join-Path $env:APPDATA "Halo"
 $marker = Join-Path $dataDir "ci-marker.txt"
 $uninstKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Halo"
@@ -129,8 +129,8 @@ Check "new Start menu shortcut" (Test-Path (Join-Path $programs "Halo Island.lnk
 Check "old Start menu shortcut removed" (-not (Test-Path (Join-Path $programs "Halo.lnk")))
 if ($Previous) { Check "Halo Island shortcut removed" (-not (Test-Path (Join-Path $programs "Halo Island.lnk"))) }
 $vi = (Get-Item $exe -ErrorAction SilentlyContinue).VersionInfo
-Check "halo.exe product name" ($vi.ProductName -eq "Halo Island") "$($vi.ProductName)"
-Check "halo.exe version" ($vi.ProductVersion -eq $Version) "$($vi.ProductVersion)"
+Check "halo-island.exe product name" ($vi.ProductName -eq "Halo Island") "$($vi.ProductName)"
+Check "halo-island.exe version" ($vi.ProductVersion -eq $Version) "$($vi.ProductVersion)"
 $notices = Join-Path $installDir "THIRD-PARTY-NOTICES.txt"
 Check "license notices installed" (Test-Path $notices) $notices
 if ($Previous) { Check "data kept through the upgrade" (Test-Path $marker) $marker }

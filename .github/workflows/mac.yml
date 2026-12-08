@@ -71,7 +71,7 @@ jobs:
       # notch layouts are looked at.
       - name: Render the island (offscreen)
         run: |
-          bin=target/aarch64-apple-darwin/release/halo
+          bin=target/aarch64-apple-darwin/release/halo-island
           $bin --render mac-renders
           $bin --render mac-renders --theme halo
           $bin --render mac-renders --theme glass
@@ -108,7 +108,7 @@ jobs:
       - name: App bundle and DMG
         run: |
           chmod +x tools/make_mac_app.sh
-          MEDIAREMOTE_BUILD=build/mediaremote tools/make_mac_app.sh target/aarch64-apple-darwin/release/halo target/x86_64-apple-darwin/release/halo build/HaloStudio.icns dist
+          MEDIAREMOTE_BUILD=build/mediaremote tools/make_mac_app.sh target/aarch64-apple-darwin/release/halo-island target/x86_64-apple-darwin/release/halo-island build/HaloStudio.icns dist
 
       # The real app on the runner's screen: idle, hover, open (Focus, then
       # Today with live stats), the timer, a notice, the volume and charging

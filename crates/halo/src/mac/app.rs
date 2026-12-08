@@ -2933,7 +2933,7 @@ impl App {
                     }
                 }
                 // Show over games reads Windows' frame log; the Mac has no Games view.
-                Command::CheckFps | Command::AllowFps => {}
+                Command::CheckFps | Command::AllowFps | Command::InstallPawnIo | Command::OpenBugReport => {}
                 Command::SetPinned(b) => {
                     self.st.pinned = b;
                     if !b {

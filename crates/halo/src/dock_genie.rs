@@ -391,21 +391,16 @@ pub fn minimize_window_no_dwm(hwnd: HWND) -> bool {
 }
 
 /// Restore `hwnd` with DWM transitions kept disabled until the Genie dissolve finishes.
-/// Uses `SwitchToThisWindow` fallback so elevated apps (e.g. Task Manager) also restore reliably.
+/// Delegates to the global `services::dock_apps::focus_window` routine so CEF/Electron/Qt/
+/// Wallpaper Engine, hidden, maximized-minimized, and elevated (UIPI) apps all restore reliably.
 pub fn restore_window_begin_no_dwm(hwnd: HWND) {
     unsafe {
         if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
             return;
         }
-        set_dwm_transitions(hwnd, false);
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(hwnd);
-        if IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd {
-            SwitchToThisWindow(hwnd, true);
-        }
     }
+    set_dwm_transitions(hwnd, false);
+    crate::services::dock_apps::focus_window(hwnd);
 }
 
 /// Restore `hwnd` instantly at the end of a Genie restore animation without a second DWM animation.

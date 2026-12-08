@@ -10,14 +10,14 @@ Halo Island sits on screen all day, so how little it costs is part of the produc
 - **Anything that repeats rests when nobody is there:** while the session is locked, the display is off or battery saver is on. The app already knows all three (`App::locked`, `App::display_off`, `st.power.saver`), and ambient animation already pauses for the first two.
 - **Motion costs a frame every refresh.** Something that moves by itself on the closed island (the equalizer, Halo's notes) redraws for as long as it shows. Add one only where people watch it, and let it stop.
 - **Load heavy Windows parts when the feature first needs them, not at start.** Performance counters, graphics devices and WinRT classes bring their own libraries: the System page's counters alone add about 6 MB once loaded.
-- **Big data is an add-on, never part of halo.exe.** Dictionaries, sounds, place lists and models go on a GitHub pre-release and download when first needed, checked against the size and SHA-256 in `halo_core::addons` (`addons/`, `services/addons.rs`). `include_bytes!` is for small things the app can't start without, such as the icon and the Outfit font.
+- **Big data is an add-on, never part of halo-island.exe.** Dictionaries, sounds, place lists and models go on a GitHub pre-release and download when first needed, checked against the size and SHA-256 in `halo_core::addons` (`addons/`, `services/addons.rs`). `include_bytes!` is for small things the app can't start without, such as the icon and the Outfit font.
 - **A new crate needs a reason and its size.** Build with `CARGO_PROFILE_RELEASE_STRIP=false cargo wbuild` before and after, and compare `x86_64-w64-mingw32-nm --size-sort -S -C` totals per crate. Code that runs for moments (a handshake, a parser, a file format) can be built for size in the workspace `Cargo.toml` (`[profile.release.package.<name>] opt-level = "s"`). Code that runs every frame stays at full speed.
 - **Measure CPU in cycles, not milliseconds.** `TotalProcessorTime`, `GetProcessTimes` and Task Manager count in 15.6 ms clock ticks, so a reading that takes a fraction of a millisecond shows as zero. Use `QueryProcessCycleTime` or `QueryThreadCycleTime`.
 - **Every PR says what it costs:** download size (the installer in the `halo-island-setup` artifact), memory at rest (`smoke-out/metrics.txt` in the `halo-screens` artifact), and anything new that runs at rest or on every frame. "Nothing new" is a fine answer.
 
 ## Names that stay
 
-The app is Halo Island. `halo.exe`, its folders, the uninstall key, the Run value, `Local\Halo.Island`, the Mac bundle id `com.halo.halo`, the crates, the `HALO_*` variables and the Halo sign-in app id `halo` stay as they are.
+The app is Halo Island. `halo-island.exe`, its folders, the uninstall key, the Run value, `Local\Halo.Island`, the Mac bundle id `com.halo.halo`, the crates, the `HALO_*` variables and the Halo sign-in app id `halo` stay as they are.
 
 ## Every release updates the website
 

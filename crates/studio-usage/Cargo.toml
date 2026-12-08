@@ -18,7 +18,7 @@ serde_json.workspace = true
 
 # Cursor's and the Claude app's sealed sign-ins on a Mac (safe_storage.rs):
 # AES and HMAC-SHA1 from RustCrypto, which the Mac build already carries for
-# str0m. Windows opens them with its own crypto, so halo.exe gains none.
+# str0m. Windows opens them with its own crypto, so halo-island.exe gains none.
 [target.'cfg(not(windows))'.dependencies]
 aes = "0.8"
 hmac = "0.12"

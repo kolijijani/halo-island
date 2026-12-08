@@ -14,6 +14,7 @@ pub mod datetime;
 pub mod downloads;
 pub mod frames;
 pub mod frametime;
+pub mod gcal;
 pub mod geom;
 pub mod glass;
 pub mod hdr;

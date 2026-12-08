@@ -157,8 +157,8 @@ $result = [ordered]@{ exe_mb = [Math]::Round((Get-Item $Exe).Length / 1e6, 2); c
 
 # Only one island runs at a time: a Halo still on its way out (the smoke
 # run's) would make this one quit at once.
-Get-Process -Name halo -ErrorAction SilentlyContinue | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
-if (Get-Process -Name halo -ErrorAction SilentlyContinue) { throw "another halo.exe is still running" }
+Get-Process -Name halo-island -ErrorAction SilentlyContinue | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
+if (Get-Process -Name halo-island -ErrorAction SilentlyContinue) { throw "another halo-island.exe is still running" }
 
 # A home of its own: default settings, nothing cached.
 $env:HALO_HOME = (New-Item -ItemType Directory -Force -Path (Join-Path $Out "home")).FullName
@@ -198,7 +198,7 @@ Copy-Item -Path $log -Destination (Join-Path $Out "halo.log") -ErrorAction Silen
 # Compare with the budget.
 $b = Get-Content $Budget -Raw | ConvertFrom-Json
 $rows = @(
-    @{ label = "halo.exe"; value = $result.exe_mb; budget = $b.exe_mb; unit = "MB" },
+    @{ label = "halo-island.exe"; value = $result.exe_mb; budget = $b.exe_mb; unit = "MB" },
     @{ label = "At rest: memory (private)"; value = $result.rest.private_mib; budget = $b.rest.private_mib; unit = "MiB" },
     @{ label = "At rest: in RAM (working set)"; value = $result.rest.working_set_mib; budget = $b.rest.working_set_mib; unit = "MiB" },
     @{ label = "At rest: CPU"; value = $result.rest.mcycles_per_s; budget = $b.rest.mcycles_per_s; unit = "M cycles/s"; note = "≈ $($result.rest.cpu_ms_per_s) ms/s" },

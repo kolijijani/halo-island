@@ -72,7 +72,7 @@ fn unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
 /// then AES-256-GCM with the 16-byte tag last, under `key` (the DPAPI blob
 /// from the app's `Local State`); anything else is a DPAPI blob alone. None
 /// when it doesn't open (another user's, or changed). Windows' own AES, so
-/// halo.exe carries none.
+/// halo-island.exe carries none.
 pub fn open_electron(sealed: &[u8], key: Option<&[u8]>) -> Option<Vec<u8>> {
     let Some(body) = sealed.strip_prefix(b"v10") else { return unprotect(sealed).ok() };
     let key = unprotect(key?).ok()?;

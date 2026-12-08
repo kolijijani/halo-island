@@ -3,7 +3,7 @@
 ; Releases ship installer/halo.nsi (NSIS), which 0.1.x installs came from; CI builds this one too as a check.
 ;
 ; Build after `cargo build -p halo --release`:
-;   iscc installer\halo.iss                      -> dist\Halo-Island-Setup-0.3.4.exe
+;   iscc installer\halo.iss                      -> dist\Halo-Island-Setup-0.3.5.exe
 ;   iscc /DAppVersion=0.2.0 installer\halo.iss   (another version)
 ;
 ; Per-user install: no admin rights and no UAC prompt. The app goes to
@@ -11,16 +11,16 @@
 ; survive uninstalling (only the cache in %LOCALAPPDATA%\Halo is removed).
 
 #ifndef AppVersion
-  #define AppVersion "0.3.4"
+  #define AppVersion "0.3.5"
 #endif
 #ifndef ExeSource
-  #define ExeSource "..\target\release\halo.exe"
+  #define ExeSource "..\target\release\halo-island.exe"
 #endif
 #define AppName "Halo Island"
 ; Folder, data and Run value names stay "Halo" (the app and 0.1.x installs use them).
 #define AppDir "Halo"
 #define AppPublisher "kolijijani"
-#define AppExe "halo.exe"
+#define AppExe "halo-island.exe"
 ; The island window's class (crates/halo/src/window.rs), used to ask a running copy to quit.
 #define IslandClass "Halo.Island"
 
@@ -71,6 +71,8 @@ Source: "{#ExeSource}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
+; Remove legacy halo.exe when upgrading from v0.3.4 or earlier.
+Type: files; Name: "{app}\halo.exe"
 ; Halo Island's own shortcut, before this fork took the name Halo Island.
 Type: files; Name: "{autoprograms}\Halo Island.lnk"
 

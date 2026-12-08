@@ -285,18 +285,99 @@ impl App {
 
     // ------------------------------------------------------------ news
 
-    /// The Today page is up (as it opens, and on its wakes): read the news
-    /// when it's due. Nobody at the PC, or the self-test: nothing is asked.
+    /// The Today page is up (as it opens, and on its wakes): refresh Google
+    /// Calendar when due. Nobody at the PC, battery saver, or self-test: idle.
     pub(super) fn today_shown(&mut self) {
-        if self.selftest.is_some() || self.locked || self.display_off || !self.st.news.due(self.st.unix, halo_core::news::FRESH_S) {
-            return;
-        }
-        self.st.news.asked();
-        crate::services::news::fetch(halo_core::news::feed_url(&self.st.settings.news_feed), self.sink.clone());
+        self.ensure_gcal(false);
     }
 
     pub(super) fn on_news(&mut self, got: Result<halo_core::news::News, halo_core::net::Failure>) {
         self.st.news.came(got, self.st.unix, halo_core::news::RETRY_FIRST_S, halo_core::news::RETRY_LAST_S);
+        self.request_frame();
+    }
+
+    // ------------------------------------------------------------ google calendar
+
+    /// True when Desktop Widgets are enabled and include the Calendar & Events widget.
+    pub(super) fn dock_widgets_need_gcal(&self) -> bool {
+        self.st.settings.dock_widgets
+            && self.st.settings.desktop_widgets.iter().any(|w| w.kind == "calendar_events")
+    }
+
+    pub(super) fn ensure_gcal(&mut self, force: bool) {
+        if self.selftest.is_some() || self.locked || self.display_off || self.st.power.saver {
+            return;
+        }
+        if !self.st.gcal.connected || self.st.gcal.connecting {
+            return;
+        }
+        if !force && !self.st.gcal.data.due(self.st.unix, halo_core::gcal::FRESH_S) {
+            return;
+        }
+        self.st.gcal.data.asked();
+        crate::services::gcal::fetch(self.st.settings.gcal.clone(), self.sink.clone());
+    }
+
+    pub(super) fn gcal_connect(&mut self) {
+        if self.selftest.is_some() || self.st.gcal.connecting {
+            return;
+        }
+        self.st.gcal.connecting = true;
+        self.st.gcal.error = None;
+        crate::services::gcal::connect(self.st.settings.gcal.clone(), self.sink.clone());
+        self.request_frame();
+    }
+
+    pub(super) fn gcal_disconnect(&mut self) {
+        crate::services::gcal::disconnect();
+        self.st.gcal = Default::default();
+        if !self.st.settings.gcal.account.is_empty() {
+            self.st.settings.gcal.account.clear();
+            self.st.cmd(crate::commands::Command::SaveSettings);
+        }
+        self.request_frame();
+    }
+
+    pub(super) fn on_gcal(&mut self, ev: crate::services::gcal::GcalEvent) {
+        use crate::services::gcal::GcalEvent;
+        match ev {
+            GcalEvent::Connected(cal) => {
+                self.st.gcal.connecting = false;
+                self.st.gcal.connected = true;
+                self.st.gcal.error = None;
+                if !cal.account.is_empty() && self.st.settings.gcal.account != cal.account {
+                    self.st.settings.gcal.account = cal.account.clone();
+                    self.st.cmd(crate::commands::Command::SaveSettings);
+                }
+                self.st.gcal.data.came(Ok(cal), self.st.unix, halo_core::gcal::RETRY_FIRST_S, halo_core::gcal::RETRY_LAST_S);
+            }
+            GcalEvent::AuthFailed(msg) => {
+                self.st.gcal.connecting = false;
+                self.st.gcal.error = Some(msg);
+            }
+            GcalEvent::Fetched(got) => {
+                if let Ok(ref cal) = got {
+                    if !cal.account.is_empty() && self.st.settings.gcal.account != cal.account {
+                        self.st.settings.gcal.account = cal.account.clone();
+                        self.st.cmd(crate::commands::Command::SaveSettings);
+                    }
+                }
+                self.st.gcal.data.came(got, self.st.unix, halo_core::gcal::RETRY_FIRST_S, halo_core::gcal::RETRY_LAST_S);
+            }
+            GcalEvent::Disconnected => {
+                self.st.gcal.connected = false;
+                self.st.gcal.connecting = false;
+                self.st.gcal.error = Some("Session expired. Please reconnect.".into());
+                self.st.gcal.data = Default::default();
+                if !self.st.settings.gcal.account.is_empty() {
+                    self.st.settings.gcal.account.clear();
+                    self.st.cmd(crate::commands::Command::SaveSettings);
+                }
+            }
+        }
+        if let Some(w) = self.dock_widgets.as_mut() {
+            w.mark_dirty_matching(|k| k == "calendar_events");
+        }
         self.request_frame();
     }
 

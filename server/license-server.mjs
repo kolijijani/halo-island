@@ -211,12 +211,12 @@ function syncLicenseToD1(l) {
     method: 'POST',
     headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      sql: 'INSERT INTO licenses (id, code_hash, kind, days, created_at, revoked_at, redeemed_at, expires_at, seat, device_sha256, device_name, last_seen_at, known_devices) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET revoked_at = excluded.revoked_at',
+      sql: 'INSERT INTO licenses (id, code_hash, kind, days, created_at, revoked_at, redeemed_at, expires_at, seat, device_sha256, device_name, last_seen_at, known_devices, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET revoked_at = excluded.revoked_at, note = excluded.note',
       params: [
         l.id, l.code_sha256, l.kind, l.days ?? null, l.created_at,
         l.revoked_at ?? null, l.redeemed_at ?? null, l.expires_at ?? null,
         Number(l.seat ?? 0), l.device_sha256 ?? null, l.device_name ?? null,
-        l.last_seen_at ?? null, known,
+        l.last_seen_at ?? null, known, l.note ?? null,
       ],
     }),
   }).catch((err) => console.error('D1 sync failed:', err?.message || err));
@@ -276,6 +276,7 @@ export function updateNote(store, id, note, actor) {
   if (!l) throw new UserError('No such license.');
   l.note = String(note ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, LIMITS.noteMax);
   store.save();
+  syncToD1(l);
   store.audit({ action: 'edit_note', actor, id });
 }
 
@@ -310,7 +311,7 @@ export function redeem(store, privateKey, kid, { code, device }, now = Date.now(
   } else {
     store.audit({ action: 'reissue', id: l.id });
   }
-  const grant = { v: 1, kid, lic: l.id, kind: l.kind, iat: Math.floor(now / 1000), exp: l.expires_at ? Math.floor(l.expires_at / 1000) : null, dev: device, seat: l.seat ?? 0 };
+  const grant = { v: 1, kid, lic: l.id, kind: l.kind, iat: Math.floor(now / 1000), exp: l.expires_at ? Math.floor(l.expires_at / 1000) : null, dev: device, seat: l.seat ?? 0, ...(l.note ? { note: l.note } : {}) };
   return { status: 200, body: { token: signToken(privateKey, grant), kind: l.kind, exp: grant.exp } };
 }
 

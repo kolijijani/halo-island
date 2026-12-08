@@ -259,13 +259,16 @@ fn worker(sink: EventSink, rx: Receiver<Msg>, mut background: bool, mut rest: Re
             monitor.clear();
             due = Instant::now() + FIRST;
         }
-        // A game just came to the front: the kept reading at once, a fresh
-        // one shortly, then each second.
+        // A game just came to the front: sample sensors right away when a
+        // baseline already exists (80 ms gives a clean core-time delta and
+        // populates `cpu.temp_c` immediately instead of sending a temp-less
+        // background reading first), or after `FIRST` on a fresh sampler.
         if want_game == Some(true) && !open {
-            if monitor.latest.is_some() {
+            if monitor.latest.as_ref().and_then(|r| r.cpu.as_ref()).and_then(|c| c.temp_c).is_some() {
                 sink.send(AppEvent::System(Box::new(monitor.clone())));
             }
-            due = due.min(Instant::now() + FIRST);
+            let wait = if fresh { FIRST } else { Duration::from_millis(80) };
+            due = due.min(Instant::now() + wait);
         }
         // The page opened, or reads again after a rest while open.
         if want_open == Some(true) || (fresh && open) {
@@ -397,6 +400,8 @@ struct Sampler {
     /// Opportunistic CPU temperature from an active monitor's shared memory when
     /// Windows' own ACPI thermal zones are static placeholders.
     ext_temp: Option<f32>,
+    pawnio: super::pawnio::PawnIoReader,
+    lhm: LhmReader,
     game_temp_at: Option<Instant>,
     slow_at: Option<Instant>,
     /// A power supply that reports over USB, open while the page is, and
@@ -435,6 +440,8 @@ impl Sampler {
             compressed: 0,
             zone: None,
             ext_temp: None,
+            pawnio: super::pawnio::PawnIoReader::new(),
+            lhm: LhmReader::new(),
             game_temp_at: None,
             slow_at: None,
             psu: None,
@@ -490,6 +497,8 @@ impl Sampler {
         if !full && !sensors {
             self.game_temp_at = None;
             self.ext_temp = None;
+            self.pawnio.close();
+            self.lhm.close();
         } else if read_zone && !full {
             self.game_temp_at = Some(Instant::now());
         }
@@ -499,16 +508,15 @@ impl Sampler {
         let mut cpu = self.cpu_reading(&counters);
         if let Some(c) = cpu.as_mut() {
             c.temp_c = if read_zone {
+                // Prefer a live hardware-monitor sensor (MSI Afterburner, HWiNFO,
+                // Core Temp) over ACPI thermal zones, which on desktop boards are
+                // either static placeholders or chassis/PCH ambient sensors.
                 let z = self.zone_temp(counters.zone_c);
-                if z.is_some() {
-                    self.ext_temp = None;
-                    z
-                } else {
-                    self.ext_temp = external_cpu_temp();
-                    self.ext_temp
-                }
+                let ext = external_cpu_temp(&mut self.pawnio, &mut self.lhm);
+                self.ext_temp = ext;
+                ext.or(z)
             } else if sensors {
-                self.cached_zone_temp().or(self.ext_temp)
+                self.ext_temp.or_else(|| self.cached_zone_temp())
             } else {
                 None
             };
@@ -1682,12 +1690,21 @@ unsafe fn query_battery(h: HANDLE) -> Option<BatteryDetails> {
     Some(d)
 }
 
-/// Opportunistic CPU temperature from an already-running monitor's read-only
-/// shared memory (MSI Afterburner or HWiNFO) when Windows' ACPI thermal zones
-/// are static placeholders. Only called when System is open or during a game.
-fn external_cpu_temp() -> Option<f32> {
-    read_shared_mem(w!("MAHMSharedMemory"), parse_mahm_cpu_temp)
+/// Opportunistic CPU temperature from native PawnIO or an already-running
+/// monitor's read-only shared memory, gadget registry, WMI, or local HTTP server
+/// (PawnIO -> MSI Afterburner -> HWiNFO -> Core Temp -> LibreHardwareMonitor / OHM).
+/// Only called when System/Games is open or every 2 s during a game.
+fn external_cpu_temp(pawnio: &mut super::pawnio::PawnIoReader, lhm: &mut LhmReader) -> Option<f32> {
+    pawnio
+        .read_cpu_temp()
+        .or_else(|| read_shared_mem(w!("MAHMSharedMemory"), parse_mahm_cpu_temp))
+        .or_else(|| read_shared_mem(w!("Global\\MAHMSharedMemory"), parse_mahm_cpu_temp))
         .or_else(|| read_shared_mem(w!("Global\\HWiNFO_SENS_SM2"), parse_hwinfo_cpu_temp))
+        .or_else(|| read_shared_mem(w!("HWiNFO_SENS_SM2"), parse_hwinfo_cpu_temp))
+        .or_else(read_hwinfo_vsb_cpu_temp)
+        .or_else(|| read_shared_mem(w!("CoreTempMappingObjectEx"), parse_coretemp_cpu_temp))
+        .or_else(|| read_shared_mem(w!("Global\\CoreTempMappingObjectEx"), parse_coretemp_cpu_temp))
+        .or_else(|| lhm.read_cpu_temp())
 }
 
 fn read_shared_mem<T>(name: PCWSTR, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
@@ -1736,12 +1753,24 @@ fn parse_mahm_cpu_temp(buf: &[u8]) -> Option<f32> {
     for i in 0..num_entries {
         let off = hdr_size.checked_add(i.checked_mul(entry_size)?)?;
         let entry = buf.get(off..off.checked_add(1304)?)?;
-        let val = f32::from_le_bytes(entry[1300..1304].try_into().ok()?);
-        if !val.is_finite() || !(5.0..=115.0).contains(&val) {
+        let raw = f32::from_le_bytes(entry[1300..1304].try_into().ok()?);
+        if !raw.is_finite() {
+            continue;
+        }
+        let units = cstr_ascii(&entry[260..520]);
+        let val = if units.ends_with('F') || units.ends_with('f') {
+            (raw - 32.0) * (5.0 / 9.0)
+        } else {
+            raw
+        };
+        if !(5.0..=115.0).contains(&val) {
             continue;
         }
         let name = cstr_ascii(&entry[..260]);
-        if name.eq_ignore_ascii_case("CPU temperature") {
+        if name.eq_ignore_ascii_case("CPU temperature")
+            || name.eq_ignore_ascii_case("CPU package")
+            || name.eq_ignore_ascii_case("CPU (Tctl/Tdie)")
+        {
             return Some(val);
         }
         let lower = name.to_ascii_lowercase();
@@ -1778,9 +1807,17 @@ fn parse_hwinfo_cpu_temp(buf: &[u8]) -> Option<f32> {
             continue;
         }
         let label = cstr_ascii(&e[12..140]);
-        let rank = if label.eq_ignore_ascii_case("CPU Package") || label.eq_ignore_ascii_case("CPU (Tctl/Tdie)") {
+        let lower = label.to_ascii_lowercase();
+        let rank = if label.eq_ignore_ascii_case("CPU Package")
+            || label.eq_ignore_ascii_case("CPU (Tctl/Tdie)")
+            || lower.starts_with("cpu package")
+            || lower.starts_with("cpu (tctl")
+        {
             0
-        } else if label.eq_ignore_ascii_case("Core Max") || label.eq_ignore_ascii_case("CPU Die (average)") {
+        } else if label.eq_ignore_ascii_case("Core Max")
+            || label.eq_ignore_ascii_case("Core Temperatures")
+            || label.eq_ignore_ascii_case("CPU Die (average)")
+        {
             1
         } else if label.eq_ignore_ascii_case("CPU") || label.eq_ignore_ascii_case("CPU (Tdie)") {
             2
@@ -1795,4 +1832,386 @@ fn parse_hwinfo_cpu_temp(buf: &[u8]) -> Option<f32> {
         }
     }
     best.map(|(_, v)| v)
+}
+
+/// HWiNFO's "Report value in Gadget" registry feed (`HKCU\Software\HWiNFO64\VSB`),
+/// which remains active indefinitely in HWiNFO Free without the 12-hour shared-memory cap.
+fn read_hwinfo_vsb_cpu_temp() -> Option<f32> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!(r"Software\HWiNFO64\VSB"), 0, KEY_READ, &mut key).is_err()
+            || key.is_invalid()
+        {
+            return None;
+        }
+        let read_str = |name: &str| -> Option<String> {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut buf = [0u16; 128];
+            let mut bytes = (buf.len() * 2) as u32;
+            if RegQueryValueExW(
+                key,
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&mut bytes),
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let units = (bytes as usize / 2).min(buf.len());
+            let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+            Some(String::from_utf16_lossy(&buf[..end]))
+        };
+        let mut best: Option<(u8, f32)> = None;
+        for idx in 0..32 {
+            let Some(label) = read_str(&format!("Label{idx}")) else {
+                if idx == 0 {
+                    break;
+                }
+                continue;
+            };
+            let lower = label.to_ascii_lowercase();
+            let rank = if lower.contains("cpu package") || lower.contains("tctl") || lower.contains("tdie") {
+                0
+            } else if lower.contains("core max") || lower == "cpu" || lower == "cpu temperature" {
+                1
+            } else {
+                continue;
+            };
+            let raw_str = read_str(&format!("ValueRaw{idx}")).or_else(|| read_str(&format!("Value{idx}")));
+            let Some(raw_str) = raw_str else { continue };
+            let num: String = raw_str
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                .collect();
+            if let Ok(val) = num.parse::<f32>() {
+                if val.is_finite() && (5.0..=115.0).contains(&val) && best.is_none_or(|(r, _)| rank < r) {
+                    best = Some((rank, val));
+                    if rank == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = RegCloseKey(key);
+        best.map(|(_, v)| v)
+    }
+}
+
+/// Core Temp's `CoreTempMappingObjectEx` shared memory (`CORE_TEMP_SHARED_DATA_EX`).
+fn parse_coretemp_cpu_temp(buf: &[u8]) -> Option<f32> {
+    // uiLoad[256] (1024) + uiTjMax[128] (512) = 1536 -> uiCoreCnt (u32), uiCPUCnt (u32), fTemp[256] (1024 @ 1544),
+    // ucFahrenheit @ 2568, ucDeltaToTjMax @ 2569.
+    if buf.len() < 2572 {
+        return None;
+    }
+    let cores = (u32::from_le_bytes(buf[1536..1540].try_into().ok()?) as usize).clamp(1, 256);
+    let fahrenheit = buf[2568] != 0;
+    let delta_to_tjmax = buf[2569] != 0;
+    if delta_to_tjmax {
+        return None;
+    }
+    let mut max_c: Option<f32> = None;
+    for i in 0..cores {
+        let off = 1544 + i * 4;
+        let raw = f32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?);
+        if !raw.is_finite() {
+            continue;
+        }
+        let c = if fahrenheit { (raw - 32.0) * (5.0 / 9.0) } else { raw };
+        if (5.0..=115.0).contains(&c) {
+            max_c = Some(max_c.map_or(c, |b| b.max(c)));
+        }
+    }
+    max_c
+}
+
+/// Backoff after a failed WMI/HTTP probe so machines without LHM/OHM pay near-zero overhead.
+const LHM_MISS_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Lazy reader for LibreHardwareMonitor / OpenHardwareMonitor (and FanControl
+/// when WMI is active). Releases WMI proxies when idle so nothing stays resident.
+struct LhmReader {
+    com_inited: bool,
+    wmi: Option<windows::Win32::System::Wmi::IWbemServices>,
+    wmi_miss_at: Option<Instant>,
+    http_miss_at: Option<Instant>,
+}
+
+impl LhmReader {
+    fn new() -> Self {
+        Self { com_inited: false, wmi: None, wmi_miss_at: None, http_miss_at: None }
+    }
+
+    fn close(&mut self) {
+        self.wmi = None;
+    }
+
+    fn read_cpu_temp(&mut self) -> Option<f32> {
+        if let Some(t) = self.read_wmi_cpu_temp() {
+            return Some(t);
+        }
+        self.read_http_cpu_temp()
+    }
+
+    fn read_wmi_cpu_temp(&mut self) -> Option<f32> {
+        use windows::core::BSTR;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CLSCTX_INPROC_SERVER,
+            COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+        };
+        use windows::Win32::System::Wmi::{
+            IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
+            WBEM_INFINITE,
+        };
+
+        if self.wmi.is_none() {
+            if self.wmi_miss_at.is_some_and(|t| t.elapsed() < LHM_MISS_BACKOFF) {
+                return None;
+            }
+            unsafe {
+                if !self.com_inited {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    self.com_inited = true;
+                }
+                let Ok(locator): windows::core::Result<IWbemLocator> =
+                    CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+                else {
+                    self.wmi_miss_at = Some(Instant::now());
+                    return None;
+                };
+                for ns in ["ROOT\\LibreHardwareMonitor", "ROOT\\OpenHardwareMonitor"] {
+                    let ns_bstr = BSTR::from(ns);
+                    if let Ok(svc) = locator.ConnectServer(
+                        &ns_bstr,
+                        &BSTR::new(),
+                        &BSTR::new(),
+                        &BSTR::new(),
+                        0,
+                        &BSTR::new(),
+                        None,
+                    ) {
+                        const RPC_C_AUTHN_WINNT: u32 = 10;
+                        const RPC_C_AUTHZ_NONE: u32 = 0;
+                        let _ = CoSetProxyBlanket(
+                            &svc,
+                            RPC_C_AUTHN_WINNT,
+                            RPC_C_AUTHZ_NONE,
+                            None,
+                            RPC_C_AUTHN_LEVEL_CALL,
+                            RPC_C_IMP_LEVEL_IMPERSONATE,
+                            None,
+                            EOAC_NONE,
+                        );
+                        self.wmi = Some(svc);
+                        self.wmi_miss_at = None;
+                        break;
+                    }
+                }
+            }
+            if self.wmi.is_none() {
+                self.wmi_miss_at = Some(Instant::now());
+                return None;
+            }
+        }
+
+        let svc = self.wmi.as_ref()?;
+        let res = unsafe {
+            let Ok(iter) = svc.ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from("SELECT Name, Identifier, Value FROM Sensor WHERE SensorType='Temperature'"),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            ) else {
+                return None;
+            };
+            let mut best: Option<(u8, f32)> = None;
+            let mut core_max: Option<f32> = None;
+            loop {
+                let mut objs = [None; 1];
+                let mut returned = 0u32;
+                let hr = iter.Next(WBEM_INFINITE, &mut objs, &mut returned);
+                if hr.is_err() || returned == 0 {
+                    break;
+                }
+                let Some(obj) = objs[0].take() else { break };
+                let mut v_id = windows::core::VARIANT::default();
+                let mut v_name = windows::core::VARIANT::default();
+                let mut v_val = windows::core::VARIANT::default();
+                if obj.Get(w!("Identifier"), 0, &mut v_id, None, None).is_err()
+                    || obj.Get(w!("Name"), 0, &mut v_name, None, None).is_err()
+                    || obj.Get(w!("Value"), 0, &mut v_val, None, None).is_err()
+                {
+                    continue;
+                }
+                let id = v_id.to_string().to_ascii_lowercase();
+                let name = v_name.to_string();
+                let is_cpu = id.starts_with("/intelcpu/")
+                    || id.starts_with("/amdcpu/")
+                    || id.starts_with("/cpu/");
+                if !is_cpu {
+                    continue;
+                }
+                let val = v_val.to_string().trim().replace(',', ".").parse::<f32>().ok();
+                let Some(val) = val.filter(|v| v.is_finite() && (5.0..=115.0).contains(v)) else {
+                    continue;
+                };
+                match lhm_cpu_sensor_rank(&name) {
+                    Some(rank) => {
+                        if best.is_none_or(|(r, _)| rank < r) {
+                            best = Some((rank, val));
+                        }
+                    }
+                    None => {
+                        let lower = name.to_ascii_lowercase();
+                        if lower.contains("core #") || lower.contains("cpu core") {
+                            core_max = Some(core_max.map_or(val, |b| b.max(val)));
+                        }
+                    }
+                }
+            }
+            best.map(|(_, v)| v).or(core_max)
+        };
+        if res.is_none() {
+            // Provider exited or published no live CPU temperature; release & back off.
+            self.wmi = None;
+            self.wmi_miss_at = Some(Instant::now());
+        }
+        res
+    }
+
+    /// Fallback for LibreHardwareMonitor / OpenHardwareMonitor Remote Web Server
+    /// (`http://127.0.0.1:8085/data.json`) when WMI is disabled.
+    fn read_http_cpu_temp(&mut self) -> Option<f32> {
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpStream};
+
+        if self.http_miss_at.is_some_and(|t| t.elapsed() < LHM_MISS_BACKOFF) {
+            return None;
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], 8085));
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(60)) else {
+            self.http_miss_at = Some(Instant::now());
+            return None;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(60)));
+        if stream
+            .write_all(b"GET /data.json HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .is_err()
+        {
+            self.http_miss_at = Some(Instant::now());
+            return None;
+        }
+        let mut buf = Vec::with_capacity(16 * 1024);
+        let mut chunk = [0u8; 4096];
+        while buf.len() < 512 * 1024 {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        let sep = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let body = &buf[sep + 4..];
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
+            self.http_miss_at = Some(Instant::now());
+            return None;
+        };
+        let mut best: Option<(u8, f32)> = None;
+        let mut core_max: Option<f32> = None;
+        walk_lhm_json(&json, false, false, &mut best, &mut core_max);
+        let out = best.map(|(_, v)| v).or(core_max);
+        if out.is_none() {
+            self.http_miss_at = Some(Instant::now());
+        }
+        out
+    }
+}
+
+fn lhm_cpu_sensor_rank(name: &str) -> Option<u8> {
+    let lower = name.to_ascii_lowercase();
+    if lower == "cpu package"
+        || lower == "core (tctl/tdie)"
+        || lower.starts_with("cpu package")
+        || lower.starts_with("core (tctl")
+        || lower.contains("tctl/tdie")
+    {
+        Some(0)
+    } else if lower == "core max"
+        || lower == "core average"
+        || lower == "cpu total"
+        || lower.starts_with("ccd1 (tdie)")
+        || lower == "cpu die (average)"
+    {
+        Some(1)
+    } else if lower == "cpu" || lower == "cpu temperature" {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn parse_lhm_temp_str(s: &str) -> Option<f32> {
+    let trimmed = s.trim();
+    let num: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',' || *c == '-')
+        .map(|c| if c == ',' { '.' } else { c })
+        .collect();
+    let raw: f32 = num.parse().ok()?;
+    if !raw.is_finite() {
+        return None;
+    }
+    let val = if trimmed.ends_with("°F") || trimmed.ends_with('F') {
+        (raw - 32.0) * (5.0 / 9.0)
+    } else {
+        raw
+    };
+    (5.0..=115.0).contains(&val).then_some(val)
+}
+
+fn walk_lhm_json(
+    node: &serde_json::Value,
+    in_cpu: bool,
+    in_temps: bool,
+    best: &mut Option<(u8, f32)>,
+    core_max: &mut Option<f32>,
+) {
+    let text = node.get("Text").and_then(|v| v.as_str()).unwrap_or("");
+    let img = node.get("ImageURL").and_then(|v| v.as_str()).unwrap_or("");
+    let lower_text = text.to_ascii_lowercase();
+    let now_cpu = in_cpu
+        || img.to_ascii_lowercase().contains("cpu.")
+        || lower_text.starts_with("intel ")
+        || lower_text.starts_with("amd ");
+    let now_temps = in_temps || (now_cpu && lower_text == "temperatures");
+    if now_cpu && now_temps {
+        if let Some(val_str) = node.get("Value").and_then(|v| v.as_str()) {
+            if let Some(val) = parse_lhm_temp_str(val_str) {
+                match lhm_cpu_sensor_rank(text) {
+                    Some(rank) => {
+                        if best.is_none_or(|(r, _)| rank < r) {
+                            *best = Some((rank, val));
+                        }
+                    }
+                    None => {
+                        if lower_text.contains("core #") || lower_text.contains("cpu core") {
+                            *core_max = Some(core_max.map_or(val, |b| b.max(val)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(children) = node.get("Children").and_then(|v| v.as_array()) {
+        for child in children {
+            walk_lhm_json(child, now_cpu, now_temps, best, core_max);
+        }
+    }
 }

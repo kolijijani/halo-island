@@ -514,11 +514,18 @@ pub struct PageUiState {
     /// Brief in-island feedback toast `(message, expires_mono)`.
     pub toast: Option<(String, f64)>,
     pub shelf_scroll: f32,
-    /// How far the Today page's news is scrolled (DIPs).
+    /// How far the Today page's events list is scrolled (DIPs).
     pub today_scroll: f32,
     /// Where the Today list shows now as it glides to `today_scroll`, and
     /// when it was drawn there.
     pub today_scroll_shown: (f32, f64),
+    /// Day clicked on the Today calendar grid to filter Google Calendar events;
+    /// `None` shows all upcoming events.
+    pub today_selected_day: Option<(i32, u8, u8)>,
+    /// Month currently viewed in the Island Today calendar (`None` = current month).
+    pub today_cal_month: Option<(i32, u8)>,
+    /// Month currently viewed in the Island Widgets calendar card (`None` = current month).
+    pub widget_cal_month: Option<(i32, u8)>,
     /// Smoothly animated lyric scroll position (line index as float).
     pub lyric_pos: f32,
     pub lyric_track: String,
@@ -613,6 +620,15 @@ pub enum FpsAccess {
     Failed(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PawnIoStatus {
+    #[default]
+    Idle,
+    Installing,
+    RebootNeeded,
+    Failed(String),
+}
+
 /// Show over games: the readout in the island over a full-screen app
 /// (`activities::Activity::Game`) and the Games page.
 #[derive(Clone, Debug, Default)]
@@ -627,6 +643,7 @@ pub struct GameState {
     /// Frames per second over the last minute in front.
     pub history: halo_core::sysmon::Series,
     pub access: FpsAccess,
+    pub pawnio: PawnIoStatus,
 }
 
 /// Halo sign-in, as the island sees it.
@@ -956,6 +973,9 @@ pub struct AppState {
     /// The Today page's news (`halo_core::news`): read only while it's open,
     /// kept in memory only.
     pub news: halo_core::net::Fetched<halo_core::news::News>,
+    /// Google Calendar events (`halo_core::gcal`), read only when Today or the
+    /// Dock calendar widget is visible.
+    pub gcal: GcalState,
     /// System accent colour (falls back to blue).
     pub accent: Color,
     /// The page currently shown when expanded.
@@ -1022,6 +1042,15 @@ pub struct AppState {
     pub cmds: Vec<Command>,
 }
 
+/// Google Calendar connection & fetched snapshot (memory only; token lives in DPAPI).
+#[derive(Clone, Debug, Default)]
+pub struct GcalState {
+    pub connected: bool,
+    pub connecting: bool,
+    pub error: Option<String>,
+    pub data: halo_core::net::Fetched<halo_core::gcal::GcalCalendar>,
+}
+
 impl AppState {
     /// The Shelf's phone panel keeps the open island from closing, only
     /// while the Shelf is the page on screen.
@@ -1080,6 +1109,10 @@ impl AppState {
             weather_ip_asking: false,
             weather: Default::default(),
             news: Default::default(),
+            gcal: GcalState {
+                connected: crate::services::gcal::has_token(),
+                ..Default::default()
+            },
             accent: palette::BLUE,
             page,
             media_paused_at: None,
@@ -1248,12 +1281,11 @@ impl AppState {
         self.downloader_offered && self.pro_on() && self.addon(halo_core::addons::DOWNLOADER.id) == AddonStatus::Ready
     }
 
-    /// Notifications is on: its tab shows, and new notifications from the
-    /// apps picked there show on the island. On by default wherever this copy
-    /// can read them (`notify_can`); its chip in Settings' tabs row switches
-    /// it off.
+    /// Notifications is on: new notifications from the apps picked in
+    /// Advanced Settings › Notifications show on the island. On by default
+    /// wherever this copy can read them (`notify_can`).
     pub fn notifications_on(&self) -> bool {
-        self.notify_can && !self.tab_hidden(PageKind::Notifications)
+        self.notify_can && !self.settings.hidden_tabs.iter().any(|k| k == PageKind::Notifications.key())
     }
 
     /// Settings took this page's tab off the header's row (Music, Today,

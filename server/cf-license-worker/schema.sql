@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS licenses (
   device_sha256 TEXT,
   device_name TEXT,
   last_seen_at INTEGER,
-  known_devices TEXT NOT NULL DEFAULT '[]'
+  known_devices TEXT NOT NULL DEFAULT '[]',
+  note TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_licenses_code_hash ON licenses(code_hash);

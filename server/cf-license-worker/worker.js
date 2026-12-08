@@ -93,6 +93,7 @@ function isOtherDeviceAlive(l, now) {
 }
 
 async function makeGrantAndSign(env, l, device, seat, now) {
+  const note = typeof l.note === 'string' && l.note.trim() ? l.note.trim() : undefined;
   const grant = {
     v: 1,
     kid: env.SIGNING_KID || 'cf-2026-01',
@@ -102,6 +103,7 @@ async function makeGrantAndSign(env, l, device, seat, now) {
     exp: l.expires_at != null ? Math.floor(l.expires_at / 1000) : null,
     dev: device,
     seat,
+    ...(note ? { note } : {}),
   };
   const token = await signToken(env, grant);
   return { token, exp: grant.exp };
@@ -203,6 +205,11 @@ async function handleStatus(env, body, now) {
     )
       .bind(now, deviceName, l.id)
       .run();
+    const serverNote = typeof l.note === 'string' ? l.note.trim() : '';
+    if (body?.note !== undefined && String(body.note).trim() !== serverNote) {
+      const { token } = await makeGrantAndSign(env, l, device, l.seat || 1, now);
+      return json(200, { state: 'active', token });
+    }
     return json(200, { state: 'active' });
   }
 
@@ -285,12 +292,13 @@ async function handleAdminSync(env, req, body) {
     const known = item.device_sha256 ? JSON.stringify([item.device_sha256]) : '[]';
     stmts.push(
       env.DB.prepare(
-        `INSERT INTO licenses (id, code_hash, kind, days, created_at, revoked_at, redeemed_at, expires_at, seat, device_sha256, known_devices)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO licenses (id, code_hash, kind, days, created_at, revoked_at, redeemed_at, expires_at, seat, device_sha256, known_devices, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            revoked_at = COALESCE(excluded.revoked_at, licenses.revoked_at),
            kind = excluded.kind,
-           days = excluded.days`,
+           days = excluded.days,
+           note = COALESCE(excluded.note, licenses.note)`,
       ).bind(
         String(item.id),
         String(item.code_hash),
@@ -303,6 +311,7 @@ async function handleAdminSync(env, req, body) {
         Number(item.seat ?? 0),
         item.device_sha256 ?? null,
         known,
+        item.note ?? null,
       ),
     );
   }

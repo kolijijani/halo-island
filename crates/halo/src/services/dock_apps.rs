@@ -27,14 +27,15 @@ use windows::Win32::Storage::EnhancedStorage::{
     PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand, PKEY_Link_TargetParsingPath,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetActiveWindow};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow, SHGetPropertyStoreFromParsingName, GPS_DEFAULT, PROPERTYKEY,
@@ -749,21 +750,107 @@ unsafe extern "system" fn on_win_event(
     });
 }
 
-/// Bring a running app window to the foreground, restoring it if minimized.
-/// Falls back to `SwitchToThisWindow` so elevated (admin) windows like Task Manager
-/// still restore & focus cleanly despite UIPI restrictions on `ShowWindow`/`SetForegroundWindow`.
+/// Bring a running app window to the foreground, restoring/unhiding it if minimized or hidden.
+///
+/// Global Win32 activation routine built for a `WS_EX_NOACTIVATE` dock:
+/// 1. Unhides hidden windows (`!IsWindowVisible`) and restores minimized windows via
+///    `ShowWindow(SW_RESTORE)` + `WM_SYSCOMMAND(SC_RESTORE)` + `ShowWindowAsync` fallbacks
+///    (covers CEF/Electron/Qt/Wallpaper Engine/custom-chrome apps).
+/// 2. Follows modal/owned popups via `GetLastActivePopup`.
+/// 3. Bypasses Windows Foreground Lock via temporary `AttachThreadInput` + `BringWindowToTop`
+///    + `SetForegroundWindow` + `SetActiveWindow`.
+/// 4. Falls back to Z-order pulse (`HWND_TOPMOST` -> `HWND_NOTOPMOST`) and `SwitchToThisWindow`
+///    for elevated (UIPI) or stubborn DirectX/CEF windows.
 pub fn focus_window(hwnd: HWND) {
     unsafe {
         if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
             return;
         }
-        let iconic = IsIconic(hwnd).as_bool();
-        if iconic {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+
+        // 1. Unhide / restore the root window if hidden or minimized.
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_SHOW);
+            }
         }
-        let _ = SetForegroundWindow(hwnd);
-        if IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd {
-            SwitchToThisWindow(hwnd, true);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+        }
+
+        // 2. If the app has an active modal/owned popup, focus that popup so activation succeeds.
+        let popup = GetLastActivePopup(hwnd);
+        let activate = if !popup.is_invalid()
+            && popup != hwnd
+            && IsWindow(popup).as_bool()
+            && IsWindowVisible(popup).as_bool()
+            && IsWindowEnabled(popup).as_bool()
+        {
+            popup
+        } else {
+            hwnd
+        };
+
+        // 3. Bypass Windows Foreground Lock (dock is WS_EX_NOACTIVATE, so Halo isn't foreground).
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.is_invalid() { GetWindowThreadProcessId(fg, None) } else { 0 };
+        let target_tid = GetWindowThreadProcessId(activate, None);
+
+        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_tgt = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+        if activate != hwnd {
+            let _ = BringWindowToTop(hwnd);
+        }
+        let _ = BringWindowToTop(activate);
+        let _ = SetForegroundWindow(activate);
+        let _ = SetActiveWindow(activate);
+
+        if attached_tgt {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+
+        // 4. Hard fallback for stubborn Z-order / elevated (UIPI) / CEF windows.
+        if GetForegroundWindow() != activate {
+            let ex = GetWindowLongW(activate, GWL_EXSTYLE) as u32;
+            let was_topmost = (ex & WS_EX_TOPMOST.0) != 0;
+            if !was_topmost {
+                let _ = SetWindowPos(
+                    activate,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetWindowPos(
+                    activate,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+            let _ = SetForegroundWindow(activate);
+        }
+
+        if IsIconic(hwnd).as_bool() || GetForegroundWindow() != activate {
+            SwitchToThisWindow(activate, true);
         }
     }
 }
@@ -2879,9 +2966,15 @@ fn build_launchpad_once_async(notify_hwnd: HWND, extra_specs: Vec<String>) {
     }
     let hwnd_raw = notify_hwnd.0 as isize;
     let ok = std::thread::Builder::new().name("halo-launchpad".into()).spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
         }
+        let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() });
         hydrate_launchpad_from_disk_once();
         let notify = || {
             LAUNCHPAD_DIRTY.store(true, Ordering::Release);
@@ -2964,4 +3057,144 @@ fn build_launchpad_once_async(notify_hwnd: HWND, extra_specs: Vec<String>) {
 #[allow(dead_code)]
 pub fn refresh_launchpad_async(notify_hwnd: HWND) {
     build_launchpad_once_async(notify_hwnd, Vec::new());
+}
+
+static NOTIFY_ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<Image>>>> = OnceLock::new();
+
+fn notify_icon_cache() -> &'static Mutex<HashMap<String, Option<Image>>> {
+    NOTIFY_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn match_app_icon_by_terms(terms: &[String]) -> Option<Image> {
+    hydrate_launchpad_from_disk_once();
+    {
+        let cat = launchpad_catalog().lock().unwrap_or_else(|e| e.into_inner());
+        for term in terms {
+            if let Some(img) = cat
+                .iter()
+                .find(|a| a.icon.is_some() && normalize_name_key(&a.name) == *term)
+                .and_then(|a| a.icon.clone())
+            {
+                return Some(img);
+            }
+        }
+        for term in terms {
+            if term.len() < 3 {
+                continue;
+            }
+            if let Some(img) = cat
+                .iter()
+                .find(|a| {
+                    a.icon.is_some()
+                        && (normalize_name_key(&a.name).contains(term.as_str())
+                            || a.spec.to_ascii_lowercase().contains(term.as_str()))
+                })
+                .and_then(|a| a.icon.clone())
+            {
+                return Some(img);
+            }
+        }
+    }
+
+    // Fallback when Launchpad catalog hasn't been populated yet: query shell:AppsFolder directly.
+    let mut seen_exes = HashSet::new();
+    let mut seen_names = HashSet::new();
+    let candidates = enumerate_apps_folder_with_seen(&mut seen_exes, &mut seen_names);
+    for term in terms {
+        if let Some(spec) = candidates.iter().find_map(|c| match c {
+            DiscoveredCandidate::AppsFolder { name, spec }
+                if normalize_name_key(name) == *term
+                    || (term.len() >= 3
+                        && (normalize_name_key(name).contains(term.as_str())
+                            || spec.to_ascii_lowercase().contains(term.as_str()))) =>
+            {
+                Some(spec.as_str())
+            }
+            _ => None,
+        }) {
+            if let Some(img) = shell_parsing_icon(spec, 64) {
+                return Some(normalize_icon_bounds(img, 48));
+            }
+        }
+    }
+    None
+}
+
+/// Lazily resolve and cache the real Windows application icon (`Image`) for a
+/// notification sender `(app_id, app_name)` shown in Advanced Settings › Notifications.
+pub fn resolve_notification_app_icon(app_id: &str, app_name: &str) -> Option<Image> {
+    let key = format!("{}|{}", app_id.trim().to_ascii_lowercase(), app_name.trim().to_ascii_lowercase());
+    if let Some(hit) = notify_icon_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+
+    let mut resolved: Option<Image> = None;
+
+    // 1. Direct AUMID / Shell parsing name (Store / UWP / registered Win32 apps).
+    let trimmed_id = app_id.trim();
+    if !trimmed_id.is_empty() && !trimmed_id.starts_with("toast:") {
+        let parsing = if trimmed_id.len() > 6 && trimmed_id[..6].eq_ignore_ascii_case("shell:") {
+            trimmed_id.to_string()
+        } else {
+            format!("shell:AppsFolder\\{trimmed_id}")
+        };
+        if let Some(img) = shell_parsing_icon(&parsing, 64) {
+            resolved = Some(normalize_icon_bounds(img, 48));
+        } else if Path::new(trimmed_id).is_file() {
+            resolved = extract_app_icon(HWND::default(), Some(trimmed_id), Some(trimmed_id))
+                .map(|img| normalize_icon_bounds(img, 48));
+        }
+    }
+
+    // 2. Match against Launchpad catalog & shell:AppsFolder by app name / id tokens.
+    if resolved.is_none() {
+        let mut terms: Vec<String> = Vec::new();
+        let norm_name = normalize_name_key(app_name);
+        if !norm_name.is_empty() {
+            terms.push(norm_name.clone());
+        }
+        // Strip common suffixes like "web", "desktop", "app" (e.g. "WhatsApp Web" -> "whatsapp").
+        for suffix in ["web", "desktop", "app", "beta", "canary", "ptb"] {
+            if let Some(stripped) = norm_name.strip_suffix(suffix) {
+                if stripped.len() >= 3 && !terms.iter().any(|t| t == stripped) {
+                    terms.push(stripped.to_string());
+                }
+            }
+        }
+        if let Some(rest) = trimmed_id.strip_prefix("toast:") {
+            let norm_toast = normalize_name_key(rest);
+            if !norm_toast.is_empty() && !terms.iter().any(|t| t == &norm_toast) {
+                terms.push(norm_toast);
+            }
+        } else if !trimmed_id.is_empty() {
+            let low = trimmed_id.to_ascii_lowercase();
+            if !terms.iter().any(|t| t == &low) {
+                terms.push(low);
+            }
+        }
+        resolved = match_app_icon_by_terms(&terms);
+    }
+
+    // 3. Web notification fallback: if a site/PWA wasn't matched as an installed app,
+    // use the installed browser icon rather than a letter placeholder.
+    if resolved.is_none() {
+        let low = format!("{} {}", app_id.to_ascii_lowercase(), app_name.to_ascii_lowercase());
+        if low.contains("web") || low.contains(".com") || low.contains("http") || low.contains("chrome") || low.contains("edge") {
+            let browsers = [
+                "googlechrome".to_string(),
+                "microsoftedge".to_string(),
+                "brave".to_string(),
+                "firefox".to_string(),
+                "opera".to_string(),
+                "vivaldi".to_string(),
+            ];
+            resolved = match_app_icon_by_terms(&browsers);
+        }
+    }
+
+    notify_icon_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, resolved.clone());
+    resolved
 }

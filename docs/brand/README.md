@@ -14,7 +14,7 @@ Halo Island belongs to the Halo family. Halo is the orange cat of the Halo Islan
 
 `python3 tools/make_brand.py` redraws the logo, `crates/halo/res/halo.ico` and everything in `installer/art` from these files.
 
-The app's own icon (`halo.ico`: halo.exe, its windows, the taskbar, the notification area, the installer and the Store package) is Halo the mascot as the island and Settings draw it: two capsule eyes on the island's near-black tile, each size laid out on whole pixels so the eyes stay sharp at 16 px. It is built into halo.exe (`crates/halo/res/halo.rc`); nothing reads an image file at run time. The orange logo stays the brand's mark on the website, the README and the Mac app.
+The app's own icon (`halo.ico`: halo-island.exe, its windows, the taskbar, the notification area, the installer and the Store package) is Halo the mascot as the island and Settings draw it: two capsule eyes on the island's near-black tile, each size laid out on whole pixels so the eyes stay sharp at 16 px. It is built into halo-island.exe (`crates/halo/res/halo.rc`); nothing reads an image file at run time. The orange logo stays the brand's mark on the website, the README and the Mac app.
 
 Drawing Halo: the head is exactly the shape of the mark, the left ear (viewer's left) is folded forward with a darker underside, and the face has only the two eyes: no mouth, nose, whiskers or blush. Don't redraw Halo in another style.
 

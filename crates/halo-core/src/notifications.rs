@@ -1,13 +1,15 @@
-//! Notifications: other apps' notifications in the island (the Windows app's
-//! Store copy, on by default; Windows' side is `services::notifications`).
+//! Notifications: other apps' notifications in the island (on by default in
+//! both Microsoft Store and installer/portable Windows builds; Windows' side
+//! is `services::notifications`).
 //!
 //! Windows tells the app about each new notification: the app that sent it
-//! (its AppUserModelID and name) and its lines of text. This module decides
-//! which apps the island shows (the person's picks on the Notifications
-//! page; WhatsApp, Telegram and Phone Link are on until they say otherwise)
-//! and what the notice says: who it's from, then the message, either of which
-//! can wait for a click on Show, as a sum does in a Money in notice. Nothing
-//! is kept: the words live in the notice for its few seconds.
+//! (its AppUserModelID or toast id, and name) and its lines of text. This
+//! module decides which apps the island shows (every app starts on while
+//! `all_apps` is on, or just WhatsApp, Telegram and Phone Link when `all_apps`
+//! is switched off, with per-app switches on the Notifications page) and what
+//! the notice says: who it's from, then the message, either of which can wait
+//! for a click on Show, as a sum does in a Money in notice. Nothing is kept:
+//! the words live in the notice for its few seconds.
 
 use crate::geom::Color;
 use serde::{Deserialize, Serialize};
@@ -47,14 +49,27 @@ pub struct AppChoice {
     pub on: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Notifications' choices (`Settings::notifications`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationSettings {
+    /// Show notifications from every new app by default. Off: only WhatsApp,
+    /// Telegram and Phone Link start on.
+    #[serde(default = "default_true")]
+    pub all_apps: bool,
     /// Show who a message is from. Off: the app's name, and Show for the rest.
     pub who: bool,
     /// Show the message itself. Off: it waits for Show.
     pub text: bool,
+    /// Drop incoming notifications while a fullscreen app or quiet session is active.
+    pub mute_fullscreen: bool,
+    /// Hide the default Windows toast banner once Halo Island captures it.
+    #[serde(default = "default_true")]
+    pub hide_windows_banner: bool,
     /// The apps that sent a notification since Notifications came on, in the
     /// order they first did.
     pub apps: Vec<AppChoice>,
@@ -62,14 +77,22 @@ pub struct NotificationSettings {
 
 impl Default for NotificationSettings {
     fn default() -> Self {
-        Self { who: true, text: true, apps: Vec::new() }
+        Self {
+            all_apps: true,
+            who: true,
+            text: true,
+            mute_fullscreen: false,
+            hide_windows_banner: true,
+            apps: Vec::new(),
+        }
     }
 }
 
 impl NotificationSettings {
     /// Whether the island shows `app_id`'s notifications. An app it hasn't
-    /// seen joins the list (on for the chat apps, off for the rest); one it
-    /// has keeps its switch and takes a new name. Returns (shows, list changed).
+    /// seen joins the list (on for every app while `all_apps` is on, or on for
+    /// the chat apps and off for the rest when `all_apps` is off); one it has
+    /// keeps its switch and takes a new name. Returns (shows, list changed).
     pub fn remember(&mut self, app_id: &str, app: &str) -> (bool, bool) {
         let name = clean(app);
         if let Some(a) = self.apps.iter_mut().find(|a| a.id == app_id) {
@@ -79,11 +102,16 @@ impl NotificationSettings {
             }
             return (a.on, renamed);
         }
-        let on = starts_on(app_id, app);
+        let on = self.all_apps || starts_on(app_id, app);
         let name = if name.is_empty() { app_id.to_string() } else { name };
         self.apps.push(AppChoice { id: app_id.to_string(), name, on });
         if self.apps.len() > MAX_APPS {
-            let i = self.apps.iter().position(|a| !a.on).unwrap_or(0);
+            let i = self
+                .apps
+                .iter()
+                .position(|a| !a.on)
+                .or_else(|| self.apps.iter().position(|a| !starts_on(&a.id, &a.name)))
+                .unwrap_or(0);
             self.apps.remove(i);
         }
         (on, true)
@@ -239,8 +267,14 @@ mod tests {
     #[test]
     fn apps_are_remembered_once_with_their_switch() {
         let mut s = NotificationSettings::default();
+        assert!(s.all_apps, "all apps start on by default");
+        assert_eq!(s.remember(OUTLOOK, "Outlook"), (true, true), "every app joins on while all_apps is true");
+        let upgraded: NotificationSettings = serde_json::from_str(r#"{"who":true,"text":false,"apps":[]}"#).unwrap();
+        assert!(upgraded.all_apps && !upgraded.text, "older settings upgrade with all_apps on");
+
+        let mut s = NotificationSettings { all_apps: false, ..Default::default() };
         assert_eq!(s.remember(WA, "WhatsApp"), (true, true), "a chat app joins, on");
-        assert_eq!(s.remember(OUTLOOK, "Outlook"), (false, true), "another app joins, off");
+        assert_eq!(s.remember(OUTLOOK, "Outlook"), (false, true), "another app joins, off when all_apps is false");
         assert_eq!(s.remember(WA, "WhatsApp"), (true, false), "seen before: nothing changes");
         s.set(WA, false);
         assert_eq!(s.remember(WA, "WhatsApp"), (false, false), "switched off by hand stays off");
@@ -254,7 +288,7 @@ mod tests {
 
     #[test]
     fn a_long_list_forgets_the_oldest_app_switched_off() {
-        let mut s = NotificationSettings::default();
+        let mut s = NotificationSettings { all_apps: false, ..Default::default() };
         s.remember(WA, "WhatsApp");
         for i in 0..MAX_APPS {
             s.remember(&format!("App.{i}"), &format!("App {i}"));
@@ -262,6 +296,15 @@ mod tests {
         assert_eq!(s.apps.len(), MAX_APPS);
         assert_eq!(s.apps[0].id, WA, "the chat app that's on stays");
         assert!(s.apps.iter().all(|a| a.id != "App.0"), "the oldest one switched off went");
+
+        let mut all = NotificationSettings::default();
+        all.remember(WA, "WhatsApp");
+        for i in 0..MAX_APPS {
+            all.remember(&format!("App.{i}"), &format!("App {i}"));
+        }
+        assert_eq!(all.apps.len(), MAX_APPS);
+        assert_eq!(all.apps[0].id, WA, "chat apps stay ahead of generic ones when full");
+        assert!(all.apps.iter().all(|a| a.id != "App.0"), "oldest non-chat app evicted when all are on");
     }
 
     #[test]
@@ -315,10 +358,11 @@ mod tests {
         let mut s = NotificationSettings::default();
         s.remember(WA, "WhatsApp");
         s.text = false;
+        s.mute_fullscreen = true;
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<NotificationSettings>(&json).unwrap(), s);
         let old: NotificationSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(old, NotificationSettings::default());
-        assert!(old.who && old.text && old.apps.is_empty());
+        assert!(old.who && old.text && !old.mute_fullscreen && old.apps.is_empty());
     }
 }

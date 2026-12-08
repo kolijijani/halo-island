@@ -67,7 +67,7 @@ pub enum MenuCmd {
     Update,
     /// "Check for updates…": read the update file now (`crate::updates`).
     CheckForUpdates,
-    /// "Send feedback…": open the Tally feedback & bug report form with diagnostics.
+    /// "Send feedback…": open the native Halo feedback & bug report dialog.
     Feedback,
     Quit,
 }

@@ -9,12 +9,12 @@ description = "Halo - a living notch (Dynamic Island) for Windows 10/11"
 build = "build.rs"
 
 [[bin]]
-name = "halo"
+name = "halo-island"
 path = "src/main.rs"
 
 [dependencies]
 # Halo Island's own Japanese reading dictionary (3.8 MB) is not built into
-# halo.exe: Windows downloads it as the Japanese readings add-on
+# halo-island.exe: Windows downloads it as the Japanese readings add-on
 # (halo_core::addons::JAPANESE_READINGS) for the people who want it.
 halo-core = { path = "../halo-core" }
 # The AI tab's readers (crates/studio-usage), built for size.
@@ -41,6 +41,8 @@ features = [
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_UI_Controls",
     "Foundation",
@@ -111,6 +113,7 @@ features = [
     "Win32_System_Time",
     "Win32_System_Variant",
     "Win32_System_WinRT",
+    "Win32_System_Wmi",
     "Win32_System_WindowsProgramming",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",

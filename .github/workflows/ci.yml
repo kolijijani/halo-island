@@ -18,7 +18,7 @@ concurrency:
 
 env:
   # Keep in sync with Cargo.toml's workspace version, installer/halo.nsi and installer/halo.iss.
-  HALO_VERSION: "0.3.4"
+  HALO_VERSION: "0.3.5"
 
 jobs:
   core:
@@ -37,7 +37,7 @@ jobs:
       - name: License server tests
         run: node --test server/test/license.test.mjs
       # THIRD-PARTY-NOTICES.txt ships with every build: it must list every
-      # crate halo.exe links (run the script after changing dependencies).
+      # crate halo-island.exe links (run the script after changing dependencies).
       - name: Third-party notices up to date
         run: |
           cargo fetch --locked
@@ -47,10 +47,10 @@ jobs:
       - name: Design tokens up to date
         run: python3 tools/tokens.py --check
 
-  # halo.exe is built once, here. The unit tests, the self-tests and the
+  # halo-island.exe is built once, here. The unit tests, the self-tests and the
   # installer each run on their own machine, side by side.
   windows:
-    name: Build halo.exe (Windows)
+    name: Build halo-island.exe (Windows)
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
@@ -60,11 +60,11 @@ jobs:
       - name: Build release
         run: cargo build -p halo --release
 
-      - name: Upload halo.exe
+      - name: Upload halo-island.exe
         uses: actions/upload-artifact@v4
         with:
           name: halo-exe
-          path: target/release/halo.exe
+          path: target/release/halo-island.exe
           if-no-files-found: error
 
   # The tests compile the app again, in test mode. They need the same
@@ -140,7 +140,7 @@ jobs:
         run: cargo test -p halo --release the_pinned_tools_download_a_real_link -- --ignored --nocapture
 
   # The self-tests and smoke runs on three machines at once, from the
-  # halo.exe built above. Each step is the same as when one machine ran them
+  # halo-island.exe built above. Each step is the same as when one machine ran them
   # all in a row; `group` says which machine runs it:
   #   classic: the scripted self-test, the add-on on/off run, Japanese lyrics,
   #            the Pill smoke run
@@ -186,7 +186,7 @@ jobs:
           [HaloCi.User32]::SetCursorPos([int]($b.Width / 2), [int]($b.Height / 2)) | Out-Null
 
           New-Item -ItemType Directory -Force -Path selftest-out | Out-Null
-          $p = Start-Process -FilePath target\release\halo.exe -ArgumentList "--selftest","selftest-out" -PassThru
+          $p = Start-Process -FilePath target\release\halo-island.exe -ArgumentList "--selftest","selftest-out" -PassThru
           $null = $p.Handle  # keep the handle so ExitCode is available after exit
           if (-not $p.WaitForExit(180000)) {
             Stop-Process -Id $p.Id -Force
@@ -225,7 +225,7 @@ jobs:
           $log = Join-Path $dir.FullName "cache\halo.log"
           function Run-Halo($on, $pattern) {
             "{`"addons`":{`"sholat`":$on}}" | Set-Content (Join-Path $env:HALO_HOME "settings.json")
-            $p = Start-Process -FilePath target\release\halo.exe -PassThru
+            $p = Start-Process -FilePath target\release\halo-island.exe -PassThru
             $seen = $false
             for ($i = 0; $i -lt 90 -and -not $seen; $i++) {
               Start-Sleep -Seconds 1
@@ -266,7 +266,7 @@ jobs:
           [HaloCiHalo.User32]::SetCursorPos([int]($b.Width / 2), [int]($b.Height / 2)) | Out-Null
 
           New-Item -ItemType Directory -Force -Path selftest-halo-ja | Out-Null
-          $p = Start-Process -FilePath target\release\halo.exe -ArgumentList "--selftest","selftest-halo-ja" -PassThru
+          $p = Start-Process -FilePath target\release\halo-island.exe -ArgumentList "--selftest","selftest-halo-ja" -PassThru
           $null = $p.Handle
           if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; $code = -1 } else { $code = $p.ExitCode }
           "halo + japanese self-test exit code: $code"
@@ -301,7 +301,7 @@ jobs:
           [HaloCiOwn.User32]::SetCursorPos([int]($b.Width / 2), [int]($b.Height / 2)) | Out-Null
 
           New-Item -ItemType Directory -Force -Path selftest-ja-own | Out-Null
-          $p = Start-Process -FilePath target\release\halo.exe -ArgumentList "--selftest","selftest-ja-own" -PassThru
+          $p = Start-Process -FilePath target\release\halo-island.exe -ArgumentList "--selftest","selftest-ja-own" -PassThru
           $null = $p.Handle
           if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; $code = -1 } else { $code = $p.ExitCode }
           "own-dictionary self-test exit code: $code"
@@ -336,7 +336,7 @@ jobs:
             $env:HALO_SELFTEST_GLASS = $run
             $dir = "selftest-glass-$run"
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
-            $p = Start-Process -FilePath target\release\halo.exe -ArgumentList "--selftest",$dir -PassThru
+            $p = Start-Process -FilePath target\release\halo-island.exe -ArgumentList "--selftest",$dir -PassThru
             $null = $p.Handle
             if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; $code = -1 } else { $code = $p.ExitCode }
             "glass ($run) self-test exit code: $code"
@@ -369,7 +369,7 @@ jobs:
           [HaloCiPill.User32]::SetCursorPos([int]($b.Width / 2), [int]($b.Height / 2)) | Out-Null
 
           New-Item -ItemType Directory -Force -Path selftest-pill | Out-Null
-          $p = Start-Process -FilePath target\release\halo.exe -ArgumentList "--selftest","selftest-pill" -PassThru
+          $p = Start-Process -FilePath target\release\halo-island.exe -ArgumentList "--selftest","selftest-pill" -PassThru
           $null = $p.Handle
           if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; $code = -1 } else { $code = $p.ExitCode }
           "pill self-test exit code: $code"
@@ -391,7 +391,7 @@ jobs:
       - name: Smoke run (real desktop, hover, idle CPU/RAM)
         if: matrix.group == 'smoke'
         shell: pwsh
-        run: ./tools/ci-smoke.ps1 -Exe target\release\halo.exe -Out smoke-out
+        run: ./tools/ci-smoke.ps1 -Exe target\release\halo-island.exe -Out smoke-out
 
       # Finger taps (InjectTouchInput, no touch screen needed): beside and
       # below the island they reach the window under it, on the island they
@@ -399,12 +399,12 @@ jobs:
       - name: Smoke run, touch
         if: matrix.group == 'smoke'
         shell: pwsh
-        run: ./tools/ci-smoke-touch.ps1 -Exe target\release\halo.exe -Out smoke-touch
+        run: ./tools/ci-smoke-touch.ps1 -Exe target\release\halo-island.exe -Out smoke-touch
 
       - name: Smoke run, touch, Pill theme
         if: matrix.group == 'smoke'
         shell: pwsh
-        run: ./tools/ci-smoke-touch.ps1 -Exe target\release\halo.exe -Out smoke-touch-pill -Theme pill
+        run: ./tools/ci-smoke-touch.ps1 -Exe target\release\halo-island.exe -Out smoke-touch-pill -Theme pill
 
       # The Pill theme on a real desktop: the island floats below the top
       # edge, so the smoke run looks for it there, and the gap above it takes
@@ -413,14 +413,14 @@ jobs:
       - name: Smoke run, Pill theme
         if: matrix.group == 'classic'
         shell: pwsh
-        run: ./tools/ci-smoke.ps1 -Exe target\release\halo.exe -Out smoke-pill -Theme pill
+        run: ./tools/ci-smoke.ps1 -Exe target\release\halo-island.exe -Out smoke-pill -Theme pill
 
       # Glass on a real desktop: with its screen copy running, screenshots
       # show what's under the island instead of the island.
       - name: Smoke run, Glass theme (left out of screenshots)
         if: matrix.group == 'glass'
         shell: pwsh
-        run: ./tools/ci-smoke-glass.ps1 -Exe target\release\halo.exe -Out smoke-glass
+        run: ./tools/ci-smoke-glass.ps1 -Exe target\release\halo-island.exe -Out smoke-glass
 
       # The GPU renderer is the default (runners draw with WARP). The software
       # renderer is its fallback (no DirectComposition, device loss): test it too.
@@ -436,7 +436,7 @@ jobs:
           [HaloCiSoft.User32]::SetCursorPos([int]($b.Width / 2), [int]($b.Height / 2)) | Out-Null
 
           New-Item -ItemType Directory -Force -Path selftest-soft | Out-Null
-          $p = Start-Process -FilePath target\release\halo.exe -ArgumentList "--selftest","selftest-soft" -PassThru
+          $p = Start-Process -FilePath target\release\halo-island.exe -ArgumentList "--selftest","selftest-soft" -PassThru
           $null = $p.Handle
           if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; $code = -1 } else { $code = $p.ExitCode }
           "software self-test exit code: $code"
@@ -448,8 +448,8 @@ jobs:
             Get-Content selftest-soft\home\cache\halo.log -Tail 80 -ErrorAction SilentlyContinue
             exit 1
           }
-          ./tools/ci-smoke.ps1 -Exe target\release\halo.exe -Out smoke-soft
-          ./tools/ci-smoke-touch.ps1 -Exe target\release\halo.exe -Out smoke-touch-soft
+          ./tools/ci-smoke.ps1 -Exe target\release\halo-island.exe -Out smoke-soft
+          ./tools/ci-smoke-touch.ps1 -Exe target\release\halo-island.exe -Out smoke-touch-soft
 
       # The Diorama theme: the Pill theme's island with a picture as its
       # resting pill, so every scene runs as in the Pill self-test. After
@@ -470,7 +470,7 @@ jobs:
           [HaloCiDiorama.User32]::SetCursorPos([int]($b.Width / 2), [int]($b.Height / 2)) | Out-Null
 
           New-Item -ItemType Directory -Force -Path selftest-diorama | Out-Null
-          $p = Start-Process -FilePath target\release\halo.exe -ArgumentList "--selftest","selftest-diorama" -PassThru
+          $p = Start-Process -FilePath target\release\halo-island.exe -ArgumentList "--selftest","selftest-diorama" -PassThru
           $null = $p.Handle
           if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; $code = -1 } else { $code = $p.ExitCode }
           "diorama self-test exit code: $code"
@@ -508,7 +508,7 @@ jobs:
           [HaloCiDioramaNight.User32]::SetCursorPos([int]($b.Width / 2), [int]($b.Height / 2)) | Out-Null
 
           New-Item -ItemType Directory -Force -Path selftest-diorama-night | Out-Null
-          $p = Start-Process -FilePath target\release\halo.exe -ArgumentList "--selftest","selftest-diorama-night" -PassThru
+          $p = Start-Process -FilePath target\release\halo-island.exe -ArgumentList "--selftest","selftest-diorama-night" -PassThru
           $null = $p.Handle
           if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; $code = -1 } else { $code = $p.ExitCode }
           "diorama night self-test exit code: $code"
@@ -542,7 +542,7 @@ jobs:
             $env:HALO_SELFTEST_DPI = "$dpi"
             $dir = "selftest-diorama-$dpi"
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
-            $p = Start-Process -FilePath target\release\halo.exe -ArgumentList "--selftest",$dir -PassThru
+            $p = Start-Process -FilePath target\release\halo-island.exe -ArgumentList "--selftest",$dir -PassThru
             $null = $p.Handle
             if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; $code = -1 } else { $code = $p.ExitCode }
             $said = "(no report)"
@@ -641,9 +641,9 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq nsis zip > /dev/null
-          makensis -V2 -DEXE="$PWD/dist/halo.exe" -DOUTDIR="$PWD/dist" installer/halo.nsi
+          makensis -V2 -DEXE="$PWD/dist/halo-island.exe" -DOUTDIR="$PWD/dist" installer/halo.nsi
           # Portable build inside its own folder, as tools/package.sh makes it.
-          ( cd dist && mkdir Halo && cp halo.exe ../THIRD-PARTY-NOTICES.txt Halo/ && zip -qr "Halo-Island-$HALO_VERSION-portable.zip" Halo && rm -rf Halo )
+          ( cd dist && mkdir Halo && cp halo-island.exe ../THIRD-PARTY-NOTICES.txt Halo/ && zip -qr "Halo-Island-$HALO_VERSION-portable.zip" Halo && rm -rf Halo )
           ls -la dist
       # The download against tools/weight-budget.json (the Windows job's smoke
       # run weighs memory, CPU and wake-ups).

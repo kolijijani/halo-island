@@ -52,6 +52,12 @@ pub fn apple_music_token_path() -> PathBuf {
     cache_dir().join("apple-music-token.bin")
 }
 
+/// The user's Google Calendar OAuth tokens, sealed with DPAPI (never roams;
+/// signing out or uninstalling removes them).
+pub fn gcal_token_path() -> PathBuf {
+    cache_dir().join("gcal-token.bin")
+}
+
 /// The Apple Music web player's (public) developer token, cached until it expires.
 pub fn apple_music_web_token_path() -> PathBuf {
     cache_dir().join("apple-music-web.json")
@@ -162,4 +168,10 @@ pub fn usage_key_path(name: &str) -> PathBuf {
 /// so Launchpad extracts icons once and opens instantaneously on subsequent launches.
 pub fn launchpad_cache_path() -> PathBuf {
     cache_dir().join("launchpad-v1.bin")
+}
+
+/// Downloaded PawnIO signed CPU sensor modules (`IntelMSR.bin`, `AMDFamily17.bin`)
+/// and installer cache (`%LOCALAPPDATA%\Halo\pawnio`).
+pub fn pawnio_dir() -> PathBuf {
+    cache_dir().join("pawnio")
 }

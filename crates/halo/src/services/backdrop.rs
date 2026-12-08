@@ -492,6 +492,11 @@ fn run(s: &Worker) -> std::result::Result<(), String> {
             for c in &mut caches {
                 c.fresh = true; // a new duplication starts with the whole screen
             }
+            // Cap steady-state desktop readbacks to ~15 FPS (66 ms) so animated
+            // backgrounds (Wallpaper Engine, video) don't drive 60–144 FPS full-screen
+            // GPU copies + CPU readbacks; geometry/first-frame changes bypass the cap.
+            const MIN_CAPTURE_GAP: Duration = Duration::from_millis(66);
+            let mut last_capture = Instant::now().checked_sub(MIN_CAPTURE_GAP).unwrap_or_else(Instant::now);
             loop {
                 if s.stop.load(Ordering::Relaxed) {
                     return Ok(());
@@ -503,6 +508,15 @@ fn run(s: &Worker) -> std::result::Result<(), String> {
                             && (sl.dirty_rect.load(Ordering::Acquire) || !sl.announced.load(Ordering::Relaxed))
                     })
                 };
+                if !active_needs_fresh {
+                    let elapsed = last_capture.elapsed();
+                    if elapsed < MIN_CAPTURE_GAP {
+                        std::thread::sleep((MIN_CAPTURE_GAP - elapsed).min(MIN_CAPTURE_GAP));
+                        if s.stop.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                    }
+                }
                 let wait_ms = if active_needs_fresh && desktop_tex.is_some() { 32 } else { 250 };
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut res: Option<IDXGIResource> = None;
@@ -520,6 +534,7 @@ fn run(s: &Worker) -> std::result::Result<(), String> {
                         if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET {
                             device = None;
                             desktop_tex = None;
+                            crate::services::report::record_gpu_device_lost(e.code().0);
                         }
                         if !retry(&mut tries, announced, format!("frame wait failed: {e}"))? {
                             return Ok(());
@@ -640,6 +655,7 @@ fn run(s: &Worker) -> std::result::Result<(), String> {
                 if got_new_frame {
                     let _ = dup.ReleaseFrame();
                 }
+                last_capture = Instant::now();
                 tries = 0;
                 if woke {
                     s.sink.send(AppEvent::Backdrop);

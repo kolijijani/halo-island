@@ -26,7 +26,7 @@ pub const VISUAL_CLASS: PCWSTR = w!("Halo.Visual");
 pub type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> windows::Win32::Foundation::LRESULT;
 
 /// The app's icon (`res/halo.rc`'s icon 1, Halo the mascot, built into
-/// halo.exe) at Windows' big or small icon size, so Windows picks halo.ico's
+/// halo-island.exe) at Windows' big or small icon size, so Windows picks halo.ico's
 /// own frame for it instead of shrinking the 32 px one (blurry in the tray,
 /// the title bar and the taskbar's small slots). Shared: never destroyed.
 pub fn app_icon(small: bool) -> HICON {

@@ -531,7 +531,7 @@ pub enum DockAction {
     ToggleIsland,
     OpenPage(PageKind),
     OpenSettings,
-    ToggleAppWindow { hwnd: HWND, minimized: bool, focused: bool, icon_rect: Rect },
+    ToggleAppWindow { hwnd: HWND, minimized: bool, focused: bool, icon_rect: Rect, launch: Option<String> },
     LaunchPinnedApp(String),
     ToggleFolderStack { path: String, icon_rect: Rect },
     ToggleDownloadsStack(Rect),
@@ -975,7 +975,14 @@ fn hit_mask_for_shelf(surf_w: f32, shelf: Rect, lift: f32, tucked: bool, tuck_t:
     } else {
         let lift = lift.max(0.0);
         let r = Rect::new(shelf.x, (shelf.y - lift).max(0.0), shelf.w, shelf.h + lift);
-        HitMask { rect: None, notch: None, pill: Some((r, SHELF_R.min(shelf.h * 0.5))) }
+        // Keep the bottom strip beneath the floating shelf hit-testable while
+        // auto-hide is active so resting the pointer at the bottom screen edge
+        // doesn't drop into a click-through gap and trigger WM_MOUSELEAVE flicker.
+        let bottom_bridge = auto_reveal.then(|| {
+            let y0 = shelf.bottom().min(SURF_H - PEEK_HIT_H).max(0.0);
+            Rect::new(shelf.x, y0, shelf.w, (SURF_H - y0).max(PEEK_HIT_H))
+        });
+        HitMask { rect: bottom_bridge, notch: None, pill: Some((r, SHELF_R.min(shelf.h * 0.5))) }
     }
 }
 
@@ -2119,8 +2126,34 @@ impl Dock {
                 self.drag_start = None;
                 let mut auto_hid = false;
                 if self.hover_reveal && !self.stack_open && !self.ctrl_open && !self.launchpad_open && !self.preview_open {
-                    self.hover_reveal = false;
-                    auto_hid = self.sync_effective_tuck(instant);
+                    let mut pt = windows::Win32::Foundation::POINT::default();
+                    let still_on_bottom_edge = self.auto_tuck
+                        && !self.manual_tuck
+                        && unsafe { GetCursorPos(&mut pt).is_ok() }
+                        && {
+                            let scale = self.scale();
+                            let dx = (pt.x - self.at.0) as f32 / scale;
+                            let dy = (pt.y - self.at.1) as f32 / scale;
+                            let sw = self.surf_w_dip();
+                            let scales = self.current_scales();
+                            let tray_w = self.effective_tray_w();
+                            let (shelf, _, _, _, _, _) = layout_slots_configured(
+                                sw,
+                                ANCHOR_SLOTS.len(),
+                                self.apps.len(),
+                                self.stack_count(),
+                                tray_w,
+                                &scales,
+                                0.0,
+                                self.cfg.slot_max(),
+                                self.cfg.shelf_h(),
+                            );
+                            dx >= shelf.x - 8.0 && dx <= shelf.right() + 8.0 && dy >= shelf.y - 6.0 && dy <= SURF_H + 2.0
+                        };
+                    if !still_on_bottom_edge {
+                        self.hover_reveal = false;
+                        auto_hid = self.sync_effective_tuck(instant);
+                    }
                 }
                 let had_ui = self.hovered.take().is_some()
                     || self.pressed.take().is_some()
@@ -2291,6 +2324,7 @@ impl Dock {
                             return (Some(LRESULT(0)), DockAction::RequestFrame);
                         }
                         let icon_rect = self.slot_screen_rect(i);
+                        let launch = app.launch.clone().or_else(|| app.exe.clone());
                         return (
                             Some(LRESULT(0)),
                             DockAction::ToggleAppWindow {
@@ -2298,6 +2332,7 @@ impl Dock {
                                 minimized: app.minimized,
                                 focused: app.focused,
                                 icon_rect,
+                                launch,
                             },
                         );
                     }
@@ -2818,7 +2853,7 @@ fn draw_launchpad_icon(c: &mut Canvas<'_>, tile: Rect, tr: f32, _light: bool, is
     }
 }
 
-/// Draw the Halo Island app slot icon: uses the high-res icon extracted from `halo.exe`
+/// Draw the Halo Island app slot icon: uses the high-res icon extracted from `halo-island.exe`
 /// with a fallback to the authentic Halo mascot obsidian pill.
 fn draw_halo_island_slot_icon(
     c: &mut Canvas<'_>,
@@ -5250,6 +5285,7 @@ pub struct DockLaunchpad {
     apps: Vec<crate::services::dock_apps::LaunchpadApp>,
     pinned: Vec<String>,
     query: String,
+    query_selected: bool,
     shown_indices: Vec<usize>,
     page: usize,
     sel: usize,
@@ -5258,6 +5294,7 @@ pub struct DockLaunchpad {
     tracking: bool,
     defer_show: bool,
     shown: bool,
+    revealed_at: Option<std::time::Instant>,
     dirty: bool,
 }
 
@@ -5327,6 +5364,7 @@ impl DockLaunchpad {
             apps,
             pinned,
             query: String::new(),
+            query_selected: false,
             shown_indices: Vec::new(),
             page: 0,
             sel: 0,
@@ -5335,6 +5373,7 @@ impl DockLaunchpad {
             tracking: false,
             defer_show: false,
             shown: false,
+            revealed_at: None,
             dirty: true,
         };
         lp.refilter();
@@ -5349,6 +5388,37 @@ impl DockLaunchpad {
         self.shown
     }
 
+    pub fn in_reveal_grace(&self) -> bool {
+        !self.shown
+            || self
+                .revealed_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(350))
+    }
+
+    fn activate_foreground(&mut self) {
+        self.revealed_at = Some(std::time::Instant::now());
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            let fg = GetForegroundWindow();
+            let cur_tid = windows::Win32::System::Threading::GetCurrentThreadId();
+            let fg_tid = if !fg.is_invalid() && fg != self.hwnd {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && windows::Win32::System::Threading::AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+            let _ = BringWindowToTop(self.hwnd);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
+            if attached {
+                let _ = windows::Win32::System::Threading::AttachThreadInput(fg_tid, cur_tid, false);
+            }
+        }
+    }
+
     pub fn reveal(&mut self) {
         self.defer_show = false;
         if !self.shown {
@@ -5356,12 +5426,7 @@ impl DockLaunchpad {
             if let Some(gfx) = self.gfx.as_mut() {
                 gfx.set_shown(true);
             }
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
-                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-                let _ = SetForegroundWindow(self.hwnd);
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
-            }
+            self.activate_foreground();
         }
     }
 
@@ -5468,7 +5533,9 @@ impl DockLaunchpad {
     }
 
     pub fn set_query(&mut self, q: String) {
+        self.query_selected = false;
         if self.query == q {
+            self.dirty = true;
             return;
         }
         self.query = q;
@@ -5556,8 +5623,10 @@ impl DockLaunchpad {
                 }
                 (Some(LRESULT(0)), LaunchpadAction::None)
             }
-            WM_KILLFOCUS if self.shown => (Some(LRESULT(0)), LaunchpadAction::Close),
-            WM_ACTIVATE if self.shown && (wp.0 & 0xffff) == 0 => (Some(LRESULT(0)), LaunchpadAction::Close),
+            WM_KILLFOCUS if self.shown && !self.in_reveal_grace() => (Some(LRESULT(0)), LaunchpadAction::Close),
+            WM_ACTIVATE if self.shown && (wp.0 & 0xffff) == 0 && !self.in_reveal_grace() => {
+                (Some(LRESULT(0)), LaunchpadAction::Close)
+            }
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
                 if delta != 0 {
@@ -5567,7 +5636,77 @@ impl DockLaunchpad {
                 (Some(LRESULT(0)), LaunchpadAction::None)
             }
             WM_KEYDOWN => {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
                 let vk = wp.0 as u32;
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+                if ctrl {
+                    match vk {
+                        0x41 => {
+                            // Ctrl+A: select all search query text.
+                            if !self.query.is_empty() && !self.query_selected {
+                                self.query_selected = true;
+                                self.dirty = true;
+                                return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
+                            }
+                            return (Some(LRESULT(0)), LaunchpadAction::None);
+                        }
+                        0x43 => {
+                            // Ctrl+C: copy search query.
+                            if !self.query.is_empty() {
+                                crate::services::clipboard::set_text(self.hwnd, &self.query);
+                            }
+                            return (Some(LRESULT(0)), LaunchpadAction::None);
+                        }
+                        0x58 => {
+                            // Ctrl+X: cut search query.
+                            if !self.query.is_empty() {
+                                crate::services::clipboard::set_text(self.hwnd, &self.query);
+                                self.set_query(String::new());
+                                return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
+                            }
+                            return (Some(LRESULT(0)), LaunchpadAction::None);
+                        }
+                        0x56 => {
+                            // Ctrl+V: paste single-line text into search query.
+                            if let Some(raw) = crate::services::clipboard::read_text(self.hwnd) {
+                                let clean: String = raw
+                                    .chars()
+                                    .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+                                    .filter(|c| !c.is_control())
+                                    .collect();
+                                let clean = clean.trim();
+                                if !clean.is_empty() {
+                                    let base = if self.query_selected { String::new() } else { self.query.clone() };
+                                    let room = 36usize.saturating_sub(base.chars().count());
+                                    let mut next = base;
+                                    next.extend(clean.chars().take(room));
+                                    self.set_query(next);
+                                    return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
+                                }
+                            }
+                            return (Some(LRESULT(0)), LaunchpadAction::None);
+                        }
+                        0x08 => {
+                            // Ctrl+Backspace: clear selection or delete previous word.
+                            if !self.query.is_empty() {
+                                if self.query_selected {
+                                    self.set_query(String::new());
+                                } else {
+                                    let mut q = self.query.trim_end().to_string();
+                                    while let Some(c) = q.pop() {
+                                        if c.is_whitespace() {
+                                            break;
+                                        }
+                                    }
+                                    self.set_query(q);
+                                }
+                                return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
+                            }
+                            return (Some(LRESULT(0)), LaunchpadAction::None);
+                        }
+                        _ => {}
+                    }
+                }
                 match vk {
                     0x1B => {
                         // Escape clears search first; if empty, closes Launchpad.
@@ -5576,6 +5715,13 @@ impl DockLaunchpad {
                             return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
                         }
                         return (Some(LRESULT(0)), LaunchpadAction::Close);
+                    }
+                    0x2E => {
+                        // Delete clears search when selected.
+                        if self.query_selected && !self.query.is_empty() {
+                            self.set_query(String::new());
+                            return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
+                        }
                     }
                     0x0D => {
                         // Enter launches the currently selected app.
@@ -5586,26 +5732,50 @@ impl DockLaunchpad {
                         }
                     }
                     0x25 => {
+                        if self.query_selected {
+                            self.query_selected = false;
+                            self.dirty = true;
+                        }
                         self.move_selection(-1);
                         return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
                     }
                     0x27 => {
+                        if self.query_selected {
+                            self.query_selected = false;
+                            self.dirty = true;
+                        }
                         self.move_selection(1);
                         return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
                     }
                     0x26 => {
+                        if self.query_selected {
+                            self.query_selected = false;
+                            self.dirty = true;
+                        }
                         self.move_selection(-(LP_COLS as i32));
                         return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
                     }
                     0x28 => {
+                        if self.query_selected {
+                            self.query_selected = false;
+                            self.dirty = true;
+                        }
                         self.move_selection(LP_COLS as i32);
                         return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
                     }
                     0x21 => {
+                        if self.query_selected {
+                            self.query_selected = false;
+                            self.dirty = true;
+                        }
                         self.step_page(-1);
                         return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
                     }
                     0x22 => {
+                        if self.query_selected {
+                            self.query_selected = false;
+                            self.dirty = true;
+                        }
                         self.step_page(1);
                         return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
                     }
@@ -5617,16 +5787,25 @@ impl DockLaunchpad {
                 let ch = char::from_u32(wp.0 as u32).unwrap_or('\0');
                 if ch == '\u{8}' {
                     if !self.query.is_empty() {
+                        if self.query_selected {
+                            self.set_query(String::new());
+                        } else {
+                            let mut q = self.query.clone();
+                            q.pop();
+                            self.set_query(q);
+                        }
+                        return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
+                    }
+                } else if !ch.is_control() {
+                    if self.query_selected {
+                        self.set_query(ch.to_string());
+                        return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
+                    } else if self.query.chars().count() < 36 {
                         let mut q = self.query.clone();
-                        q.pop();
+                        q.push(ch);
                         self.set_query(q);
                         return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
                     }
-                } else if !ch.is_control() && self.query.chars().count() < 36 {
-                    let mut q = self.query.clone();
-                    q.push(ch);
-                    self.set_query(q);
-                    return (Some(LRESULT(0)), LaunchpadAction::RequestFrame);
                 }
                 (Some(LRESULT(0)), LaunchpadAction::None)
             }
@@ -5719,6 +5898,7 @@ impl DockLaunchpad {
         let pages = self.pages();
         let sel = self.sel;
         let query = self.query.clone();
+        let query_selected = self.query_selected;
         let apps = self.apps.clone();
         let shown_indices = self.shown_indices.clone();
         let pinned = self.pinned.clone();
@@ -5788,6 +5968,13 @@ impl DockLaunchpad {
                     };
                     c.text("🔍  Search Apps", Rect::new(sr.x + 12.0, sr.y + 7.0, sr.w - 24.0, 20.0), &ph_st);
                 } else {
+                    if query_selected {
+                        c.fill_rrect(
+                            Rect::new(sr.x + 34.0, sr.y + 5.0, (sr.w - 48.0).max(16.0), sr.h - 10.0),
+                            5.0,
+                            accent.with_alpha(if light { 0.24 } else { 0.36 }),
+                        );
+                    }
                     let q_st = TextStyle {
                         size: 13.0,
                         ..TextStyle::body().weight(Weight::Semibold).color(ink)
@@ -5949,12 +6136,7 @@ impl DockLaunchpad {
         if !self.shown && !self.defer_show {
             self.shown = true;
             gfx.set_shown(true);
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
-                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-                let _ = SetForegroundWindow(self.hwnd);
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
-            }
+            self.activate_foreground();
         }
         self.dirty = false;
     }

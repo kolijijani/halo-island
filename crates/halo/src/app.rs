@@ -43,6 +43,7 @@ use std::sync::mpsc::{self, Receiver};
 use windows::core::{w, Result};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::*;
+use windows::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -86,6 +87,9 @@ const TIMER_EYE_GAZE: usize = 17;
 const TIMER_WIDGET_SEC: usize = 18;
 /// Polls LBUTTON + cursor bounds ONLY while an elevated `WM_DROPFILES` drag hovers the island.
 const TIMER_DRAG_HOVER: usize = 19;
+/// ~12.5 FPS (80 ms) timer for animated desktop widgets (weather icons / playing live lyrics).
+/// Keeps the main VSYNC loop asleep at 0% CPU between ticks; paused on lock/display-off/battery saver.
+const TIMER_WIDGET_ANIM: usize = 20;
 const EYE_GAZE_MS: u32 = 66;
 const DOCK_PREVIEW_OPEN_MS: u32 = 180;
 const DOCK_PREVIEW_SWITCH_MS: u32 = 85;
@@ -133,10 +137,43 @@ pub enum Deferred {
     DockMenu(POINT, bool, crate::dock::DockMenuTarget),
     /// The header's "…": the tabs that didn't fit, at the pointer.
     TabMenu(Vec<PageKind>),
+    /// Destroy the floating Screenshot Preview Pop-up outside its own `wndproc`
+    /// so `DestroyWindow` never re-enters `with_app` while borrowed.
+    CloseScreenshotPopup,
+}
+
+static CRASH_RESTART_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CRASH_RESTARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn crash_restart(code: &str, addr: &str) {
+    use std::sync::atomic::Ordering;
+    if !CRASH_RESTART_ON.load(Ordering::Relaxed) || CRASH_RESTARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    services::report::record_crash(code, addr);
+    services::report::restart_after_crash();
+}
+
+unsafe extern "system" fn crash_filter(info: *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    let (code, addr) = if let Some(rec) = info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) {
+        let c = format!("{:#x}", rec.ExceptionCode.0);
+        let a = format!("{:p}", rec.ExceptionAddress);
+        perror!("native crash: code {c} at {a}");
+        (c, a)
+    } else {
+        ("unknown".into(), String::new())
+    };
+    crash_restart(&code, &addr);
+    1 // EXCEPTION_EXECUTE_HANDLER: end the process now
 }
 
 pub fn main_entry() -> i32 {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == services::report::WAIT_RESTART_ARG) {
+        if let Some(pid) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+            services::report::wait_for_pid_exit(pid);
+        }
+    }
     // Show over games' one-time OK runs this exe elevated, just for this.
     if let Some(i) = args.iter().position(|a| a == services::frames::ALLOW_ARG) {
         return services::frames::allow_main(args.get(i + 1).map_or("", String::as_str));
@@ -150,20 +187,16 @@ pub fn main_entry() -> i32 {
     crate::plog::init(paths::log_path());
     pinfo!("Halo {} starting (args: {:?})", env!("CARGO_PKG_VERSION"), &args[1..]);
     let is_selftest = selftest_dir.is_some();
-    let is_crash_restart = args.iter().any(|a| a == "--crash-restart");
+    CRASH_RESTART_ON.store(!is_selftest, std::sync::atomic::Ordering::Relaxed);
     std::panic::set_hook(Box::new(move |info| {
         perror!("panic: {info}");
-        if !is_selftest && !is_crash_restart {
-            if let Ok(exe) = std::env::current_exe() {
-                use std::os::windows::process::CommandExt;
-                let cmd = format!("ping -n 2 127.0.0.1 >nul & start \"\" \"{}\" --crash-restart", exe.display());
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", &cmd])
-                    .creation_flags(0x0800_0000)
-                    .spawn();
-            }
-        }
+        let loc = info.location().map_or_else(String::new, |l| format!("{}:{}", l.file(), l.line()));
+        crash_restart("panic", &loc);
     }));
+    // Native crashes (access violation in a driver or dxgi.dll) bypass the panic hook.
+    unsafe {
+        SetUnhandledExceptionFilter(Some(crash_filter));
+    }
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -181,6 +214,8 @@ pub fn main_entry() -> i32 {
     }
     if crate::autostart::packaged() {
         pinfo!("running as the Microsoft Store package");
+    } else if selftest_dir.is_none() {
+        crate::autostart::heal_on_start();
     }
     // Install on next start: the new version's Setup, downloaded and checked
     // earlier, runs now, before any window, and opens the new version.
@@ -429,20 +464,51 @@ unsafe extern "system" fn dock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
 
 static WIN_KEY_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WIN_KEY_COMBO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WIN_KEY_PASSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WIN_KEY_VK: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static WIN_KEY_SCAN: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 static WIN_KEY_HELPER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
-/// Low-level keyboard hook active only while the Dock is enabled: intercepts a solo press/release
-/// of the Windows key (`VK_LWIN`/`VK_RWIN`) to toggle Halo Launchpad while keeping all `Win+<key>`
-/// combos (`Win+E`, `Win+D`, `Win+L`, `Win+Tab`, `Ctrl+Win+F4`, etc.) working natively.
+struct DockWinKeyHook {
+    tid: u32,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for DockWinKeyHook {
+    fn drop(&mut self) {
+        if self.tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Low-level keyboard hook active only while the Dock is enabled (on its own idle
+/// `GetMessageW` thread so main-thread D3D/glass work never triggers `LowLevelHooksTimeout`).
+///
+/// Uses deferred Win-down: swallows `VK_LWIN`/`VK_RWIN` on `WM_KEYDOWN` so Windows 11
+/// `win32k`/`StartMenuExperienceHost` never arms or opens the Start Menu on a solo press
+/// (which toggles Halo Launchpad on release), while replaying `[Win down, key down]`
+/// atomically for every `Win+<key>` shortcut (`Win+E`, `Win+D`, `Win+Tab`, `Win+Shift+S`,
+/// `Win+Arrows`, etc.) and calling `LockWorkStation()` directly for `Win+L`.
 unsafe extern "system" fn dock_ll_key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    #[link(name = "user32")]
+    extern "system" {
+        fn LockWorkStation() -> i32;
+    }
     use std::sync::atomic::Ordering;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        VIRTUAL_KEY, VK_LWIN, VK_RWIN,
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_EXTENDEDKEY, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU,
+        VK_RWIN, VK_SHIFT,
     };
     if code >= 0 {
         let kb = *(lp.0 as *const KBDLLHOOKSTRUCT);
-        // Ignore our own synthetic keystrokes (e.g. Spaces chords or Start-suppressor tap).
+        // Ignore our own synthetic keystrokes (Spaces chords or replayed Win+<key> down).
         if kb.dwExtraInfo != crate::shell::HALO_SYNTH_EXTRA && (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
             let vk = kb.vkCode as u16;
             let msg = wp.0 as u32;
@@ -450,33 +516,77 @@ unsafe extern "system" fn dock_ll_key_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             if is_win && is_down {
-                if !WIN_KEY_DOWN.swap(true, Ordering::Relaxed) {
-                    WIN_KEY_COMBO.store(false, Ordering::Relaxed);
+                if !WIN_KEY_DOWN.swap(true, Ordering::SeqCst) {
+                    WIN_KEY_VK.store(vk, Ordering::SeqCst);
+                    WIN_KEY_SCAN.store(kb.scanCode as u16, Ordering::SeqCst);
+                    let mods_held = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
+                        || GetAsyncKeyState(VK_MENU.0 as i32) < 0
+                        || GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+                    if mods_held {
+                        // Chord like Ctrl+Win+Left/D/F4 started with another modifier first: pass through.
+                        WIN_KEY_COMBO.store(true, Ordering::SeqCst);
+                        WIN_KEY_PASSED.store(true, Ordering::SeqCst);
+                    } else {
+                        WIN_KEY_COMBO.store(false, Ordering::SeqCst);
+                        WIN_KEY_PASSED.store(false, Ordering::SeqCst);
+                        return LRESULT(1);
+                    }
+                } else if !WIN_KEY_PASSED.load(Ordering::SeqCst) {
+                    // Swallow auto-repeats while waiting to see if user taps solo Win or presses a combo key.
+                    return LRESULT(1);
                 }
             } else if is_win && is_up {
-                if WIN_KEY_DOWN.swap(false, Ordering::Relaxed) && !WIN_KEY_COMBO.load(Ordering::Relaxed) {
-                    // Inject a harmless unassigned key (0xE8) right before Win-up so Windows Explorer
-                    // suppresses the Start Menu without leaving the Win modifier stuck.
-                    let mk = |up: bool| INPUT {
+                let was_down = WIN_KEY_DOWN.swap(false, Ordering::SeqCst);
+                let was_combo = WIN_KEY_COMBO.swap(false, Ordering::SeqCst);
+                let was_passed = WIN_KEY_PASSED.swap(false, Ordering::SeqCst);
+                if was_down && !was_combo && !was_passed {
+                    let raw = WIN_KEY_HELPER.load(Ordering::Relaxed);
+                    if raw != 0 {
+                        let _ = PostMessageW(HWND(raw as *mut _), WM_APP_DOCK_WIN_KEY, WPARAM(0), LPARAM(0));
+                    }
+                    return LRESULT(1);
+                }
+                if !was_passed {
+                    return LRESULT(1);
+                }
+            } else if is_down && WIN_KEY_DOWN.load(Ordering::SeqCst) {
+                WIN_KEY_COMBO.store(true, Ordering::SeqCst);
+                if !WIN_KEY_PASSED.load(Ordering::SeqCst) {
+                    let mods_held = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
+                        || GetAsyncKeyState(VK_MENU.0 as i32) < 0
+                        || GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+                    if vk == 0x4C && !mods_held {
+                        // Win+L is handled in kernel raw input (ignores SendInput); lock directly.
+                        let _ = LockWorkStation();
+                        return LRESULT(1);
+                    }
+                    WIN_KEY_PASSED.store(true, Ordering::SeqCst);
+                    let win_vk = WIN_KEY_VK.load(Ordering::SeqCst);
+                    let win_scan = WIN_KEY_SCAN.load(Ordering::SeqCst);
+                    let mk = |key: u16, scan: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
                         r#type: INPUT_KEYBOARD,
                         Anonymous: INPUT_0 {
                             ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0xE8),
-                                wScan: 0,
-                                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                                wVk: VIRTUAL_KEY(key),
+                                wScan: scan,
+                                dwFlags: flags,
                                 time: 0,
                                 dwExtraInfo: crate::shell::HALO_SYNTH_EXTRA,
                             },
                         },
                     };
-                    let _ = SendInput(&[mk(false), mk(true)], std::mem::size_of::<INPUT>() as i32);
-                    let raw = WIN_KEY_HELPER.load(Ordering::Relaxed);
-                    if raw != 0 {
-                        let _ = PostMessageW(HWND(raw as *mut _), WM_APP_DOCK_WIN_KEY, WPARAM(0), LPARAM(0));
-                    }
+                    let key_flags = if (kb.flags.0 & LLKHF_EXTENDED.0) != 0 {
+                        KEYEVENTF_EXTENDEDKEY
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    };
+                    let inputs = [
+                        mk(win_vk, win_scan, KEYEVENTF_EXTENDEDKEY),
+                        mk(vk, kb.scanCode as u16, key_flags),
+                    ];
+                    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                    return LRESULT(1);
                 }
-            } else if is_down && WIN_KEY_DOWN.load(Ordering::Relaxed) {
-                WIN_KEY_COMBO.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -548,7 +658,11 @@ unsafe extern "system" fn dock_preview_wndproc(hwnd: HWND, msg: u32, wp: WPARAM,
 
 /// The floating Screenshot Preview Pop-up messages (`screenshot_popup`).
 unsafe extern "system" fn screenshot_popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let res = with_app(|app| app.handle_screenshot_popup_window(hwnd, msg, wp, lp));
+    let mut deferred = Vec::new();
+    let res = with_app(|app| app.handle_screenshot_popup_window(hwnd, msg, wp, lp, &mut deferred));
+    for d in deferred {
+        run_deferred(d);
+    }
     match res {
         Some(Some(r)) => r,
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -625,6 +739,9 @@ fn run_deferred(d: Deferred) {
                 }
             });
         }
+        Deferred::CloseScreenshotPopup => {
+            with_app(|app| app.close_screenshot_popup());
+        }
     }
 }
 
@@ -680,7 +797,7 @@ pub struct App {
     pending_clip_image: bool,
     /// Global low-level mouse hook, active ONLY while transient dock popovers (Flyout/Stack/Launchpad) are open.
     dock_click_hook: Option<HHOOK>,
-    dock_win_key_hook: Option<HHOOK>,
+    dock_win_key_hook: Option<DockWinKeyHook>,
     /// Original `WINDOWPLACEMENT`s of windows safely maximized on dock startup so they restore on disable/exit.
     dock_saved_placements: Vec<(HWND, WINDOWPLACEMENT)>,
     /// True when the island was expanded by clicking an item on the dock and the pointer hasn't hovered the island yet.
@@ -713,6 +830,8 @@ pub struct App {
     glass_moving: bool,
     /// Animation time of the last frame (the vblank it was shown on).
     last_frame_t: f64,
+    /// Recent main-thread frame stalls (>=1000 ms): `(last_hit_mono, count)`.
+    stall_hits: (f64, u8),
     /// The window: a fixed-size surface the island is drawn in, centred on
     /// the monitor unless the island was dragged along the top edge.
     surface: Surface,
@@ -852,6 +971,7 @@ pub struct App {
     /// When the license server is next asked whether this PC still holds
     /// the license's seat (unix s; 0: at the first minute after start).
     license_look: i64,
+    last_ws_trim: Option<std::time::Instant>,
     tray_retries: u32,
     /// Content of the previous mode, fading out while the outline morphs:
     /// (mode, start time, its geometry, the opacity it fades from).
@@ -989,7 +1109,7 @@ impl App {
         // Notifications only where Windows lets this copy read them (the Store copy).
         // Classic is Halo's light or dark pill, as Windows apps are set.
         st.app_light = services::apps_use_light_theme();
-        st.notify_can = crate::autostart::packaged();
+        st.notify_can = true;
         let mode = Mode::Idle;
         let mut island = Island::new(activities::geom(&mode, &st));
         island.set_floating(pill::on(st.settings.notch_type).then_some(pill::TOP_GAP));
@@ -1058,6 +1178,7 @@ impl App {
             in_selftest: selftest.is_some(),
             glass_moving: false,
             last_frame_t: 0.0,
+            stall_hits: (0.0, 0),
             surface: Surface::default(),
             cx: 0.0,
             home_cx: 0.0,
@@ -1124,6 +1245,7 @@ impl App {
             locked: false,
             display_off: false,
             license_look: 0,
+            last_ws_trim: None,
             tray_retries: 0,
             outgoing: None,
             page_anim: None,
@@ -1181,6 +1303,15 @@ impl App {
                 self.updater = Some(crate::updates::Updater::start(paths::data_dir().join("update.json"), &mut self.st, crate::updates::unix_now()));
                 self.schedule_update();
                 self.fetch_setup();
+            }
+            if let Some(crash) = services::report::take_pending_crash() {
+                let disp = format!(
+                    "{}x{} @ DPI {}",
+                    self.monitor.rect.right - self.monitor.rect.left,
+                    self.monitor.rect.bottom - self.monitor.rect.top,
+                    self.monitor.dpi
+                );
+                services::report::open_dialog("crash", Some(crash), String::new(), disp);
             }
         }
         if dragdrop::is_elevated() {
@@ -1660,6 +1791,11 @@ impl App {
                         self.input.mouse = None;
                         self.cancel_hover();
                         self.pointer_left();
+                        if !self.expanded && self.mode == Mode::Notice {
+                            if let Some(n) = self.st.notice.as_mut().filter(|n| n.until.is_finite()) {
+                                n.until = n.until.max(clock::mono() + 1.2);
+                            }
+                        }
                         self.request_frame();
                     }
                     return Some(LRESULT(0));
@@ -1698,6 +1834,11 @@ impl App {
                 self.input.mouse = None;
                 self.cancel_hover();
                 self.pointer_left();
+                if !self.expanded && self.mode == Mode::Notice {
+                    if let Some(n) = self.st.notice.as_mut().filter(|n| n.until.is_finite()) {
+                        n.until = n.until.max(clock::mono() + 1.2);
+                    }
+                }
                 self.request_frame();
                 Some(LRESULT(0))
             }
@@ -1825,6 +1966,11 @@ impl App {
             WM_RBUTTONUP => {
                 let p = self.mouse_dip(lp);
                 if self.over_shadow(p) {
+                    return Some(LRESULT(0));
+                }
+                if !self.expanded && self.mode == Mode::Notice && self.st.notice.is_some() {
+                    self.st.notice = None;
+                    self.request_frame();
                     return Some(LRESULT(0));
                 }
                 match self.hit_at(p) {
@@ -2126,6 +2272,7 @@ impl App {
                 self.tell_sysmon_rest();
                 self.sync_widget_net_timer();
                 self.sync_widget_sec_timer();
+                self.sync_widget_anim_timer();
                 self.sync_eye_gaze();
                 self.set_stocks_watch();
                 self.set_usage_watch();
@@ -2143,6 +2290,7 @@ impl App {
                 self.tell_sysmon_rest();
                 self.sync_widget_net_timer();
                 self.sync_widget_sec_timer();
+                self.sync_widget_anim_timer();
                 self.sync_eye_gaze();
                 self.set_stocks_watch();
                 self.set_usage_watch();
@@ -3046,10 +3194,43 @@ impl App {
         let needed = !self.in_selftest && self.dock.is_some();
         if needed && self.dock_win_key_hook.is_none() {
             WIN_KEY_HELPER.store(self.helper.0 as isize, std::sync::atomic::Ordering::Relaxed);
-            let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(dock_ll_key_proc), None, 0) };
-            match hook {
-                Ok(h) => self.dock_win_key_hook = Some(h),
-                Err(e) => crate::pwarn!("dock win-key hook failed: {e}"),
+            let (tx, rx) = std::sync::mpsc::sync_channel::<std::result::Result<u32, windows::core::Error>>(1);
+            let spawned = std::thread::Builder::new()
+                .name("halo-win-key".into())
+                .stack_size(64 * 1024)
+                .spawn(move || unsafe {
+                    use windows::Win32::System::Threading::GetCurrentThreadId;
+                    let mut msg = MSG::default();
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                    match SetWindowsHookExW(WH_KEYBOARD_LL, Some(dock_ll_key_proc), None, 0) {
+                        Ok(hook) => {
+                            let _ = tx.send(Ok(GetCurrentThreadId()));
+                            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                                let _ = TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                            let _ = UnhookWindowsHookEx(hook);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                        }
+                    }
+                });
+            match spawned {
+                Ok(thread) => match rx.recv() {
+                    Ok(Ok(tid)) => {
+                        self.dock_win_key_hook = Some(DockWinKeyHook { tid, thread: Some(thread) });
+                    }
+                    Ok(Err(e)) => {
+                        crate::pwarn!("dock win-key hook failed: {e}");
+                        let _ = thread.join();
+                    }
+                    Err(e) => {
+                        crate::pwarn!("dock win-key hook channel failed: {e}");
+                        let _ = thread.join();
+                    }
+                },
+                Err(e) => crate::pwarn!("dock win-key hook thread failed: {e}"),
             }
         } else if !needed {
             self.unhook_dock_win_key();
@@ -3057,13 +3238,10 @@ impl App {
     }
 
     fn unhook_dock_win_key(&mut self) {
-        WIN_KEY_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
-        WIN_KEY_COMBO.store(false, std::sync::atomic::Ordering::Relaxed);
-        if let Some(h) = self.dock_win_key_hook.take() {
-            unsafe {
-                let _ = UnhookWindowsHookEx(h);
-            }
-        }
+        WIN_KEY_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+        WIN_KEY_COMBO.store(false, std::sync::atomic::Ordering::SeqCst);
+        WIN_KEY_PASSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.dock_win_key_hook.take();
     }
 
     fn toggle_dock_launchpad(&mut self) {
@@ -3174,13 +3352,7 @@ impl App {
             || self.dock_launchpad.as_ref().is_some_and(|lp| lp.needs_frame())
             || self.dock_preview.as_ref().is_some_and(|p| p.needs_frame())
             || self.screenshot_popup.as_ref().is_some_and(|sp| sp.needs_frame())
-            || self.dock_widgets.as_ref().is_some_and(|w| {
-                w.needs_frame()
-                    || (!self.locked
-                        && !self.display_off
-                        && !self.st.power.saver
-                        && (w.has_live_lyrics() || (!self.reduce_motion && w.has_weather_widget())))
-            })
+            || self.dock_widgets.as_ref().is_some_and(|w| w.needs_frame())
             || self.dock_genie.is_some()
     }
 
@@ -3245,27 +3417,23 @@ impl App {
             }
         }
         let look = self.dock_look();
-        let live_widgets = self.dock_widgets.is_some().then(|| self.dock_widget_live_data());
-        let allow_weather_motion = !self.locked && !self.display_off && !self.st.power.saver && !self.reduce_motion;
-        let mut sync_sec = false;
-        if let Some(w) = self.dock_widgets.as_mut() {
-            if !self.locked && !self.display_off {
-                let mut changed = w.check_periodic_tick();
-                changed |= w.tick_weather_anim(allow_weather_motion);
-                if let Some(live) = live_widgets {
-                    let was_sec = w.has_second_tick_widget();
-                    if w.set_live_data(live) {
-                        changed = true;
-                        sync_sec = was_sec != w.has_second_tick_widget();
-                    }
-                }
-                if changed || w.needs_frame() {
-                    w.paint(&self.monitor, look);
-                }
+        let need_widgets_paint = self.dock_widgets.as_mut().is_some_and(|w| {
+            !self.locked && !self.display_off && (w.needs_frame() || w.check_periodic_tick())
+        });
+        let mut sync_timers = false;
+        if need_widgets_paint {
+            let live_widgets = self.dock_widget_live_data();
+            if let Some(w) = self.dock_widgets.as_mut() {
+                let was_sec = w.has_second_tick_widget();
+                let was_lyrics = w.has_live_lyrics();
+                let _ = w.set_live_data(live_widgets);
+                sync_timers = was_sec != w.has_second_tick_widget() || was_lyrics != w.has_live_lyrics();
+                w.paint(&self.monitor, look);
             }
         }
-        if sync_sec {
+        if sync_timers {
             self.sync_widget_sec_timer();
+            self.sync_widget_anim_timer();
         }
     }
 
@@ -3304,12 +3472,23 @@ impl App {
                 self.collapse();
                 self.open_settings_window(Some(Section::Dock), deferred);
             }
-            crate::dock::DockAction::ToggleAppWindow { hwnd: target, minimized, focused, icon_rect } => {
+            crate::dock::DockAction::ToggleAppWindow { hwnd: target, minimized, focused, icon_rect, launch } => {
                 let target = unsafe {
                     let r = GetAncestor(target, GA_ROOT);
                     if r.is_invalid() { target } else { r }
                 };
-                let live_minimized = unsafe { IsIconic(target).as_bool() };
+                // Stale/destroyed HWND (e.g. app closed or hid to tray between dock refreshes):
+                // fall back to launching the app spec instead of silently doing nothing.
+                if target.is_invalid() || !unsafe { IsWindow(target).as_bool() } {
+                    self.close_dock_popovers();
+                    if let Some(spec) = launch {
+                        crate::shell::open_dock_spec(&spec);
+                    }
+                    self.request_frame();
+                    return res;
+                }
+                let live_visible = unsafe { IsWindowVisible(target).as_bool() };
+                let live_minimized = unsafe { IsIconic(target).as_bool() } || !live_visible;
                 let live_focused = if live_minimized {
                     false
                 } else {
@@ -3761,7 +3940,14 @@ impl App {
         Ok(path)
     }
 
-    fn handle_screenshot_popup_window(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    fn handle_screenshot_popup_window(
+        &mut self,
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        deferred: &mut Vec<Deferred>,
+    ) -> Option<LRESULT> {
         let (res, act) = self.screenshot_popup.as_mut()?.handle_message(hwnd, msg, wp, lp);
         match act {
             crate::screenshot_popup::ShotAction::None => {}
@@ -3779,12 +3965,18 @@ impl App {
                 self.request_frame();
             }
             crate::screenshot_popup::ShotAction::Dismiss => {
-                self.close_screenshot_popup();
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_SCREENSHOT_DISMISS);
+                }
+                deferred.push(Deferred::CloseScreenshotPopup);
             }
             crate::screenshot_popup::ShotAction::Save => match self.save_screenshot_popup() {
                 Ok(path) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.close_screenshot_popup();
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_SCREENSHOT_DISMISS);
+                    }
+                    deferred.push(Deferred::CloseScreenshotPopup);
                     self.st.notify(Icon::Camera, palette::GREEN, "Screenshot saved", name, 3.0, None);
                     self.request_frame();
                 }
@@ -3795,7 +3987,10 @@ impl App {
                     let path_str = path.to_string_lossy().into_owned();
                     let n = self.st.store.shelf.add_paths(&[path_str], self.st.unix);
                     self.save_now();
-                    self.close_screenshot_popup();
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_SCREENSHOT_DISMISS);
+                    }
+                    deferred.push(Deferred::CloseScreenshotPopup);
                     self.st.notify(
                         Icon::Camera,
                         palette::BLUE,
@@ -3811,7 +4006,10 @@ impl App {
             crate::screenshot_popup::ShotAction::Open => match self.save_screenshot_popup() {
                 Ok(path) => {
                     let path_str = path.to_string_lossy().into_owned();
-                    self.close_screenshot_popup();
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_SCREENSHOT_DISMISS);
+                    }
+                    deferred.push(Deferred::CloseScreenshotPopup);
                     crate::shell::open(&path_str);
                 }
                 Err(e) => pwarn!("screenshot open failed: {e}"),
@@ -4186,6 +4384,73 @@ impl App {
             }
         }
 
+        let mut gcal_event_days = 0u32;
+        let mut gcal_events = Vec::new();
+        let now_local = crate::clock::local_now();
+        let today = (now_local.year, now_local.month, now_local.day);
+        let now_unix = self.st.unix;
+        let use_24h = self.st.settings.use_24h;
+        if let Some((cal, _)) = self.st.gcal.data.last.as_ref() {
+            for ev in &cal.events {
+                if ev.start_day.0 == now_local.year && ev.start_day.1 == now_local.month && ev.start_day.2 < 32 {
+                    gcal_event_days |= 1u32 << ev.start_day.2;
+                }
+                if ev.end_day.0 == now_local.year && ev.end_day.1 == now_local.month {
+                    let s_day = if ev.start_day.0 == now_local.year && ev.start_day.1 == now_local.month {
+                        ev.start_day.2
+                    } else {
+                        1
+                    };
+                    for d in s_day..=ev.end_day.2.min(31) {
+                        gcal_event_days |= 1u32 << d;
+                    }
+                }
+                if gcal_events.len() < 3 && !ev.is_past(now_unix, today) {
+                    let live = ev.is_ongoing(now_unix);
+                    let day_prefix = if ev.occurs_on(today.0, today.1, today.2) {
+                        "Today".to_string()
+                    } else {
+                        const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+                        let m = MON[ev.start_day.1.saturating_sub(1).min(11) as usize];
+                        format!("{m} {}", ev.start_day.2)
+                    };
+                    let fmt_hm = |(h, m): (u8, u8)| -> String {
+                        if use_24h {
+                            format!("{h:02}:{m:02}")
+                        } else {
+                            let (h12, ap) = match h {
+                                0 => (12, "AM"),
+                                1..=11 => (h, "AM"),
+                                12 => (12, "PM"),
+                                _ => (h - 12, "PM"),
+                            };
+                            format!("{h12}:{m:02} {ap}")
+                        }
+                    };
+                    let time_label = if ev.all_day {
+                        format!("{day_prefix} · All day")
+                    } else if live {
+                        match (ev.start_hm, ev.end_hm) {
+                            (Some(s), Some(e)) => format!("Now · {}–{}", fmt_hm(s), fmt_hm(e)),
+                            (Some(s), None) => format!("Now · {}", fmt_hm(s)),
+                            _ => "Now".into(),
+                        }
+                    } else {
+                        match ev.start_hm {
+                            Some(s) => format!("{day_prefix} · {}", fmt_hm(s)),
+                            None => day_prefix,
+                        }
+                    };
+                    gcal_events.push(crate::dock_widgets::WidgetCalendarEvent {
+                        summary: ev.summary.clone(),
+                        time_label,
+                        live,
+                        url: ev.html_link.clone(),
+                    });
+                }
+            }
+        }
+
         crate::dock_widgets::WidgetLiveData {
             fps,
             game_name,
@@ -4220,6 +4485,11 @@ impl App {
             net_down_kbps: 0.0,
             net_up_kbps: 0.0,
             bt_batteries,
+            gcal_connected: self.st.gcal.connected,
+            gcal_connecting: self.st.gcal.connecting,
+            gcal_loading: self.st.gcal.data.asking,
+            gcal_event_days,
+            gcal_events,
         }
     }
 
@@ -4275,8 +4545,12 @@ impl App {
         }
         self.sync_widget_net_timer();
         self.sync_widget_sec_timer();
+        self.sync_widget_anim_timer();
         if self.dock_widgets_need_weather() {
             self.ensure_weather(true);
+        }
+        if self.dock_widgets_need_gcal() {
+            self.ensure_gcal(false);
         }
         self.refresh_bt_batteries();
     }
@@ -4333,6 +4607,26 @@ impl App {
                 let _ = SetTimer(self.hwnd, TIMER_WIDGET_SEC, 1_000, None);
             } else {
                 let _ = KillTimer(self.hwnd, TIMER_WIDGET_SEC);
+            }
+        }
+    }
+
+    /// Starts/stops `TIMER_WIDGET_ANIM` (80 ms, ~12.5 FPS) for weather icon motion or
+    /// playing live lyrics, so the main VSYNC loop sleeps at 0% CPU between ticks.
+    fn sync_widget_anim_timer(&self) {
+        let allow_weather = !self.reduce_motion;
+        let want = !self.locked
+            && !self.display_off
+            && !self.st.power.saver
+            && self.dock_widgets.as_ref().is_some_and(|w| {
+                w.has_live_lyrics() || (allow_weather && w.has_weather_widget())
+            });
+        unsafe {
+            if want {
+                // 80 ms (~12.5 FPS): smooth weather/lyric motion without keeping VSYNC awake.
+                let _ = SetTimer(self.hwnd, TIMER_WIDGET_ANIM, 80, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_WIDGET_ANIM);
             }
         }
     }
@@ -4397,6 +4691,32 @@ impl App {
                     }
                     self.sync_widget_sec_timer();
                     self.request_frame();
+                }
+                crate::dock_widgets::WidgetsAction::GcalConnect => {
+                    self.gcal_connect();
+                }
+                crate::dock_widgets::WidgetsAction::OpenCalendar => {
+                    let anchor = self
+                        .dock
+                        .as_ref()
+                        .map(|d| d.tray_flyout_icon_screen_rect(crate::dock::CcView::Calendar))
+                        .unwrap_or_else(|| Rect::new(self.monitor.work.right as f32 - 360.0, self.monitor.work.bottom as f32 - 24.0, 32.0, 20.0));
+                    if let Some(f) = self.dock_flyout.as_mut() {
+                        if f.view == crate::dock::CcView::Calendar {
+                            self.close_dock_flyout();
+                        } else {
+                            f.set_view(crate::dock::CcView::Calendar);
+                            self.request_frame();
+                        }
+                    } else {
+                        self.open_dock_control_center(anchor, crate::dock::CcView::Calendar);
+                    }
+                }
+                crate::dock_widgets::WidgetsAction::Redraw => {
+                    self.request_frame();
+                }
+                crate::dock_widgets::WidgetsAction::OpenUrl(url) => {
+                    crate::shell::open(&url);
                 }
             }
         }
@@ -4764,6 +5084,9 @@ impl App {
                         self.request_frame();
                     }
                     self.refresh_bt_batteries();
+                    if self.dock_widgets_need_gcal() {
+                        self.ensure_gcal(false);
+                    }
                 }
                 // Settings › Halo Pro counts a trial down: a new minute, a new
                 // line, on the minute the island already keeps.
@@ -4778,6 +5101,7 @@ impl App {
                         s.run_job(job);
                     }
                 }
+                self.maybe_trim_working_set();
             }
             TIMER_TRAY => {
                 unsafe {
@@ -4795,7 +5119,7 @@ impl App {
                     if let Some(w) = self.dock_widgets.as_mut() {
                         if w.has_network_widget() {
                             w.sample_network();
-                            w.mark_dirty();
+                            w.mark_dirty_matching(|k| k == "network");
                             self.request_frame();
                         } else {
                             self.sync_widget_net_timer();
@@ -4811,8 +5135,7 @@ impl App {
             TIMER_WIDGET_SEC => {
                 if !self.locked && !self.display_off && !self.st.power.saver {
                     if let Some(w) = self.dock_widgets.as_mut() {
-                        if w.has_second_tick_widget() {
-                            w.mark_dirty();
+                        if w.mark_second_tick_dirty() {
                             self.request_frame();
                         } else {
                             self.sync_widget_sec_timer();
@@ -4822,6 +5145,23 @@ impl App {
                     }
                 } else {
                     self.sync_widget_sec_timer();
+                }
+                return;
+            }
+            TIMER_WIDGET_ANIM => {
+                if !self.locked && !self.display_off && !self.st.power.saver {
+                    let allow_weather = !self.reduce_motion;
+                    if let Some(w) = self.dock_widgets.as_mut() {
+                        if w.mark_anim_dirty(allow_weather) {
+                            self.request_frame();
+                        } else {
+                            self.sync_widget_anim_timer();
+                        }
+                    } else {
+                        self.sync_widget_anim_timer();
+                    }
+                } else {
+                    self.sync_widget_anim_timer();
                 }
                 return;
             }
@@ -5334,7 +5674,15 @@ impl App {
                 self.expand();
             }
             CheckForUpdates => self.check_for_updates(),
-            Feedback => shell::open(&crate::version::feedback_url(&self.st.settings, self.st.app_light)),
+            Feedback => {
+                let disp = format!(
+                    "{}x{} @ DPI {}",
+                    self.monitor.rect.right - self.monitor.rect.left,
+                    self.monitor.rect.bottom - self.monitor.rect.top,
+                    self.monitor.dpi
+                );
+                services::report::open_dialog("bug", None, String::new(), disp);
+            }
             Quit => {
                 self.quit(0);
                 return;
@@ -5633,6 +5981,7 @@ impl App {
                 // Switching to another app closes transient dock popovers unless a tray icon's context menu is active.
                 if !self.is_our_foreground_window()
                     && !self.dock_flyout.as_ref().is_some_and(|f| f.suppress_foreground_close())
+                    && !self.dock_launchpad.as_ref().is_some_and(|lp| lp.in_reveal_grace())
                 {
                     self.close_dock_popovers();
                 }
@@ -5850,6 +6199,22 @@ impl App {
                 self.st.game.access = a;
                 self.sync_game();
             }
+            AppEvent::PawnIoInstalled(res) => match res {
+                Ok(true) => {
+                    pinfo!("pawnio: installed (reboot required)");
+                    self.st.game.pawnio = crate::state::PawnIoStatus::RebootNeeded;
+                    self.st.toast("Restart PC to finish CPU sensor setup");
+                }
+                Ok(false) => {
+                    pinfo!("pawnio: installed and ready");
+                    self.st.game.pawnio = crate::state::PawnIoStatus::Idle;
+                    self.st.toast("CPU temp sensor installed");
+                }
+                Err(e) => {
+                    pwarn!("pawnio: install failed ({e})");
+                    self.st.game.pawnio = crate::state::PawnIoStatus::Failed(e);
+                }
+            },
             AppEvent::AppleMusic(status) => self.on_apple_music(status),
             AppEvent::Phone(e) => self.on_phone(e),
             AppEvent::Beam(e) => self.on_beam(e),
@@ -5942,6 +6307,7 @@ impl App {
             AppEvent::Cities { file, got } => pages::prayer::cities_came(&mut self.st, file, got),
             ev @ (AppEvent::Weather(_) | AppEvent::WeatherPlace(_)) => self.on_weather(ev),
             AppEvent::News(got) => self.on_news(got),
+            AppEvent::Gcal(ev) => self.on_gcal(ev),
             AppEvent::License(r) => self.on_license(r),
             AppEvent::LicenseStanding { seat, standing } => {
                 if let Some(active_device) = services::license::on_standing(&mut self.st, seat, standing, &mut self.license_look) {
@@ -6097,7 +6463,43 @@ impl App {
         }
     }
 
+    fn report_display(&self) -> String {
+        format!(
+            "{}x{} @ DPI {}",
+            self.monitor.rect.right - self.monitor.rect.left,
+            self.monitor.rect.bottom - self.monitor.rect.top,
+            self.monitor.dpi
+        )
+    }
+
+    fn maybe_trim_working_set(&mut self) {
+        if self.expanded || self.dock_expanded || self.settings_win.is_some() {
+            return;
+        }
+        const TRIM_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+        if self.last_ws_trim.is_some_and(|t| t.elapsed() < TRIM_COOLDOWN) {
+            return;
+        }
+        self.last_ws_trim = Some(std::time::Instant::now());
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+        if !self.in_selftest && self.selftest.is_none() {
+            if let Some(mb) = services::report::process_working_set_mb() {
+                if mb >= 250 {
+                    services::report::report_anomaly(
+                        "MEM_SPIKE",
+                        &format!("working set {mb} MB after trim"),
+                        self.report_display(),
+                    );
+                }
+            }
+        }
+    }
+
     fn collapse(&mut self) {
+        let was_open = self.expanded || self.dock_expanded;
         self.dock_expanded = false;
         if self.expanded {
             self.expanded = false;
@@ -6133,6 +6535,9 @@ impl App {
             }
         }
         self.request_frame();
+        if was_open {
+            self.maybe_trim_working_set();
+        }
     }
 
     /// Nothing holds the open island: no pointer on it, no pin, typing,
@@ -7017,7 +7422,7 @@ impl App {
         // The pop-up's time is up: the next waiting one comes on.
         self.st.hud_tick();
         if let Some(n) = &self.st.notice {
-            if !self.expanded && now >= n.until {
+            if !self.expanded && !(self.hovering && self.mode == Mode::Notice) && now >= n.until {
                 self.st.notice = None;
             }
         }
@@ -7213,7 +7618,7 @@ impl App {
             self.paint_dock_genie_if_needed(dt);
         }
         self.set_sysmon(
-            self.mode == Mode::Expanded(PageKind::System)
+            matches!(self.mode, Mode::Expanded(PageKind::System | PageKind::Games))
                 || (self.mode == Mode::Expanded(PageKind::Widgets) && matches!(self.st.ui.widget_card, 3 | 4)),
         );
         self.set_stocks_watch();
@@ -7531,6 +7936,22 @@ impl App {
             let lines = std::mem::take(&mut self.log_queue);
             std::thread::spawn(move || lines.iter().for_each(|l| crate::plog::write("INFO", l)));
         }
+        if !self.in_selftest && self.selftest.is_none() && !self.locked && !self.display_off && !resumed {
+            let frame_ms = (clock::mono() - rendered_at) * 1000.0;
+            if frame_ms >= 1000.0 {
+                let t = clock::mono();
+                let count = if t - self.stall_hits.0 <= 60.0 { self.stall_hits.1.saturating_add(1) } else { 1 };
+                self.stall_hits = (t, count);
+                if count >= 2 {
+                    self.stall_hits = (0.0, 0);
+                    services::report::report_anomaly(
+                        "UI_STALL",
+                        &format!("frame blocked {:.0} ms", frame_ms),
+                        self.report_display(),
+                    );
+                }
+            }
+        }
     }
 
     /// GPU renderer: keep the window's invisible hit mask on the island.
@@ -7617,7 +8038,9 @@ impl App {
             consider(h.until);
         }
         if let Some(n) = &self.st.notice {
-            consider(n.until);
+            if !(self.hovering && self.mode == Mode::Notice) {
+                consider(n.until);
+            }
         }
         if let Some(g) = self.st.greeting {
             consider(g.started_at + g.duration);
@@ -8111,7 +8534,11 @@ impl App {
             } else {
                 crate::autostart::report(self.sink.clone(), None);
             }
-            self.set_sysmon(self.expanded && (p == PageKind::System || (p == PageKind::Widgets && matches!(self.st.ui.widget_card, 3 | 4))));
+            self.set_sysmon(
+                self.expanded
+                    && (matches!(p, PageKind::System | PageKind::Games)
+                        || (p == PageKind::Widgets && matches!(self.st.ui.widget_card, 3 | 4))),
+            );
             if self.text_focus {
                 self.blur_text();
             }
@@ -8230,6 +8657,27 @@ impl App {
                     self.st.game.access = FpsAccess::Asking;
                     services::frames::request_access(self.sink.clone(), SendHwnd::new(self.hwnd));
                 }
+                Command::InstallPawnIo => {
+                    if self.st.game.pawnio != crate::state::PawnIoStatus::Installing {
+                        let job = services::pawnio::install_job(self.sink.clone());
+                        if self.services.as_ref().is_some_and(|s| s.run_job(job)) {
+                            self.st.game.pawnio = crate::state::PawnIoStatus::Installing;
+                        } else {
+                            self.st.game.pawnio =
+                                crate::state::PawnIoStatus::Failed("Downloader unavailable".into());
+                        }
+                        self.request_frame();
+                    }
+                }
+                Command::OpenBugReport => {
+                    let disp = format!(
+                        "{}x{} @ DPI {}",
+                        self.monitor.rect.right - self.monitor.rect.left,
+                        self.monitor.rect.bottom - self.monitor.rect.top,
+                        self.monitor.dpi
+                    );
+                    services::report::open_dialog("bug", None, String::new(), disp);
+                }
                 Command::LoadAppIcon(path) => {
                     if !self.st.app_icons.contains_key(&path) {
                         self.st.app_icons.insert(path.clone(), None);
@@ -8297,6 +8745,9 @@ impl App {
                 }
                 Command::Download(c) => self.download_cmd(c),
                 Command::Notify(c) => self.notify_cmd(c),
+                Command::GcalConnect => self.gcal_connect(),
+                Command::GcalDisconnect => self.gcal_disconnect(),
+                Command::GcalRefresh => self.ensure_gcal(true),
             }
         }
         self.sync_phone_offer();
@@ -8309,6 +8760,7 @@ impl App {
     /// Windows' question comes now) or the app started with it on.
     fn start_notify(&mut self, ask: bool) {
         self.st.notify_access = NotifyAccess::Unknown;
+        services::notifications::set_hide_windows_banner(self.st.settings.notifications.hide_windows_banner);
         if self.notify.is_none() {
             self.notify = services::notifications::Listener::start(self.sink.clone(), ask);
         }
@@ -8316,6 +8768,7 @@ impl App {
 
     /// Off: stop listening (dropping the listener stops it).
     fn stop_notify(&mut self) {
+        services::notifications::set_hide_windows_banner(false);
         self.notify = None;
         self.st.notify_access = NotifyAccess::Unknown;
     }
@@ -8361,12 +8814,13 @@ impl App {
                 if changed {
                     self.st.cmd(Command::SaveSettings);
                 }
+                let quiet = self.fullscreen_hidden || services::fullscreen::in_quiet_session();
                 // Nobody would see it: Windows keeps it in its own list.
-                if !shows || self.locked || self.display_off {
+                if !shows || self.locked || self.display_off || (quiet && self.st.settings.notifications.mute_fullscreen) {
                     return;
                 }
                 if let Some(n) = pages::notifications::message_notice(&seen, &self.st.settings.notifications, self.st.accent, self.st.now) {
-                    self.st.show_or_hold(n, self.fullscreen_hidden || services::fullscreen::in_quiet_session());
+                    self.st.show_or_hold(n, quiet);
                 }
             }
         }

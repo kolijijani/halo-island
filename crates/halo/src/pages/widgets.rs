@@ -255,20 +255,51 @@ fn draw_media_card(ui: &mut Ui, st: &mut AppState, r: Rect) {
 
 // ------------------------------------------------------------ card 1: calendar (ref 808)
 
-fn draw_calendar_card(ui: &mut Ui, st: &AppState, r: Rect) {
+fn step_widget_ym(ym: (i32, u8), delta: i32) -> (i32, u8) {
+    let total = ym.0 * 12 + (ym.1.clamp(1, 12) as i32 - 1) + delta;
+    (total.div_euclid(12), (total.rem_euclid(12) + 1) as u8)
+}
+
+fn draw_calendar_card(ui: &mut Ui, st: &mut AppState, r: Rect) {
     let months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-    let loc = &st.local;
-    let m_idx = (loc.month.saturating_sub(1) as usize).min(11);
+    let loc = st.local;
+    let (view_y, view_m) = st.ui.widget_cal_month.unwrap_or((loc.year, loc.month));
+    let is_cur = (view_y, view_m) == (loc.year, loc.month);
+    let m_idx = (view_m.saturating_sub(1) as usize).min(11);
     let w_idx = (loc.weekday() as usize).min(6);
 
     // Left dark rounded box
     let left = Rect::new(r.x + 4.0, r.y + 4.0, 142.0, r.h - 8.0);
     ui.c.fill_rrect(left, 16.0, CARD_TILE);
-    ui.c.text(months[m_idx], Rect::new(left.x + 8.0, left.y + 14.0, left.w - 16.0, 22.0), &TextStyle::new(16.0).weight(Weight::Bold).center().color(CYAN_ACC));
-    ui.c.text(&format!("{}", loc.year), Rect::new(left.x + 8.0, left.y + 36.0, left.w - 16.0, 18.0), &TextStyle::caption().tabular().center().color(palette::TEXT_DIM));
-    ui.c.text(&format!("{}", loc.day), Rect::new(left.x + 6.0, left.y + 62.0, left.w - 12.0, 76.0), &TextStyle::new(62.0).weight(Weight::Bold).tabular().center().color(palette::TEXT));
-    ui.c.text(days[w_idx], Rect::new(left.x + 8.0, left.bottom() - 34.0, left.w - 16.0, 20.0), &TextStyle::body().weight(Weight::Semibold).center().color(palette::TEXT_DIM));
+    ui.c.text(months[m_idx], Rect::new(left.x + 8.0, left.y + 12.0, left.w - 16.0, 22.0), &TextStyle::new(16.0).weight(Weight::Bold).center().color(CYAN_ACC));
+    ui.c.text(&format!("{view_y}"), Rect::new(left.x + 8.0, left.y + 34.0, left.w - 16.0, 18.0), &TextStyle::caption().tabular().center().color(palette::TEXT_DIM));
+    if is_cur {
+        ui.c.text(&format!("{}", loc.day), Rect::new(left.x + 6.0, left.y + 52.0, left.w - 12.0, 72.0), &TextStyle::new(58.0).weight(Weight::Bold).tabular().center().color(palette::TEXT));
+        ui.c.text(days[w_idx], Rect::new(left.x + 8.0, left.bottom() - 56.0, left.w - 16.0, 18.0), &TextStyle::body().weight(Weight::Semibold).center().color(palette::TEXT_DIM));
+    } else {
+        let reset_r = Rect::new(left.x + 28.0, left.y + 72.0, left.w - 56.0, 26.0);
+        let rb = ui.button(wid("widgets.cal.reset"), reset_r);
+        ui.c.fill_rrect(reset_r, 8.0, if rb.hovered { CYAN_ACC.with_alpha(0.28) } else { CYAN_ACC.with_alpha(0.16) });
+        ui.c.text("Today", reset_r, &TextStyle::body().weight(Weight::Semibold).center().color(CYAN_ACC));
+        if rb.clicked {
+            st.ui.widget_cal_month = None;
+        }
+    }
+
+    // Month prev / next buttons at bottom of left box
+    let btn_y = left.bottom() - 30.0;
+    let prev_r = Rect::new(left.x + 14.0, btn_y, 52.0, 22.0);
+    let next_r = Rect::new(left.right() - 66.0, btn_y, 52.0, 22.0);
+    for (id, rect, glyph, delta) in [("widgets.cal.prev", prev_r, "‹", -1), ("widgets.cal.next", next_r, "›", 1)] {
+        let b = ui.button(wid(id), rect);
+        ui.c.fill_rrect(rect, 7.0, if b.hovered { Color::white(0.14) } else { Color::white(0.06) });
+        ui.c.text(glyph, Rect::new(rect.x, rect.y - 1.0, rect.w, rect.h), &TextStyle::body().weight(Weight::Bold).center().color(palette::TEXT));
+        if b.clicked {
+            let nxt = step_widget_ym((view_y, view_m), delta);
+            st.ui.widget_cal_month = if nxt == (loc.year, loc.month) { None } else { Some(nxt) };
+        }
+    }
 
     // Right 7-column month grid
     let gx = left.right() + 20.0;
@@ -280,15 +311,15 @@ fn draw_calendar_card(ui: &mut Ui, st: &AppState, r: Rect) {
     }
     ui.c.fill_rect(Rect::new(gx + 4.0, r.y + 31.0, gw - 8.0, 1.0), Color::white(0.08));
 
-    let first_wd = weekday_from_days(days_from_civil(loc.year, loc.month, 1)) as usize;
-    let next_m = if loc.month == 12 { (loc.year + 1, 1) } else { (loc.year, loc.month + 1) };
-    let dim = (days_from_civil(next_m.0, next_m.1, 1) - days_from_civil(loc.year, loc.month, 1)).clamp(28, 31) as usize;
+    let first_wd = weekday_from_days(days_from_civil(view_y, view_m, 1)) as usize;
+    let next_m = if view_m == 12 { (view_y + 1, 1) } else { (view_y, view_m + 1) };
+    let dim = (days_from_civil(next_m.0, next_m.1, 1) - days_from_civil(view_y, view_m, 1)).clamp(28, 31) as usize;
     let row_h = (r.h - 40.0) / 6.0;
     for d in 1..=dim {
         let cell = first_wd + (d - 1);
         let (col, row) = (cell % 7, cell / 7);
         let cr = Rect::new(gx + col as f32 * col_w, r.y + 36.0 + row as f32 * row_h, col_w, row_h);
-        let today = d as u8 == loc.day;
+        let today = is_cur && d as u8 == loc.day;
         let weekend = col == 0 || col == 6;
         if today {
             ui.c.fill_circle(cr.center(), 13.5, CYAN_ACC);

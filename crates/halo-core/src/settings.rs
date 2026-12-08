@@ -429,6 +429,9 @@ pub struct Settings {
     /// Halo Pro: settings and the store copied to a folder a sync app
     /// carries between PCs (OneDrive), and read from it at start when newer.
     pub cloud_sync: bool,
+    /// Google Calendar (read-only OAuth2) non-secret state (account label, optional client ID).
+    #[serde(default)]
+    pub gcal: crate::gcal::GcalSettings,
     /// Optional custom folder path watched lazily when the Shelf page opens.
     /// Empty uses the default `Downloads\Halo Island` folder.
     #[serde(default)]
@@ -658,6 +661,7 @@ impl Default for Settings {
             weather_city: None,
             custom_look: None,
             cloud_sync: false,
+            gcal: crate::gcal::GcalSettings::default(),
             shelf_folder: String::new(),
         }
     }

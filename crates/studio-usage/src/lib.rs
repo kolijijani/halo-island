@@ -925,7 +925,7 @@ fn unix_s(x: f64) -> i64 {
 
 /// Sorts a short list (a few windows, a month of days) so that `after(a, b)`
 /// holds for no two neighbours, keeping equal ones in their order. The
-/// standard stable sort adds about 6 KB to halo.exe for each type it sorts;
+/// standard stable sort adds about 6 KB to halo-island.exe for each type it sorts;
 /// these lists hold a few dozen at most, where moving each one back into
 /// place is just as quick.
 pub fn sort_small_by<T>(v: &mut [T], after: impl Fn(&T, &T) -> bool) {

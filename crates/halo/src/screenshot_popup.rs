@@ -230,6 +230,9 @@ pub struct ScreenshotPopup {
 
 impl Drop for ScreenshotPopup {
     fn drop(&mut self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
         let visual = self.gfx.as_ref().and_then(|g| g.visual_hwnd());
         self.gfx = None;
         unsafe {

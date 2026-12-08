@@ -3,7 +3,7 @@
 Prayer times is off by default. Switching it on in the Add-ons tab (the "+"
 at the end of the tab row) downloads these files; switching it off deletes
 them. The code that works out the times (`crates/halo-core/src/prayer/`) is
-part of halo.exe and stays asleep until the add-on is on.
+part of halo-island.exe and stays asleep until the add-on is on.
 
 The files are published, byte for byte, on the pre-release
 [`addon-sholat-3`](https://github.com/kolijijani/halo-island/releases/tag/addon-sholat-3).

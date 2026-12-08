@@ -14,6 +14,7 @@
 use halo_core::geom::{Color, Rect};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
 use windows::core::{s, w, Interface, Result, HRESULT, PCSTR};
 use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -126,18 +127,31 @@ type D3DCompileFn = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> HRESULT;
 
-/// Compile `entry` of the glass shader for `target` with System32's compiler.
-unsafe fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
-    compile_hlsl(SHADER, entry, target)
+/// Compiled glass shader bytecode cached once per process so transient popups
+/// never reload `d3dcompiler_47.dll` or recompile HLSL on every open.
+fn glass_shaders() -> Result<&'static (Vec<u8>, Vec<u8>)> {
+    static CACHE: OnceLock<Option<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| unsafe {
+            let vs = compile_hlsl(SHADER, s!("vs_main"), s!("vs_4_0")).ok()?;
+            let ps = compile_hlsl(SHADER, s!("ps_main"), s!("ps_4_0")).ok()?;
+            Some((vs, ps))
+        })
+        .as_ref()
+        .ok_or_else(|| E_FAIL.into())
 }
 
 /// Compile `entry` of `src` for `target` with System32's compiler (the dock genie's shader too).
 pub(crate) unsafe fn compile_hlsl(src: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
-    let lib = LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
-    let Some(f) = GetProcAddress(lib, s!("D3DCompile")) else {
+    static PROC: OnceLock<Option<usize>> = OnceLock::new();
+    let ptr = *PROC.get_or_init(|| {
+        let lib = LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        GetProcAddress(lib, s!("D3DCompile")).map(|f| f as usize)
+    });
+    let Some(ptr) = ptr else {
         return Err(E_NOTIMPL.into());
     };
-    let f: D3DCompileFn = std::mem::transmute(f);
+    let f: D3DCompileFn = std::mem::transmute(ptr);
     // D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3
     let flags = (1 << 11) | (1 << 15);
     let (mut code, mut errors) = (std::ptr::null_mut(), std::ptr::null_mut());
@@ -255,12 +269,11 @@ impl GlassPass {
         if d3d.GetFeatureLevel().0 < D3D_FEATURE_LEVEL_10_0.0 {
             return Err(E_NOTIMPL.into());
         }
-        let vs_code = compile(s!("vs_main"), s!("vs_4_0"))?;
-        let ps_code = compile(s!("ps_main"), s!("ps_4_0"))?;
+        let (vs_code, ps_code) = glass_shaders()?;
         let mut vs = None;
-        d3d.CreateVertexShader(&vs_code, None, Some(&mut vs))?;
+        d3d.CreateVertexShader(vs_code, None, Some(&mut vs))?;
         let mut ps = None;
-        d3d.CreatePixelShader(&ps_code, None, Some(&mut ps))?;
+        d3d.CreatePixelShader(ps_code, None, Some(&mut ps))?;
         let desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<Consts>() as u32,
             Usage: D3D11_USAGE_DEFAULT,
@@ -416,6 +429,10 @@ impl GlassPass {
         ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
         ctx.Draw(3, 0);
         ctx.PSSetShaderResources(0, Some(&[None, None, None]));
+        ctx.PSSetSamplers(0, Some(&[None]));
+        ctx.PSSetConstantBuffers(0, Some(&[None]));
+        ctx.VSSetShader(None, None);
+        ctx.PSSetShader(None, None);
         ctx.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
         let _ = d3d;
         Ok(())

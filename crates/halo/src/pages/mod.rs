@@ -248,11 +248,9 @@ impl PageKind {
         self != PageKind::Settings
     }
 
-    /// The island's own pages, which Settings can take off the row, and
-    /// Notifications, which goes off with its tab (it's offered only where
-    /// the copy can read notifications). The add-ons' pages come and go
-    /// with their switches, AI's with Studio Pro.
-    pub const HIDEABLE: [PageKind; 6] = [PageKind::Media, PageKind::Today, PageKind::Shelf, PageKind::Tasks, PageKind::Focus, PageKind::Notifications];
+    /// The island's own pages, which Settings can take off the row.
+    /// Notifications lives in Advanced Settings › Notifications rather than as an island tab.
+    pub const HIDEABLE: [PageKind; 5] = [PageKind::Media, PageKind::Today, PageKind::Shelf, PageKind::Tasks, PageKind::Focus];
 
     pub fn hideable(self) -> bool {
         Self::HIDEABLE.contains(&self)
@@ -271,16 +269,9 @@ pub fn tabs(st: &AppState) -> Vec<PageKind> {
 }
 
 /// The tabs Settings can switch off in this copy (its tabs row, and Tabs in
-/// the Settings window): the island's own pages, and Notifications, the
-/// last of [`PageKind::HIDEABLE`], only where the copy can read them
-/// (`AppState::notify_can`).
-pub fn hideable_tabs(st: &AppState) -> &'static [PageKind] {
-    let all = &PageKind::HIDEABLE;
-    if st.notify_can {
-        all
-    } else {
-        &all[..all.len() - 1]
-    }
+/// the Settings window): the island's own pages.
+pub fn hideable_tabs(_st: &AppState) -> &'static [PageKind] {
+    &PageKind::HIDEABLE
 }
 
 /// Where the island goes when its page leaves the row (an add-on switched
@@ -306,7 +297,7 @@ fn row(st: &AppState, open: Option<PageKind>) -> Vec<PageKind> {
             PageKind::Widgets => st.widgets_on(),
             PageKind::Downloads => st.downloader_on(),
             PageKind::Record => st.record_on(),
-            PageKind::Notifications => st.notifications_on(),
+            PageKind::Notifications => false,
             p if p.hideable() => !st.tab_hidden(p) || open == Some(p),
             p => p.tabbed(),
         })
@@ -1728,18 +1719,13 @@ mod tests {
 
     #[test]
     fn notifications_is_on_wherever_the_copy_can_read_them_until_switched_off() {
-        // The download can't read other apps' notifications: no tab, nothing listens.
+        // Notifications lives in Advanced Settings, never in the Island tab bar.
         let mut st = state();
         assert!(!st.notifications_on() && !tabs(&st).contains(&PageKind::Notifications));
-        assert_eq!(hideable_tabs(&st), &PageKind::HIDEABLE[..5], "Settings doesn't offer it");
-        // The Store copy: on for everyone, without an add-on to switch on.
+        assert_eq!(hideable_tabs(&st), &PageKind::HIDEABLE);
         st.notify_can = true;
-        assert!(st.notifications_on() && tabs(&st).contains(&PageKind::Notifications));
-        assert_eq!(hideable_tabs(&st).last(), Some(&PageKind::Notifications));
-        // Its chip in Settings' tabs row switches it off, tab and all, even
-        // while its page is open.
+        assert!(st.notifications_on() && !tabs(&st).contains(&PageKind::Notifications));
         st.settings.hidden_tabs = vec!["notifications".into()];
-        st.page = PageKind::Notifications;
         assert!(!st.notifications_on() && !tabs(&st).contains(&PageKind::Notifications));
         assert_eq!(first_tab(&st), PageKind::Media);
     }

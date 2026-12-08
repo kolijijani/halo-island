@@ -50,7 +50,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, 
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-/// The one-time OK's command line: `halo.exe --allow-fps <account SID>`.
+/// The one-time OK's command line: `halo-island.exe --allow-fps <account SID>`.
 pub const ALLOW_ARG: &str = "--allow-fps";
 
 const DXGI: GUID = GUID::from_u128(0xCA11C036_0102_4A2D_A6AD_F03CFED5D3C9);
@@ -375,7 +375,7 @@ pub fn check_async(sink: EventSink) {
     let _ = std::thread::Builder::new().name("halo-fps-check".into()).spawn(move || sink.send(AppEvent::FpsAccess(check())));
 }
 
-/// The one-time OK: Windows' admin prompt for `halo.exe --allow-fps <SID>`,
+/// The one-time OK: Windows' admin prompt for `halo-island.exe --allow-fps <SID>`,
 /// then the answer as `AppEvent::FpsAccess` (SignOut once the account is in
 /// the group, NeedsOk when the prompt was declined). `owner` is the island,
 /// in front for the prompt (Windows shows a background app's prompt only as
@@ -521,7 +521,7 @@ fn account_in_group() -> bool {
     found
 }
 
-/// `halo.exe --allow-fps <SID>`, elevated: adds that account to
+/// `halo-island.exe --allow-fps <SID>`, elevated: adds that account to
 /// Performance Log Users. Exit code 0 when it's in the group (already
 /// being there counts), else Windows' error.
 pub fn allow_main(sid: &str) -> i32 {

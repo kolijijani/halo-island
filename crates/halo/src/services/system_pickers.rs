@@ -792,7 +792,7 @@ fn friendly_process_audio_name(pid: u32, display_name: &str) -> String {
                         "discord" => "Discord".into(),
                         "vlc" => "VLC Media Player".into(),
                         "code" => "VS Code".into(),
-                        "halo" => "Halo Island".into(),
+                        "halo" | "halo-island" => "Halo Island".into(),
                         _ => {
                             let mut chars = stem.chars();
                             match chars.next() {

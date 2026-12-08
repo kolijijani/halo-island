@@ -3,8 +3,8 @@
 Run the self-test at 200 % in one theme, then cut its pictures into
 site/assets/shots/<theme>/ (island only, real alpha, lossless WebP):
 
-    HALO_SELFTEST_DPI=192 tools/run-selftest-wine.sh target/.../halo.exe out-classic
-    HALO_SELFTEST_DPI=192 HALO_SELFTEST_THEME=halo tools/run-selftest-wine.sh target/.../halo.exe out-halo
+    HALO_SELFTEST_DPI=192 tools/run-selftest-wine.sh target/.../halo-island.exe out-classic
+    HALO_SELFTEST_DPI=192 HALO_SELFTEST_THEME=halo tools/run-selftest-wine.sh target/.../halo-island.exe out-halo
     python3 tools/site_shots.py out-classic classic
     python3 tools/site_shots.py out-halo halo
 
@@ -12,7 +12,7 @@ The read-along picture (the Music page with the pronunciation under Korean
 lyrics) comes from a run with the sample song in Korean. Give the language as
 a third argument and only that page is cut, as page-media-ko.webp:
 
-    HALO_SELFTEST_DPI=192 HALO_SELFTEST_LYRICS=ko tools/run-selftest-wine.sh target/.../halo.exe out-classic-ko
+    HALO_SELFTEST_DPI=192 HALO_SELFTEST_LYRICS=ko tools/run-selftest-wine.sh target/.../halo-island.exe out-classic-ko
     python3 tools/site_shots.py out-classic-ko classic ko
 
 Shoot both themes in the same minute (run them side by side) so the island's
@@ -22,7 +22,7 @@ The Pill theme has its own section on the page, so only the states it shows
 are cut (PILL_KEEP), into site/assets/shots/pill/. Pill floats below the top
 edge, so its pictures keep that gap above the island:
 
-    HALO_SELFTEST_DPI=192 HALO_SELFTEST_THEME=pill tools/run-selftest-wine.sh target/.../halo.exe out-pill
+    HALO_SELFTEST_DPI=192 HALO_SELFTEST_THEME=pill tools/run-selftest-wine.sh target/.../halo-island.exe out-pill
     python3 tools/site_shots.py out-pill pill
 
 The Diorama theme is Pill's island with a picture as its resting pill, and
@@ -34,7 +34,7 @@ HALO_SELFTEST_DIORAMA=only it takes them alone, in a few seconds. They go
 into site/assets/shots/diorama/<what>.webp with the gap above them, like
 Pill's:
 
-    HALO_SELFTEST_DPI=192 HALO_SELFTEST_THEME=diorama HALO_SELFTEST_DIORAMA=only tools/run-selftest-wine.sh target/.../halo.exe out-diorama
+    HALO_SELFTEST_DPI=192 HALO_SELFTEST_THEME=diorama HALO_SELFTEST_DIORAMA=only tools/run-selftest-wine.sh target/.../halo-island.exe out-diorama
     python3 tools/site_shots.py out-diorama diorama
 
 The rest of Diorama's island wears the resting pill's frame, cream by day
@@ -44,8 +44,8 @@ with HALO_SELFTEST_DIORAMA=night. They go into
 site/assets/shots/diorama/<state>-day.webp and <state>-night.webp, with the
 gap above them:
 
-    HALO_SELFTEST_DPI=192 HALO_SELFTEST_THEME=diorama tools/run-selftest-wine.sh target/.../halo.exe out-diorama-day
-    HALO_SELFTEST_DPI=192 HALO_SELFTEST_THEME=diorama HALO_SELFTEST_DIORAMA=night tools/run-selftest-wine.sh target/.../halo.exe out-diorama-night
+    HALO_SELFTEST_DPI=192 HALO_SELFTEST_THEME=diorama tools/run-selftest-wine.sh target/.../halo-island.exe out-diorama-day
+    HALO_SELFTEST_DPI=192 HALO_SELFTEST_THEME=diorama HALO_SELFTEST_DIORAMA=night tools/run-selftest-wine.sh target/.../halo-island.exe out-diorama-night
     python3 tools/site_shots.py out-diorama-day diorama day
     python3 tools/site_shots.py out-diorama-night diorama night
 
@@ -55,7 +55,7 @@ frame (HALO_SELFTEST_LOOP=1 writes loop-media-NNN.png), pick a frame with
 notes in the air and give its name as the third argument; it becomes
 media-activity.webp:
 
-    HALO_SELFTEST_DPI=192 HALO_SELFTEST_THEME=halo HALO_SELFTEST_LOOP=1 tools/run-selftest-wine.sh target/.../halo.exe out-halo-loop
+    HALO_SELFTEST_DPI=192 HALO_SELFTEST_THEME=halo HALO_SELFTEST_LOOP=1 tools/run-selftest-wine.sh target/.../halo-island.exe out-halo-loop
     python3 tools/site_shots.py out-halo-loop halo loop-media-006
 
 The Glass pictures come from Windows: Wine has no DirectComposition, so under
@@ -75,15 +75,15 @@ per point get pictures from a 400 % run there, cut into
 site/assets/shots/zoom/<theme>/ (ZOOM_KEEP). A 400 % island needs a bigger
 virtual screen than Wine's default:
 
-    HALO_SELFTEST_DPI=384 HALO_SELFTEST_SCREEN=4096x2400x24 tools/run-selftest-wine.sh target/.../halo.exe out-classic-4x
-    HALO_SELFTEST_DPI=384 HALO_SELFTEST_SCREEN=4096x2400x24 HALO_SELFTEST_THEME=halo tools/run-selftest-wine.sh target/.../halo.exe out-halo-4x
+    HALO_SELFTEST_DPI=384 HALO_SELFTEST_SCREEN=4096x2400x24 tools/run-selftest-wine.sh target/.../halo-island.exe out-classic-4x
+    HALO_SELFTEST_DPI=384 HALO_SELFTEST_SCREEN=4096x2400x24 HALO_SELFTEST_THEME=halo tools/run-selftest-wine.sh target/.../halo-island.exe out-halo-4x
     python3 tools/site_shots.py out-classic-4x classic zoom
     python3 tools/site_shots.py out-halo-4x halo zoom
 
 Diorama's resting pill at twice its size comes from a 400 % Diorama run the
 same way (zoom/diorama/<what>.webp):
 
-    HALO_SELFTEST_DPI=384 HALO_SELFTEST_SCREEN=4096x2400x24 HALO_SELFTEST_THEME=diorama HALO_SELFTEST_DIORAMA=only tools/run-selftest-wine.sh target/.../halo.exe out-diorama-4x
+    HALO_SELFTEST_DPI=384 HALO_SELFTEST_SCREEN=4096x2400x24 HALO_SELFTEST_THEME=diorama HALO_SELFTEST_DIORAMA=only tools/run-selftest-wine.sh target/.../halo-island.exe out-diorama-4x
     python3 tools/site_shots.py out-diorama-4x diorama zoom
 
 At 400 % the frame-time checks fail under Wine (drawing is slower); the

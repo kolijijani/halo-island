@@ -1,4 +1,4 @@
-//! `halo.exe --selftest <dir>`: drive the real app through every visual state
+//! `halo-island.exe --selftest <dir>`: drive the real app through every visual state
 //! with fake (original) data, save screenshots, verify pixel invariants and
 //! frame timings, and write `<dir>/report.json`.
 //!
@@ -410,6 +410,7 @@ fn fake_game(scene: Scene, system: &mut Monitor) -> GameState {
         rate: (allowed && in_front).then_some(FrameRate { fps: 144.2, frame_ms: 6.93, worst_ms: 9.4 }),
         history,
         access: if allowed { FpsAccess::Ready } else { FpsAccess::NeedsOk },
+        pawnio: Default::default(),
     }
 }
 
@@ -725,6 +726,7 @@ fn seed_notifications(st: &mut AppState, scene: Scene) {
             n.remember(id, name);
         }
         n.set("Microsoft.YourPhone_8wekyb3d8bbwe!App", false);
+        n.set("Microsoft.Office.OUTLOOK.EXE.15", false);
     }
 }
 
@@ -2592,7 +2594,7 @@ impl SelfTest {
                         // Halo Pro as a trial license shows it: its badge and countdown.
                         let license_was = app.st.ui.license.take();
                         if section == crate::settings_window::Section::HaloPro {
-                            let g = halo_core::license::Grant { v: 1, kid: "selftest".into(), lic: "3f9a0c2e71b4d8a5".into(), kind: "trial".into(), iat: app.st.unix - 7 * 86_400, exp: Some(app.st.unix + 23 * 86_400 + 4 * 3600 + 120), dev: String::new(), seat: Some(1) };
+                            let g = halo_core::license::Grant { v: 1, kid: "selftest".into(), lic: "3f9a0c2e71b4d8a5".into(), kind: "trial".into(), iat: app.st.unix - 7 * 86_400, exp: Some(app.st.unix + 23 * 86_400 + 4 * 3600 + 120), dev: String::new(), seat: Some(1), note: None };
                             app.st.ui.license = Some(Ok(g));
                         }
                         let pro_was = app.st.settings.pro;

@@ -188,10 +188,6 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
     draw_strip(ui, st, &mods, module, Rect::new(area.x, area.y, area.w, STRIP_H), e);
     let body = Rect::new(area.x, area.y + STRIP_H + STRIP_GAP, area.w, HEIGHT - STRIP_H - STRIP_GAP);
     set_entrance(body_e, body.y);
-    if st.ui.cleaner_open {
-        draw_cleaner_cli(ui, st, body);
-        return;
-    }
     let Some(r) = st.system.latest.clone() else {
         ui.c.text("Reading…", body, &TextStyle::footnote().color(palette::TEXT_FAINT).center());
         return;
@@ -281,158 +277,21 @@ fn chip_widths(ui: &mut Ui, mods: &[Module], avail: f32) -> Vec<f32> {
     needs.iter().map(|w| w + share).collect()
 }
 
-fn draw_cleaner_cli(ui: &mut Ui, st: &mut AppState, r: Rect) {
-    // Terminal card background + subtle border
-    ui.c.fill_rrect(r, 12.0, Color::hex(0x090C11));
-    ui.c.stroke_rrect(r, 12.0, Color::white(0.09), 1.0);
-
-    // Terminal title bar
-    let hdr = Rect::new(r.x, r.y, r.w, 30.0);
-    ui.c.fill_rrect(Rect::new(r.x, r.y, r.w, 30.0), 12.0, Color::white(0.04));
-    ui.c.fill_rect(Rect::new(r.x, hdr.bottom() - 1.0, r.w, 1.0), Color::white(0.07));
-    // Traffic-light style terminal dots
-    for (i, col) in [palette::RED, palette::YELLOW, palette::GREEN].into_iter().enumerate() {
-        ui.c.fill_circle(Point::new(hdr.x + 14.0 + i as f32 * 11.0, hdr.center().y), 3.5, col.with_alpha(0.85));
-    }
-    let running = st.ui.cleaning;
-    let status_txt = if running.is_some() {
-        "Device Cleaner — Running…"
-    } else if let Some((b, _)) = st.ui.cleaned_last {
-        &format!("Device Cleaner — Freed {}", fmt_bytes(b))
-    } else {
-        "Device Cleaner — Ready"
-    };
-    ui.c.text(
-        status_txt,
-        Rect::new(hdr.x + 54.0, hdr.y, hdr.w - 190.0, hdr.h),
-        &TextStyle::caption().weight(Weight::Semibold).color(if running.is_some() { st.accent } else { palette::TEXT }),
-    );
-
-    if let Some(t0) = running {
-        ui.request_anim();
-        let phase = ((st.now - t0) * 1.9).fract() as f32;
-        let bar = Rect::new(hdr.right() - 124.0, hdr.center().y - 2.5, 64.0, 5.0);
-        ui.c.fill_rrect(bar, 2.5, Color::white(0.10));
-        let sw = bar.w * 0.4;
-        let sx = bar.x + (bar.w - sw) * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos());
-        ui.c.fill_rrect(Rect::new(sx, bar.y, sw, bar.h), 2.5, st.accent);
-    } else {
-        let again_r = Rect::new(hdr.right() - 134.0, hdr.y + 5.0, 72.0, 20.0);
-        let ab = ui.button(crate::ui::wid("system.clean.again"), again_r);
-        ui.c.fill_rrect(again_r, 10.0, if ab.hovered { st.accent } else { st.accent.with_alpha(0.22) });
-        ui.c.text(
-            "Run again",
-            again_r,
-            &TextStyle::footnote().weight(Weight::Semibold).center().color(if ab.hovered { palette::ISLAND } else { st.accent }),
-        );
-        if ab.clicked {
-            st.cmd(Command::CleanDevice);
-        }
-    }
-
-    let close_r = Rect::new(hdr.right() - 54.0, hdr.y + 5.0, 44.0, 20.0);
-    let cb = ui.button(crate::ui::wid("system.clean.close"), close_r);
-    ui.c.fill_rrect(close_r, 10.0, if cb.hovered { palette::SURFACE_HOVER } else { Color::white(0.07) });
-    ui.c.text("Close", close_r, &TextStyle::footnote().center().color(palette::TEXT_DIM));
-    if cb.clicked {
-        st.ui.cleaner_open = false;
-    }
-
-    // Live CLI log lines (latest 9 lines fit cleanly in 176 DIP body)
-    let log_y = hdr.bottom() + 8.0;
-    let line_h = 17.5;
-    let max_lines = ((r.bottom() - 8.0 - log_y) / line_h).floor().max(1.0) as usize;
-    let total = st.ui.cleaner_log.len();
-    let start = total.saturating_sub(max_lines);
-    ui.c.clip(Rect::new(r.x + 12.0, log_y, r.w - 24.0, r.bottom() - 6.0 - log_y));
-    for (idx, line) in st.ui.cleaner_log[start..].iter().enumerate() {
-        let col = if line.starts_with('✓') {
-            palette::GREEN
-        } else if line.starts_with('>') {
-            palette::CYAN
-        } else if line.starts_with('[') {
-            palette::TEXT
-        } else if line.starts_with('!') {
-            palette::RED
-        } else {
-            palette::TEXT_DIM
-        };
-        let lr = Rect::new(r.x + 14.0, log_y + idx as f32 * line_h, r.w - 28.0, line_h);
-        ui.c.text(line, lr, &TextStyle::footnote().tabular().color(col));
-    }
-    if running.is_some() {
-        let cur_y = log_y + (total - start).min(max_lines.saturating_sub(1)) as f32 * line_h;
-        let blink = ((st.now * 3.0) as u64).is_multiple_of(2);
-        if blink && total == 0 {
-            ui.c.text("> _", Rect::new(r.x + 14.0, cur_y, 60.0, line_h), &TextStyle::footnote().tabular().color(palette::CYAN));
-        }
-    }
-    ui.c.unclip();
-}
-
-fn draw_clean_chip(ui: &mut Ui, st: &mut AppState, r: Rect, e: Entrance) {
-    let id = crate::ui::wid("system.clean");
-    let b = ui.button(id, r);
-    let h = hover(ui, st, id, b.hovered);
-    let running = st.ui.cleaning;
-    let recent = st.ui.cleaned_last.filter(|(_, at)| st.now - *at < 12.0);
-    rise(ui, e.pop(0.24), |ui| {
-        let bg = if running.is_some() || st.ui.cleaner_open {
-            st.accent.with_alpha(0.20)
-        } else if recent.is_some() {
-            palette::GREEN.with_alpha(0.16)
-        } else {
-            Color::lerp(palette::SURFACE, Color::white(0.12), h)
-        };
-        ui.c.fill_rrect(r, 10.0, bg);
-        ui.c.stroke_rrect(r, 10.0, Color::white(0.08 + 0.08 * h), 1.0);
-    });
-    if b.clicked {
-        if running.is_none() && !st.ui.cleaner_open {
-            st.cmd(Command::CleanDevice);
-        } else {
-            st.ui.cleaner_open = !st.ui.cleaner_open;
-        }
-    }
-    if let Some(t0) = running {
-        ui.request_anim();
-        let phase = ((st.now - t0) * 1.8).fract() as f32;
-        let bar = Rect::new(r.x + 8.0, r.bottom() - 7.0, r.w - 16.0, 3.0);
-        ui.c.fill_rrect(bar, 1.5, palette::TRACK);
-        let seg_w = bar.w * 0.38;
-        let sx = bar.x + (bar.w - seg_w) * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos());
-        ui.c.fill_rrect(Rect::new(sx, bar.y, seg_w, bar.h), 1.5, st.accent);
-        ui.c.text("Cleaning…", Rect::new(r.x + 8.0, r.y + 4.0, r.w - 16.0, 14.0), &TextStyle::caption().weight(Weight::Semibold).color(st.accent));
-        ui.c.text("Temp · DNS", Rect::new(r.x + 8.0, r.y + 18.0, r.w - 16.0, 16.0), &TextStyle::footnote().color(palette::TEXT_DIM));
-    } else if let Some((bytes, _)) = recent {
-        ui.c.icon(Icon::Check, Rect::new(r.right() - 20.0, r.y + 5.0, 12.0, 12.0), palette::GREEN);
-        ui.c.text("Freed", Rect::new(r.x + 8.0, r.y + 4.0, r.w - 24.0, 14.0), &TextStyle::caption().weight(Weight::Semibold).color(palette::GREEN));
-        ui.c.text(&fmt_bytes(bytes), Rect::new(r.x + 8.0, r.y + 17.0, r.w - 16.0, 18.0), &TextStyle::body().weight(Weight::Semibold).tabular());
-    } else {
-        ui.c.text("Cleaner", Rect::new(r.x + 8.0, r.y + 4.0, r.w - 16.0, 14.0), &TextStyle::caption().weight(Weight::Semibold).color(palette::TEXT_DIM));
-        ui.c.text("1-Click", Rect::new(r.x + 8.0, r.y + 17.0, r.w - 16.0, 18.0), &TextStyle::body().weight(Weight::Semibold).color(if b.hovered { st.accent } else { palette::TEXT }));
-    }
-}
-
 /// The strip: the chips rise in one after another as the page opens, a
 /// hover fades in, and the selection glides from the chip picked before
 /// (`PageUiState::system_switch`) on the spring.
 fn draw_strip(ui: &mut Ui, st: &mut AppState, mods: &[Module], module: Module, r: Rect, e: Entrance) {
-    let clean_w = 88.0;
-    let clean_r = Rect::new(r.right() - clean_w, r.y, clean_w, r.h);
-    let mods_r = Rect::new(r.x, r.y, (clean_r.x - CHIP_GAP - r.x).max(0.0), r.h);
     let n = mods.len().max(1) as f32;
-    let widths = chip_widths(ui, mods, (mods_r.w - CHIP_GAP * (n - 1.0)).max(0.0));
+    let widths = chip_widths(ui, mods, (r.w - CHIP_GAP * (n - 1.0)).max(0.0));
     let accent = st.accent;
     let chips: Vec<Rect> = widths
         .iter()
-        .scan(mods_r.x, |x, &w| {
-            let chip = Rect::new(*x, mods_r.y, w, mods_r.h);
+        .scan(r.x, |x, &w| {
+            let chip = Rect::new(*x, r.y, w, r.h);
             *x += w + CHIP_GAP;
             Some(chip)
         })
         .collect();
-    draw_clean_chip(ui, st, clean_r, e);
     let at = |m: Module| mods.iter().position(|x| *x == m).map(|i| chips[i]);
     // The selection, gliding from the chip picked before.
     let glide = st.ui.system_switch.map(|(from, t0)| (from, (ui.now - t0) as f32)).filter(|(_, t)| *t < 0.6);
@@ -458,8 +317,7 @@ fn draw_strip(ui: &mut Ui, st: &mut AppState, mods: &[Module], module: Module, r
                 ui.c.fill_rrect(Rect::new(chip.x + 12.0, chip.bottom() - 2.5, chip.w - 24.0, 1.5), 0.75, accent.with_alpha(0.7));
             }
         });
-        if resp.clicked && (!selected || st.ui.cleaner_open) {
-            st.ui.cleaner_open = false;
+        if resp.clicked && !selected {
             st.ui.system_switch = (!still(st)).then_some((module, ui.now));
             st.ui.system_module = m;
         }

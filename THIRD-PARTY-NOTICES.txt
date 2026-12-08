@@ -284,7 +284,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
-Rust crates built into halo.exe
+Rust crates built into halo-island.exe
 
 Written by tools/make_notices.py from Cargo.lock. Each of these crates offers the
 MIT license (some also Apache-2.0 or the Unlicense), and Halo Island uses each one

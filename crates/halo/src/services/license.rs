@@ -194,7 +194,12 @@ pub fn forget() {
 pub fn standing_job(grant: &Grant, sink: EventSink) -> Option<Job> {
     let base = server()?;
     // `dev` checked out as this install's when the token was read.
-    let mut body = serde_json::json!({ "lic": grant.lic, "device": grant.dev, "device_name": device_name() });
+    let mut body = serde_json::json!({
+        "lic": grant.lic,
+        "device": grant.dev,
+        "device_name": device_name(),
+        "note": grant.note.as_deref().unwrap_or(""),
+    });
     if let Some(seat) = grant.seat {
         body["seat"] = seat.into();
     }

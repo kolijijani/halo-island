@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Write the "Rust crates built into halo.exe" part of THIRD-PARTY-NOTICES.txt.
+"""Write the "Rust crates built into halo-island.exe" part of THIRD-PARTY-NOTICES.txt.
 
 Usage:
     python3 tools/make_notices.py            # rewrite that part
     python3 tools/make_notices.py --check    # fail when it is out of date
 
-Lists every crate halo.exe links on Windows (normal dependencies of `halo`
+Lists every crate halo-island.exe links on Windows (normal dependencies of `halo`
 for x86_64-pc-windows-msvc, as `cargo tree` resolves them for that target:
 `cargo metadata` would also count features that only other platforms turn
 on; build tools and proc macros leave nothing in the exe) and carries each
@@ -30,7 +30,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NOTICES = os.path.join(ROOT, "THIRD-PARTY-NOTICES.txt")
 TARGET = "x86_64-pc-windows-msvc"
 RULE = "-" * 78
-HEADING = "Rust crates built into halo.exe"
+HEADING = "Rust crates built into halo-island.exe"
 # Crates without an MIT option whose notice is written by hand above the
 # heading (the script checks the notice is there).
 BY_HAND = {"subtle"}
@@ -39,7 +39,7 @@ MIT_FILES = ["license-mit", "license-mit.md", "license-mit.txt", "license", "lic
 
 
 def linked_crates():
-    """[(name, version, license, source dir)] of the crates halo.exe links."""
+    """[(name, version, license, source dir)] of the crates halo-island.exe links."""
     meta = json.loads(subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked"],
         cwd=ROOT, check=True, capture_output=True, text=True,

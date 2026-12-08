@@ -33,7 +33,7 @@ if (-not (Test-Path "Cert:\LocalMachine\TrustedPeople\$thumb")) {
 }
 
 # One island at a time: the test copy can't start while the usual one runs.
-$running = Get-Process -Name halo -ErrorAction SilentlyContinue
+$running = Get-Process -Name halo-island -ErrorAction SilentlyContinue
 if ($running) {
     "Quitting the Halo Island that's running (its settings stay)."
     $running | Stop-Process -Force

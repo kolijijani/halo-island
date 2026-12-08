@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Run Halo's scripted self-test (`halo.exe --selftest <dir>`) under Wine + Xvfb.
+# Run Halo's scripted self-test (`halo-island.exe --selftest <dir>`) under Wine + Xvfb.
 #
 # Fallback for when GitHub Actions' Windows runners are unavailable: the real
 # Win32 / Direct2D / DirectWrite code paths run (as implemented by Wine) on a
 # virtual 1920x1080 screen (HALO_SELFTEST_SCREEN), every state is rendered and checked, and the
 # screenshots plus report.json land in <out-dir>.
 #
-# Usage:   tools/run-selftest-wine.sh [halo.exe] [out-dir]
-#          halo.exe defaults to the cross build (cargo wbuild):
-#            target/x86_64-pc-windows-gnu/release/halo.exe
+# Usage:   tools/run-selftest-wine.sh [halo-island.exe] [out-dir]
+#          halo-island.exe defaults to the cross build (cargo wbuild):
+#            target/x86_64-pc-windows-gnu/release/halo-island.exe
 #          out-dir defaults to selftest-out
 # Needs:   wine (wine64), xvfb-run (Debian/Ubuntu: apt install wine64 xvfb)
 # Env:     HALO_SELFTEST_TIMEOUT  seconds before the run is killed (default 180)
@@ -23,7 +23,7 @@
 # not identical, so a Wine failure is a hint; Windows CI is the reference.
 set -euo pipefail
 
-EXE=${1:-target/x86_64-pc-windows-gnu/release/halo.exe}
+EXE=${1:-target/x86_64-pc-windows-gnu/release/halo-island.exe}
 OUT=${2:-selftest-out}
 TIMEOUT_S=${HALO_SELFTEST_TIMEOUT:-180}
 SCREEN=${HALO_SELFTEST_SCREEN:-1920x1080x24}
@@ -70,7 +70,7 @@ xvfb-run -a -s "-screen 0 $SCREEN" bash -c '
     if command -v wineserver >/dev/null 2>&1; then wineserver -w; fi
     win_out="$("$WINE" winepath -w "$OUT_ABS" 2>/dev/null | tr -d "\r")"
     [ -n "$win_out" ] || win_out="$OUT_ABS"
-    echo "   running: halo.exe --selftest $win_out"
+    echo "   running: halo-island.exe --selftest $win_out"
     timeout "$TIMEOUT_S" "$WINE" "$EXE_ABS" --selftest "$win_out"
 '
 code=$?

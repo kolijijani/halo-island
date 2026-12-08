@@ -17,6 +17,7 @@ pub mod email;
 pub mod translate;
 pub mod frames;
 pub mod fullscreen;
+pub mod gcal;
 pub mod cities;
 pub mod downloader;
 #[cfg(test)]
@@ -35,6 +36,10 @@ pub mod pairdrop;
 pub mod phonedrop;
 #[cfg(windows)]
 pub mod lan_beam;
+#[cfg(windows)]
+pub mod pawnio;
+#[cfg(windows)]
+pub mod report;
 pub mod power;
 #[cfg(windows)]
 pub mod psu;

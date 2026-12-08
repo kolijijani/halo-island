@@ -26,7 +26,7 @@ if ($thumb -and (Test-Path "Cert:\LocalMachine\TrustedPeople\$thumb")) {
     Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -UntrustOnly" | Out-Null
 }
 
-$usual = Join-Path $env:LOCALAPPDATA "Programs\Halo\halo.exe"
+$usual = Join-Path $env:LOCALAPPDATA "Programs\Halo\halo-island.exe"
 if (Test-Path $usual) {
     "Starting your usual Halo Island."
     Start-Process $usual

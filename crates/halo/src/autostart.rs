@@ -17,6 +17,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 use windows::Win32::System::Registry::*;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const APPROVED_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const VALUE: PCWSTR = w!("Halo");
 /// The StartupTask TaskId in installer/msix/AppxManifest.xml.
 const TASK_ID: &str = "HaloStartup";
@@ -55,13 +56,12 @@ pub fn is_enabled() -> bool {
     if packaged() {
         return task_state().is_ok_and(|s| s == StartupTaskState::Enabled || s == StartupTaskState::EnabledByPolicy);
     }
-    let Ok(key) = open_run_key(KEY_READ) else { return false };
-    let mut size = 0u32;
-    let ok = unsafe { RegQueryValueExW(key, VALUE, None, None, None, Some(&mut size)) }.is_ok();
-    unsafe {
-        let _ = RegCloseKey(key);
+    let Some(raw) = read_run_value() else { return false };
+    let exe = parse_exe_path(&raw);
+    if exe.is_empty() || !std::path::Path::new(exe).is_file() {
+        return false;
     }
-    ok && size > 0
+    is_startup_approved()
 }
 
 pub fn set_enabled(on: bool) -> Result<()> {
@@ -71,10 +71,7 @@ pub fn set_enabled(on: bool) -> Result<()> {
     let key = open_run_key(KEY_READ | KEY_WRITE)?;
     let res = if on {
         let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let value = format!("\"{exe}\"");
-        let wide: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
-        let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
-        unsafe { RegSetValueExW(key, VALUE, 0, REG_SZ, Some(bytes)).ok() }
+        write_run_value(key, &exe)
     } else {
         match unsafe { RegDeleteValueW(key, VALUE) }.ok() {
             Err(e) if e.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() => Ok(()),
@@ -84,7 +81,43 @@ pub fn set_enabled(on: bool) -> Result<()> {
     unsafe {
         let _ = RegCloseKey(key);
     }
+    if res.is_ok() {
+        sync_startup_approved(on);
+    }
     res
+}
+
+/// One-shot startup check: if `Run\Halo` still points to legacy `halo.exe` in
+/// this executable's own folder (upgrade from <=0.3.4), update it to
+/// `halo-island.exe` without changing the user's StartupApproved state.
+pub fn heal_on_start() {
+    if packaged() {
+        return;
+    }
+    let Some(raw) = read_run_value() else { return };
+    let old_path = std::path::Path::new(parse_exe_path(&raw));
+    let Ok(cur) = std::env::current_exe() else { return };
+    let old_name = old_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let cur_name = cur.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !old_name.eq_ignore_ascii_case("halo.exe") || !cur_name.eq_ignore_ascii_case("halo-island.exe") {
+        return;
+    }
+    let same_dir = match (old_path.parent(), cur.parent()) {
+        (Some(a), Some(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => false,
+    };
+    if !same_dir {
+        return;
+    }
+    if let Ok(key) = open_run_key(KEY_WRITE) {
+        let exe = cur.to_string_lossy().into_owned();
+        if write_run_value(key, &exe).is_ok() {
+            crate::pinfo!("autostart: migrated Run value from halo.exe to {}", cur.display());
+        }
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+    }
 }
 
 /// How "Start with Windows" works in this copy, for the self-test report.
@@ -104,6 +137,110 @@ fn open_run_key(access: REG_SAM_FLAGS) -> Result<HKEY> {
     let mut key = HKEY::default();
     unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, access, &mut key).ok()? };
     Ok(key)
+}
+
+fn write_run_value(key: HKEY, exe: &str) -> Result<()> {
+    let value = format!("\"{exe}\"");
+    let wide: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+    let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
+    unsafe { RegSetValueExW(key, VALUE, 0, REG_SZ, Some(bytes)).ok() }
+}
+
+fn read_run_value() -> Option<String> {
+    let key = open_run_key(KEY_READ).ok()?;
+    let mut ty = REG_NONE;
+    let mut size = 0u32;
+    let ok = unsafe { RegQueryValueExW(key, VALUE, None, Some(&mut ty), None, Some(&mut size)) }.is_ok();
+    if !ok || size < 2 || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        return None;
+    }
+    let mut wide = vec![0u16; (size as usize).div_ceil(2)];
+    let ok2 = unsafe {
+        RegQueryValueExW(key, VALUE, None, None, Some(wide.as_mut_ptr() as *mut u8), Some(&mut size))
+    }
+    .is_ok();
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    if !ok2 {
+        return None;
+    }
+    while wide.last() == Some(&0) {
+        wide.pop();
+    }
+    Some(String::from_utf16_lossy(&wide))
+}
+
+fn parse_exe_path(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        s
+    }
+}
+
+/// Windows Task Manager / Settings > Apps > Startup stores per-entry enablement
+/// in `StartupApproved\Run` as a 12-byte REG_BINARY where an even first byte
+/// (usually `0x02`) means enabled and an odd first byte (`0x03`, `0x01`, ...)
+/// means disabled. Missing key/value means Windows has not disabled it.
+fn is_startup_approved() -> bool {
+    let mut key = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, APPROVED_KEY, 0, KEY_READ, &mut key) }.is_err() {
+        return true;
+    }
+    let mut buf = [0u8; 16];
+    let mut size = buf.len() as u32;
+    let mut ty = REG_NONE;
+    let ok = unsafe {
+        RegQueryValueExW(key, VALUE, None, Some(&mut ty), Some(buf.as_mut_ptr()), Some(&mut size))
+    }
+    .is_ok();
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    if !ok || size == 0 || ty != REG_BINARY {
+        return true;
+    }
+    buf[0] & 1 == 0
+}
+
+fn sync_startup_approved(on: bool) {
+    if on {
+        let mut key = HKEY::default();
+        if unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                APPROVED_KEY,
+                0,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut key,
+                None,
+            )
+        }
+        .is_ok()
+        {
+            const ENABLED: [u8; 12] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let _ = unsafe { RegSetValueExW(key, VALUE, 0, REG_BINARY, Some(&ENABLED)) };
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+        }
+    } else {
+        let mut key = HKEY::default();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, APPROVED_KEY, 0, KEY_WRITE, &mut key) }.is_ok() {
+            let _ = unsafe { RegDeleteValueW(key, VALUE) };
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Store build
