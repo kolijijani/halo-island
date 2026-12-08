@@ -50,8 +50,8 @@ const CONTENT_Y: f32 = 70.0;
 const SEARCH_Y: f32 = 54.0;
 const SEARCH_H: f32 = 26.0;
 const NAV_Y: f32 = 86.0;
-const NAV_H: f32 = 27.0;
-const NAV_GAP: f32 = 1.5;
+const NAV_H: f32 = 26.0;
+const NAV_GAP: f32 = 1.0;
 const NAV_TILE: f32 = 20.0;
 /// Rows: one line, or a label over a dim line.
 const ROW_H: f32 = 40.0;
@@ -3672,7 +3672,7 @@ mod tests {
                 };
                 apply(&mut st, it.key, act);
                 let saved = st.cmds.iter().any(|c| matches!(c, Command::SaveSettings));
-                let opens = st.cmds.iter().any(|c| matches!(c, Command::OpenPath(_) | Command::OpenUrl(_) | Command::ShowWhatsNew | Command::PickShelfFolder));
+                let opens = st.cmds.iter().any(|c| matches!(c, Command::OpenPath(_) | Command::OpenUrl(_) | Command::ShowWhatsNew | Command::PickShelfFolder | Command::OpenBugReport));
                 match it.key {
                     // Start with Windows waits for its reading; the buttons open things;
                     // GameStats without Pro notifies instead of toggling and getting reverted.
@@ -3716,7 +3716,9 @@ mod tests {
         start_page.settings.tab_order = vec!["focus".into(), "media".into()];
         let mut no_widgets = full();
         no_widgets.settings.widgets.clear();
-        let states = [full(), start_page, no_widgets, state()];
+        let mut notify_allowed = full();
+        notify_allowed.notify_access = crate::state::NotifyAccess::Allowed;
+        let states = [full(), start_page, no_widgets, notify_allowed, state()];
         let mut drawn: Vec<(Section, Key)> = Vec::new();
         for st in &states {
             for s in Section::ALL {
