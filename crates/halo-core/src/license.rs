@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn the_page_says_where_pro_stands() {
-        let g = |kind: &str| Grant { v: 1, kid: "k".into(), lic: "l".into(), kind: kind.into(), iat: 0, exp: None, dev: "d".into(), seat: None };
+        let g = |kind: &str| Grant { v: 1, kid: "k".into(), lic: "l".into(), kind: kind.into(), iat: 0, exp: None, dev: "d".into(), seat: None, note: None };
         assert_eq!(State::of(Some(&g("trial")), None, false, true), State::Trial);
         assert_eq!(State::of(Some(&g("pro")), None, true, true), State::Licensed, "a license wins over the key");
         assert_eq!(State::of(None, None, true, false), State::Key);
