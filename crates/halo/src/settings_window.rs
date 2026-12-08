@@ -3718,7 +3718,9 @@ mod tests {
         no_widgets.settings.widgets.clear();
         let mut notify_allowed = full();
         notify_allowed.notify_access = crate::state::NotifyAccess::Allowed;
-        let states = [full(), start_page, no_widgets, notify_allowed, state()];
+        let mut notify_unanswered = full();
+        notify_unanswered.notify_access = crate::state::NotifyAccess::Unanswered;
+        let states = [full(), start_page, no_widgets, notify_allowed, notify_unanswered, state()];
         let mut drawn: Vec<(Section, Key)> = Vec::new();
         for st in &states {
             for s in Section::ALL {
