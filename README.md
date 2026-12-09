@@ -1,35 +1,36 @@
 <p align="center"><img src="art/halo-peek.webp" width="260" alt="Halo peeking over a playing island"></p>
 
-<h1 align="center">100 downloads</h1>
+<h1 align="center">140 downloads</h1>
 
-<p align="center">of Halo Island for Windows, from GitHub since 14 Nov 2026<br>Latest release, 0.3.5: <b>2</b> · Last 7 days: <b>28</b> · <b>0</b> stars on GitHub</p>
+<p align="center">of Halo Island for Windows, from GitHub since 14 Nov 2026<br>Latest release, 0.3.5: <b>8</b> · Last 7 days: <b>67</b> · <b>0</b> stars on GitHub</p>
 
-<p align="center"><img src="downloads.svg" width="820" alt="Bar chart of downloads per release: 0.3.5 2, 0.3.4 9, 0.3.3 7, 0.3.2 7, 0.3.1 20, 0.3.0 12, 0.2.55 9, 0.2.54 14, 0.2.53 6, 0.2.52 3, 0.2.51 3, 2 older 8; and per day, for the last 25 days"></p>
+<p align="center"><img src="downloads.svg" width="820" alt="Bar chart of downloads per release: 0.3.5 8, 0.3.4 13, 0.3.3 10, 0.3.2 10, 0.3.1 23, 0.3.0 15, 0.2.55 9, 0.2.54 17, 0.2.53 9, 0.2.52 6, 0.2.51 6, 2 older 14; and per day, for the last 26 days"></p>
 
 ## Per release
 
 | Release | Published | Download button | Versioned installer | Portable zip | Total |
 | --- | --- | --: | --: | --: | --: |
-| [0.3.5](https://github.com/kolijijani/halo-island/releases/tag/v0.3.5) | 8 Dec 2026 | 0 | 1 | 1 | 2 |
-| [0.3.4](https://github.com/kolijijani/halo-island/releases/tag/v0.3.4) | 5 Dec 2026 | 0 | 8 | 1 | 9 |
-| [0.3.3](https://github.com/kolijijani/halo-island/releases/tag/v0.3.3) | 5 Dec 2026 | 1 | 5 | 1 | 7 |
-| [0.3.2](https://github.com/kolijijani/halo-island/releases/tag/v0.3.2) | 4 Dec 2026 | 1 | 5 | 1 | 7 |
-| [0.3.1](https://github.com/kolijijani/halo-island/releases/tag/v0.3.1) | 29 Nov 2026 | 3 | 15 | 2 | 20 |
-| [0.3.0](https://github.com/kolijijani/halo-island/releases/tag/v0.3.0) | 27 Nov 2026 | 2 | 8 | 2 | 12 |
+| [0.3.5](https://github.com/kolijijani/halo-island/releases/tag/v0.3.5) | 8 Dec 2026 | 1 | 4 | 3 | 8 |
+| [0.3.4](https://github.com/kolijijani/halo-island/releases/tag/v0.3.4) | 5 Dec 2026 | 1 | 10 | 2 | 13 |
+| [0.3.3](https://github.com/kolijijani/halo-island/releases/tag/v0.3.3) | 5 Dec 2026 | 2 | 6 | 2 | 10 |
+| [0.3.2](https://github.com/kolijijani/halo-island/releases/tag/v0.3.2) | 4 Dec 2026 | 2 | 6 | 2 | 10 |
+| [0.3.1](https://github.com/kolijijani/halo-island/releases/tag/v0.3.1) | 29 Nov 2026 | 4 | 16 | 3 | 23 |
+| [0.3.0](https://github.com/kolijijani/halo-island/releases/tag/v0.3.0) | 27 Nov 2026 | 3 | 9 | 3 | 15 |
 | [0.2.55](https://github.com/kolijijani/halo-island/releases/tag/v0.2.55) | — | 1 | 7 | 1 | 9 |
-| [0.2.54](https://github.com/kolijijani/halo-island/releases/tag/v0.2.54) | 18 Nov 2026 | 7 | 4 | 3 | 14 |
-| [0.2.53](https://github.com/kolijijani/halo-island/releases/tag/v0.2.53) | 16 Nov 2026 | 3 | 2 | 1 | 6 |
-| [0.2.52](https://github.com/kolijijani/halo-island/releases/tag/v0.2.52) | 16 Nov 2026 | 1 | 1 | 1 | 3 |
-| [0.2.51](https://github.com/kolijijani/halo-island/releases/tag/v0.2.51) | 15 Nov 2026 | 0 | 2 | 1 | 3 |
-| [0.2.50](https://github.com/kolijijani/halo-island/releases/tag/v0.2.50) | 15 Nov 2026 | 0 | 2 | 1 | 3 |
-| [0.2.40](https://github.com/kolijijani/halo-island/releases/tag/v0.2.40) | 14 Nov 2026 | 3 | 1 | 1 | 5 |
-| **All releases** | | **22** | **61** | **17** | **100** |
+| [0.2.54](https://github.com/kolijijani/halo-island/releases/tag/v0.2.54) | 18 Nov 2026 | 8 | 5 | 4 | 17 |
+| [0.2.53](https://github.com/kolijijani/halo-island/releases/tag/v0.2.53) | 16 Nov 2026 | 4 | 3 | 2 | 9 |
+| [0.2.52](https://github.com/kolijijani/halo-island/releases/tag/v0.2.52) | 16 Nov 2026 | 2 | 2 | 2 | 6 |
+| [0.2.51](https://github.com/kolijijani/halo-island/releases/tag/v0.2.51) | 15 Nov 2026 | 1 | 3 | 2 | 6 |
+| [0.2.50](https://github.com/kolijijani/halo-island/releases/tag/v0.2.50) | 15 Nov 2026 | 1 | 3 | 2 | 6 |
+| [0.2.40](https://github.com/kolijijani/halo-island/releases/tag/v0.2.40) | 14 Nov 2026 | 4 | 2 | 2 | 8 |
+| **All releases** | | **34** | **76** | **30** | **140** |
 
 ## Per day
 
 | Day | Downloads |
 | --- | --: |
-| Today | 2 |
+| Today | 40 |
+| 8 Dec 2026 | 2 |
 | 7 Dec 2026 | 4 |
 | 6 Dec 2026 | 7 |
 | 5 Dec 2026 | 6 |
@@ -71,4 +72,4 @@
 
 </details>
 
-<sub>Updated 8 Dec 2026, 20:56 UTC by [Download stats](https://github.com/kolijijani/halo-island/actions/workflows/metrics.yml), every hour · Data: [downloads](data/downloads.csv), [CI downloads](data/ci-downloads.csv), [stars](data/repo.csv), [summary.json](summary.json)</sub>
+<sub>Updated 9 Dec 2026, 06:13 UTC by [Download stats](https://github.com/kolijijani/halo-island/actions/workflows/metrics.yml), every hour · Data: [downloads](data/downloads.csv), [CI downloads](data/ci-downloads.csv), [stars](data/repo.csv), [summary.json](summary.json)</sub>

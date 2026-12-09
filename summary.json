@@ -1,14 +1,14 @@
 {
   "repo": "kolijijani/halo-island",
-  "checked_at": "2026-12-08T20:56:19Z",
+  "checked_at": "2026-12-09T06:13:32Z",
   "since": "2026-11-14",
-  "downloads": 100,
-  "github_count": 100,
+  "downloads": 140,
+  "github_count": 140,
   "ci_count": 0,
-  "last_7_days": 28,
+  "last_7_days": 67,
   "latest": {
     "release": "v0.3.5",
-    "downloads": 2
+    "downloads": 8
   },
   "stars": 0,
   "forks": 0,
@@ -17,73 +17,73 @@
     {
       "release": "v0.3.5",
       "published": "2026-12-08T18:19:00Z",
-      "downloads": 2,
-      "github_count": 2,
+      "downloads": 8,
+      "github_count": 8,
       "ci_count": 0,
       "files": {
-        "Halo-Island-0.3.5-portable.zip": 1,
-        "Halo-Island-Setup-0.3.5.exe": 1,
-        "Halo-Island-Setup.exe": 0
+        "Halo-Island-0.3.5-portable.zip": 3,
+        "Halo-Island-Setup-0.3.5.exe": 4,
+        "Halo-Island-Setup.exe": 1
       }
     },
     {
       "release": "v0.3.4",
       "published": "2026-12-05T20:00:55Z",
-      "downloads": 9,
-      "github_count": 9,
+      "downloads": 13,
+      "github_count": 13,
       "ci_count": 0,
       "files": {
-        "Halo-Island-0.3.4-portable.zip": 1,
-        "Halo-Island-Setup-0.3.4.exe": 8,
-        "Halo-Island-Setup.exe": 0
+        "Halo-Island-0.3.4-portable.zip": 2,
+        "Halo-Island-Setup-0.3.4.exe": 10,
+        "Halo-Island-Setup.exe": 1
       }
     },
     {
       "release": "v0.3.3",
       "published": "2026-12-05T09:08:02Z",
-      "downloads": 7,
-      "github_count": 7,
+      "downloads": 10,
+      "github_count": 10,
       "ci_count": 0,
       "files": {
-        "Halo-Island-0.3.3-portable.zip": 1,
-        "Halo-Island-Setup-0.3.3.exe": 5,
-        "Halo-Island-Setup.exe": 1
+        "Halo-Island-0.3.3-portable.zip": 2,
+        "Halo-Island-Setup-0.3.3.exe": 6,
+        "Halo-Island-Setup.exe": 2
       }
     },
     {
       "release": "v0.3.2",
       "published": "2026-12-04T14:42:14Z",
-      "downloads": 7,
-      "github_count": 7,
+      "downloads": 10,
+      "github_count": 10,
       "ci_count": 0,
       "files": {
-        "Halo-Island-0.3.2-portable.zip": 1,
-        "Halo-Island-Setup-0.3.2.exe": 5,
-        "Halo-Island-Setup.exe": 1
+        "Halo-Island-0.3.2-portable.zip": 2,
+        "Halo-Island-Setup-0.3.2.exe": 6,
+        "Halo-Island-Setup.exe": 2
       }
     },
     {
       "release": "v0.3.1",
       "published": "2026-11-29T09:44:24Z",
-      "downloads": 20,
-      "github_count": 20,
+      "downloads": 23,
+      "github_count": 23,
       "ci_count": 0,
       "files": {
-        "Halo-Island-0.3.1-portable.zip": 2,
-        "Halo-Island-Setup-0.3.1.exe": 15,
-        "Halo-Island-Setup.exe": 3
+        "Halo-Island-0.3.1-portable.zip": 3,
+        "Halo-Island-Setup-0.3.1.exe": 16,
+        "Halo-Island-Setup.exe": 4
       }
     },
     {
       "release": "v0.3.0",
       "published": "2026-11-27T14:14:42Z",
-      "downloads": 12,
-      "github_count": 12,
+      "downloads": 15,
+      "github_count": 15,
       "ci_count": 0,
       "files": {
-        "Halo-Island-0.3.0-portable.zip": 2,
-        "Halo-Island-Setup-0.3.0.exe": 8,
-        "Halo-Island-Setup.exe": 2
+        "Halo-Island-0.3.0-portable.zip": 3,
+        "Halo-Island-Setup-0.3.0.exe": 9,
+        "Halo-Island-Setup.exe": 3
       }
     },
     {
@@ -101,73 +101,73 @@
     {
       "release": "v0.2.54",
       "published": "2026-11-18T09:56:25Z",
-      "downloads": 14,
-      "github_count": 14,
+      "downloads": 17,
+      "github_count": 17,
       "ci_count": 0,
       "files": {
-        "Halo-Island-0.2.54-portable.zip": 3,
-        "Halo-Island-Setup-0.2.54.exe": 4,
-        "Halo-Island-Setup.exe": 7
+        "Halo-Island-0.2.54-portable.zip": 4,
+        "Halo-Island-Setup-0.2.54.exe": 5,
+        "Halo-Island-Setup.exe": 8
       }
     },
     {
       "release": "v0.2.53",
       "published": "2026-11-16T10:02:50Z",
-      "downloads": 6,
-      "github_count": 6,
+      "downloads": 9,
+      "github_count": 9,
       "ci_count": 0,
       "files": {
-        "Halo-Island-0.2.53-portable.zip": 1,
-        "Halo-Island-Setup-0.2.53.exe": 2,
-        "Halo-Island-Setup.exe": 3
+        "Halo-Island-0.2.53-portable.zip": 2,
+        "Halo-Island-Setup-0.2.53.exe": 3,
+        "Halo-Island-Setup.exe": 4
       }
     },
     {
       "release": "v0.2.52",
       "published": "2026-11-16T03:47:23Z",
-      "downloads": 3,
-      "github_count": 3,
+      "downloads": 6,
+      "github_count": 6,
       "ci_count": 0,
       "files": {
-        "Halo-Island-0.2.52-portable.zip": 1,
-        "Halo-Island-Setup-0.2.52.exe": 1,
-        "Halo-Island-Setup.exe": 1
+        "Halo-Island-0.2.52-portable.zip": 2,
+        "Halo-Island-Setup-0.2.52.exe": 2,
+        "Halo-Island-Setup.exe": 2
       }
     },
     {
       "release": "v0.2.51",
       "published": "2026-11-15T19:01:19Z",
-      "downloads": 3,
-      "github_count": 3,
+      "downloads": 6,
+      "github_count": 6,
       "ci_count": 0,
       "files": {
-        "Halo-Island-0.2.51-portable.zip": 1,
-        "Halo-Island-Setup-0.2.51.exe": 2,
-        "Halo-Island-Setup.exe": 0
+        "Halo-Island-0.2.51-portable.zip": 2,
+        "Halo-Island-Setup-0.2.51.exe": 3,
+        "Halo-Island-Setup.exe": 1
       }
     },
     {
       "release": "v0.2.50",
       "published": "2026-11-15T16:04:20Z",
-      "downloads": 3,
-      "github_count": 3,
+      "downloads": 6,
+      "github_count": 6,
       "ci_count": 0,
       "files": {
-        "Halo-Island-0.2.50-portable.zip": 1,
-        "Halo-Island-Setup-0.2.50.exe": 2,
-        "Halo-Island-Setup.exe": 0
+        "Halo-Island-0.2.50-portable.zip": 2,
+        "Halo-Island-Setup-0.2.50.exe": 3,
+        "Halo-Island-Setup.exe": 1
       }
     },
     {
       "release": "v0.2.40",
       "published": "2026-11-14T02:10:56Z",
-      "downloads": 5,
-      "github_count": 5,
+      "downloads": 8,
+      "github_count": 8,
       "ci_count": 0,
       "files": {
-        "Halo-Island-0.2.40-portable.zip": 1,
-        "Halo-Island-Setup-0.2.40.exe": 0,
-        "Halo-Island-Setup.exe": 3,
+        "Halo-Island-0.2.40-portable.zip": 2,
+        "Halo-Island-Setup-0.2.40.exe": 1,
+        "Halo-Island-Setup.exe": 4,
         "halo.exe": 1
       }
     }
@@ -272,6 +272,10 @@
     {
       "date": "2026-12-08",
       "downloads": 2
+    },
+    {
+      "date": "2026-12-09",
+      "downloads": 40
     }
   ]
 }
